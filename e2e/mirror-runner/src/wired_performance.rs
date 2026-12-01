@@ -11,7 +11,7 @@ use hidshift::e2e::{
 use serde::Serialize;
 use serialport::SerialPort;
 
-use super::{send_normalized, wait_for_measurement_line};
+use crate::host::{send_normalized, wait_for_measurement_line};
 
 const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
@@ -483,7 +483,7 @@ fn measure_mouse_stream(
                 marker.as_bytes(),
                 Duration::from_secs(1),
             )
-            .map_or_else(|_| "no source completion marker".to_owned(), |line| line);
+            .unwrap_or_else(|_| "no source completion marker".to_owned());
             return Err(format!("{interval_us} µs mouse stream: {error} ({source})").into());
         }
     };
