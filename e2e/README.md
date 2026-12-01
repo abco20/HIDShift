@@ -5,8 +5,8 @@
 | `HIDSHIFT_DUT_PORT=<path> mise run e2e:pc` | one DUT + Linux PC | debug-UART management input/status/diagnostics smoke |
 | `mise run e2e:linux` | one DUT + Linux PC | primary BLE input, user-observed latency, firmware latency, and stability |
 | `mise run e2e:radio` | DUT + Probe + Linux PC | optional direct-air latency and retained two-host session |
-| `mise run e2e:dual` | Host S3 + Device S3 + Linux PC | Wired presentation, exact descriptors, SPI loss and recovery |
-| `mise run e2e:dual-wired` | Host S3 + production Device S3 + Linux PC | Wired latency and 1 kHz mouse delivery without changing Device firmware |
+| `mise run e2e:dual` | Host S3 + Device S3 + Linux PC | Wired presentation, exact descriptors, UART loss and recovery |
+| `mise run e2e:dual-wired` | Host S3 + Device S3 + Linux PC | USB IN completion latency and 1/2 kHz mouse delivery |
 
 Roles are resolved by stable USB serial and MAC identity, never by `ttyACM`
 numbering.
@@ -84,14 +84,14 @@ tests. It verifies Linux evdev, byte-exact Device/Configuration/HID Report
 Descriptors, USB strings, raw endpoint reports, profile switching,
 invalid-image rejection, BLE/Wired presentation switching, LED output, and
 Device S3 reboot recovery without a physical test keyboard. It also drops
-Host-side SPI polls long enough to exercise the 1.5-second link-loss path,
+Host-side UART traffic long enough to exercise the 1.5-second link-loss path,
 asserting that Wired remains selected with no active failover target before
 Fallback recovers.
 
 A normal flashing run erases the Host settings partition and Device Mirror
 profile partition first, so every run exercises fresh Profile A/B commits.
 The dual-S3 hardware-E2E Host uses volatile settings storage to keep its
-controller-less BLE test configuration from pausing the READY-gated SPI loop;
+controller-less BLE test configuration from pausing the UART link;
 Device S3 profile flash and reboot persistence are still exercised.
 
 ```sh
@@ -116,15 +116,43 @@ run removes the stale BlueZ bond and pairs the peer automatically.
 also specified.
 `--skip-hidraw` omits Vendor and Feature Report cases when local udev policy
 does not grant read/write access to `/dev/hidraw*`; evdev cases still run.
-Use `--reuse-firmware --spi-loss-only --device-flash-port <device-s3>` for a short
-T26 run against already loaded hardware. This mode does not read or register
-Mirror fixture files; the Device port is used only to reset the intentionally
-offline SPI slave after the no-failover assertion.
+Use `--reuse-firmware --link-loss-only` for a short T26 run against existing
+hardware-E2E images. The link resumes automatically after the fault.
 
-`mise run e2e:dual-wired` flashes only the Host S3 hardware-E2E image. The
-Device S3 keeps its normal production firmware. It selects the Wired fallback,
-measures UART injection through SPI and USB to Linux evdev, and verifies that a
-1 kHz mouse stream preserves its total movement, source rate, delivery time,
-and interarrival tail. Add
-`--reuse-firmware` when calling `e2e/mirror-runner` directly to repeat the
-measurement without flashing either board.
+For latency measurements, use the Host serial port. The runner finds the
+Super Mini USB-Serial-JTAG port and, if needed, asks the running Host to
+switch the Device to it. For older firmware, follow the runner's BOOT+RESET
+prompt.
+
+```sh
+HIDSHIFT_HOST_PORT=/dev/serial/by-id/<host-s3> mise run e2e:dual-wired
+```
+
+The task flashes Device first and then Host, both with `hardware-e2e`, and
+checks that the Device re-enumerates as Wired HID. Set
+`HIDSHIFT_DEVICE_UPDATE_MODE=force-download` to use the ROM handoff path
+(`--device-update-mode force-download` in the runner).
+Update both images together for the USB completion
+measurements. To repeat a run, invoke `e2e/mirror-runner` with
+`--wired-performance-only --reuse-firmware` and the Host port.
+`--wired-runtime-path` routes injections through the ordinary runtime.
+`--wired-async-uart` forces `write_async` even with FIFO space so its call
+duration can be compared with the default synchronous writes.
+
+The JSON in `e2e/results/` reports Linux-observed latency and Host-clock
+latency from normalized ingress through the Device USB IN completion echo.
+Check `keyboard_usb_in_complete` and `mouse_usb_in_complete` for mean ≤ 0.6 ms
+and p99 ≤ 1.1 ms. Both streams must generate within 1% of their requested
+rate, preserve total movement and sequence count, and keep the last quarter's
+completion p95 at most 0.5 ms above the first quarter's p95. The runner saves each
+completed phase so an interrupted run retains its earlier results.
+
+The `*_stages` and stream `stages` fields split ingress, input processing,
+UART dequeue, TX FIFO write, and echo receipt. The input-received timestamp
+marks the runtime dequeue or the fast path's acquisition of the runtime state.
+`uart_write_async` is null when all measured writes were synchronous.
+Device-local fields show queue-to-endpoint-write time for the oldest measured
+input in each USB transfer, and endpoint-write-to-XFRC time on the Device clock.
+Coalesced inputs share those values. Queue depths and `source_timing` distinguish
+pending Device inputs, Host injection deadline lateness, and runtime queue waits.
+`source_timing.fast_retries` counts retries while the Wired fast path is busy.

@@ -102,7 +102,7 @@ pub enum ProfileTransferError {
 
 /// Remembers the final (including storage) result of the most recent commit.
 ///
-/// A flash write can keep Device S3 from servicing SPI long enough for Host S3
+/// A flash write can keep Device S3 from servicing the UART link long enough for Host S3
 /// to establish a fresh transport session. In that case the unacknowledged
 /// PROFILE_COMMIT is replayed without BEGIN/CHUNK records that were already
 /// acknowledged. Replaying the same result keeps the operation idempotent.

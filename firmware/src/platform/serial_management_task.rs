@@ -11,14 +11,16 @@ use hidshift::runtime::RUNTIME_INPUT_QUEUE_CAPACITY;
 use hidshift::runtime::message::RuntimeInputMessage;
 use hidshift::support::SerialLineBuffer;
 
+#[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
+use hidshift::e2e::WIRED_LATENCY_REPORTS_MAX;
 #[cfg(feature = "hardware-e2e")]
 use hidshift::e2e::{E2eCommand, E2ePacket};
 #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
 use hidshift::e2e_mirror::{
-    MirrorE2ePacket, MirrorRawInjectionReceiver, OPCODE_CLEAR_CANDIDATES, OPCODE_DROP_SPI_CELLS,
-    OPCODE_HELLO, OPCODE_INJECT_ENDPOINT_IN, OPCODE_INJECT_SPI_CRC_FAILURE,
+    MirrorE2ePacket, MirrorRawInjectionReceiver, OPCODE_CLEAR_CANDIDATES, OPCODE_HELLO,
+    OPCODE_INJECT_ENDPOINT_IN, OPCODE_INJECT_LINK_CRC_FAILURE, OPCODE_MUTE_LINK,
     OPCODE_READ_MOCK_STATUS, OPCODE_REGISTER_BEGIN, OPCODE_REGISTER_CHUNK, OPCODE_REGISTER_COMMIT,
-    OPCODE_RESET_MOCK_STATUS, OPCODE_SET_CONTROL_RESPONSE, requested_spi_drop_cells,
+    OPCODE_RESET_MOCK_STATUS, OPCODE_SET_CONTROL_RESPONSE, requested_link_mute_ms,
 };
 #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
 use hidshift::interchip::{
@@ -32,10 +34,49 @@ use hidshift::output_target::MirrorCandidateId;
 #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
 use hidshift::runtime::{DeviceTaskCommand, RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY};
 #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
-use static_cell::StaticCell;
+use static_cell::ConstStaticCell;
 
 #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
-static MIRROR_E2E_STAGING: StaticCell<[u8; HSMI_MAX_SIZE]> = StaticCell::new();
+// Taking the preinitialized storage avoids a 16 KiB temporary in the poll
+// frame of the ProCpu executor task.
+static MIRROR_E2E_STAGING: ConstStaticCell<[u8; HSMI_MAX_SIZE]> =
+    ConstStaticCell::new([0; HSMI_MAX_SIZE]);
+
+#[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
+#[inline(never)]
+fn start_wired_packet(
+    packet: E2ePacket,
+    ingress_us: u64,
+    runtime_path: bool,
+) -> Option<(u16, u16)> {
+    let (reports, interval_us) = match packet.command {
+        E2eCommand::Keyboard { .. } | E2eCommand::Mouse { .. } | E2eCommand::Consumer { .. } => {
+            (1, 0)
+        }
+        E2eCommand::MouseStream {
+            reports,
+            interval_us,
+            ..
+        } if (1..=WIRED_LATENCY_REPORTS_MAX).contains(&reports) && interval_us > 0 => {
+            (reports, interval_us)
+        }
+        _ => return None,
+    };
+    let [frame, _, _] = packet.input_frames().ok()?;
+    let sequence = packet.sequence;
+    if interval_us == 0 {
+        crate::e2e_telemetry::record_ingress(sequence, ingress_us);
+    }
+    super::wired_e2e::start_injection(
+        sequence,
+        reports,
+        interval_us,
+        frame?,
+        ingress_us,
+        runtime_path,
+    );
+    Some((reports, interval_us))
+}
 
 #[cfg(feature = "hardware-e2e")]
 async fn enqueue_mouse_stream(
@@ -142,12 +183,6 @@ pub async fn serial_management_task(
         RuntimeInputMessage,
         RUNTIME_INPUT_QUEUE_CAPACITY,
     >,
-    #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))] device_sender: Sender<
-        'static,
-        CriticalSectionRawMutex,
-        DeviceTaskCommand,
-        RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY,
-    >,
     uart: UART0<'static>,
     rx: GPIO44<'static>,
     _boot_session_id: u32,
@@ -163,10 +198,7 @@ pub async fn serial_management_task(
     #[cfg(feature = "hardware-e2e")]
     log::info!("@HIDSHIFT-E2E:READY,1");
     #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
-    let mut mirror_receiver =
-        ProfileTransferReceiver::new(MIRROR_E2E_STAGING.init([0; HSMI_MAX_SIZE]));
-    #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
-    let mut raw_injection_receiver = MirrorRawInjectionReceiver::new();
+    let mut runtime_path = false;
     loop {
         let line = match lines.read_line(&mut uart).await {
             Ok(line) => line,
@@ -176,6 +208,18 @@ pub async fn serial_management_task(
             }
         };
         if let Some(request) = crate::wired_management::decode_request_line(line) {
+            #[cfg(feature = "dual-s3-wired")]
+            if let hidshift::management::ManagementCommand::EnterDeviceUpdateMode(mode) =
+                request.command
+            {
+                let result = super::mirror_uart_task::request_device_update(mode).await;
+                crate::wired_management::print_response(hidshift::management::ManagementResponse {
+                    request_id: request.request_id,
+                    result,
+                    payload: hidshift::management::ManagementResponsePayload::None,
+                });
+                continue;
+            }
             sender
                 .send(RuntimeInputMessage::ManagementRequest {
                     destination: ManagementDestination::DebugSerial,
@@ -189,6 +233,26 @@ pub async fn serial_management_task(
             let sequence = packet.sequence;
             let acknowledge = packet.requests_acknowledgement();
             let ingress_us = Instant::now().as_micros();
+            #[cfg(feature = "dual-s3-wired")]
+            if let Some((reports, interval_us)) =
+                start_wired_packet(packet, ingress_us, runtime_path)
+            {
+                let timing = super::wired_e2e::wait_for_injection().await;
+                if interval_us != 0 {
+                    log::info!(
+                        "@HIDSHIFT-E2E:STREAM,{sequence},{reports},{},{},{},{},{},{},{},{}",
+                        timing.duration_us,
+                        timing.deadline_late_total_us,
+                        timing.deadline_late_max_us,
+                        timing.submit_max_us,
+                        timing.runtime_queue_full,
+                        timing.runtime_submit_total_us,
+                        timing.runtime_submit_count,
+                        timing.fast_retries,
+                    );
+                }
+                continue;
+            }
             if matches!(packet.command, E2eCommand::Hello) {
                 log::info!(
                     "@HIDSHIFT-BRIDGE:CLOCK,{},{},{},{}",
@@ -197,6 +261,32 @@ pub async fn serial_management_task(
                     device_session_id(),
                     Instant::now().as_micros()
                 );
+            }
+            #[cfg(feature = "dual-s3-wired")]
+            if let E2eCommand::ReadWiredLatency {
+                input_sequence,
+                reports,
+            } = packet.command
+            {
+                super::wired_e2e::print_results(sequence, input_sequence, reports).await;
+                continue;
+            }
+            #[cfg(feature = "dual-s3-wired")]
+            if let E2eCommand::SetWiredRuntimePath { enabled } = packet.command {
+                runtime_path = enabled;
+                super::wired_e2e::begin(0, 0);
+                log::info!("@HIDSHIFT-E2E:WIRED_PATH,{sequence},{}", u8::from(enabled));
+                continue;
+            }
+            #[cfg(feature = "dual-s3-wired")]
+            if let E2eCommand::SetWiredAsyncUart { enabled } = packet.command {
+                super::wired_e2e::FORCE_ASYNC_WRITE
+                    .store(enabled, core::sync::atomic::Ordering::Relaxed);
+                log::info!(
+                    "@HIDSHIFT-E2E:WIRED_ASYNC_UART,{sequence},{}",
+                    u8::from(enabled)
+                );
+                continue;
             }
             let mouse_stream = match packet.command {
                 E2eCommand::MouseStream {
@@ -286,204 +376,245 @@ pub async fn serial_management_task(
         }
         #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
         if let Ok(packet) = MirrorE2ePacket::decode_line(line) {
-            match packet.opcode {
-                OPCODE_HELLO => {
-                    log::info!("@HIDSHIFT-MIRROR:READY,{},1", packet.sequence);
-                }
-                OPCODE_REGISTER_BEGIN if packet.payload().len() == 8 => {
-                    mirror_receiver.cancel();
-                    mirror_receiver.clear_committed();
-                    let begin = ProfileBegin {
-                        transfer_id: packet.transfer_id,
-                        total_length: packet.offset,
-                        crc32: read_u32(&packet.payload()[..4]),
-                        profile_hash: read_u32(&packet.payload()[4..8]),
-                    };
-                    match mirror_receiver.begin(begin) {
-                        Ok(()) => log::info!(
-                            "@HIDSHIFT-MIRROR:BEGIN,{},{}",
-                            packet.sequence,
-                            packet.transfer_id
-                        ),
-                        Err(error) => log::warn!(
-                            "@HIDSHIFT-MIRROR:ERROR,{},begin,{:?}",
-                            packet.sequence,
-                            error
-                        ),
-                    }
-                }
-                OPCODE_REGISTER_CHUNK => {
-                    match mirror_receiver.chunk(ProfileChunk {
-                        transfer_id: packet.transfer_id,
-                        offset: packet.offset,
-                        data: packet.payload(),
-                    }) {
-                        Ok(_) => log::info!(
-                            "@HIDSHIFT-MIRROR:CHUNK,{},{}",
-                            packet.sequence,
-                            packet.offset
-                        ),
-                        Err(error) => log::warn!(
-                            "@HIDSHIFT-MIRROR:ERROR,{},chunk,{:?}",
-                            packet.sequence,
-                            error
-                        ),
-                    }
-                }
-                OPCODE_REGISTER_COMMIT => {
-                    let result = mirror_receiver.commit(packet.transfer_id);
-                    if result.status == ProfileResultStatus::Accepted
-                        && let Some((metadata, image)) = mirror_receiver.committed()
-                    {
-                        if let Ok(transfer) = ProfileTransferEncoder::new(
-                            metadata.transfer_id,
-                            metadata.profile_hash,
-                            image,
-                        ) {
-                            for command in transfer {
-                                device_sender.send(command.into()).await;
-                            }
-                            sender
-                                .send(RuntimeInputMessage::MirrorCandidateRegistered {
-                                    candidate: MirrorCandidateId(0),
-                                    stable_id: hidshift::MirrorStableId::synthetic(
-                                        metadata.profile_hash,
-                                    ),
-                                    profile_hash: Some(metadata.profile_hash),
-                                    synthetic: true,
-                                    source_device: None,
-                                })
-                                .await;
-                            log::info!(
-                                "@HIDSHIFT-MIRROR:REGISTERED,{},{},{}",
-                                packet.sequence,
-                                metadata.profile_hash,
-                                metadata.length
-                            );
-                        }
-                    } else {
-                        log::warn!(
-                            "@HIDSHIFT-MIRROR:ERROR,{},commit,{},{}",
-                            packet.sequence,
-                            result.status as u8,
-                            result.reject_reason
-                        );
-                    }
-                }
-                OPCODE_CLEAR_CANDIDATES => {
-                    mirror_receiver.cancel();
-                    mirror_receiver.clear_committed();
-                    sender
-                        .send(RuntimeInputMessage::MirrorCandidateRegistered {
-                            candidate: MirrorCandidateId(0),
-                            stable_id: hidshift::MirrorStableId::synthetic(0),
-                            profile_hash: None,
-                            synthetic: true,
-                            source_device: None,
-                        })
-                        .await;
-                    log::info!("@HIDSHIFT-MIRROR:CLEARED,{}", packet.sequence);
-                }
-                OPCODE_INJECT_ENDPOINT_IN => match raw_injection_receiver.push(&packet) {
-                    Ok(Some(injection)) => {
-                        let report = RawEndpointReport::new(
-                            injection.endpoint_address,
-                            packet.sequence as u16,
-                            injection.data(),
-                        );
-                        let Ok(report) = report else {
-                            log::warn!("@HIDSHIFT-MIRROR:ERROR,{},inject,report", packet.sequence);
-                            continue;
-                        };
-                        device_sender
-                            .send(DeviceTaskCommand::RawEndpointIn(report))
-                            .await;
-                        log::info!(
-                            "@HIDSHIFT-MIRROR:INJECTED,{},{:02x},{}",
-                            packet.sequence,
-                            injection.endpoint_address,
-                            injection.data().len()
-                        );
-                    }
-                    Ok(None) => {}
+            MIRROR_REQUESTS.send(packet).await;
+        }
+    }
+}
+
+// Mirror fixtures include flash transfer and large RuntimeInputMessage sends.
+// Poll them in a sibling task so their stack frames cannot accumulate with
+// the high-rate normalized stream producer on ProCpu.
+#[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
+static MIRROR_REQUESTS: embassy_sync::channel::Channel<
+    CriticalSectionRawMutex,
+    MirrorE2ePacket,
+    1,
+> = embassy_sync::channel::Channel::new();
+
+#[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
+#[embassy_executor::task]
+pub async fn mirror_e2e_task(
+    sender: Sender<
+        'static,
+        CriticalSectionRawMutex,
+        RuntimeInputMessage,
+        RUNTIME_INPUT_QUEUE_CAPACITY,
+    >,
+    #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))] device_sender: Sender<
+        'static,
+        CriticalSectionRawMutex,
+        DeviceTaskCommand,
+        RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY,
+    >,
+) {
+    #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
+    let mut mirror_receiver = ProfileTransferReceiver::new(MIRROR_E2E_STAGING.take());
+    #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
+    let mut raw_injection_receiver = MirrorRawInjectionReceiver::new();
+    loop {
+        let packet = MIRROR_REQUESTS.receive().await;
+        match packet.opcode {
+            OPCODE_HELLO => {
+                log::info!("@HIDSHIFT-MIRROR:READY,{},1", packet.sequence);
+            }
+            OPCODE_REGISTER_BEGIN if packet.payload().len() == 8 => {
+                mirror_receiver.cancel();
+                mirror_receiver.clear_committed();
+                let begin = ProfileBegin {
+                    transfer_id: packet.transfer_id,
+                    total_length: packet.offset,
+                    crc32: read_u32(&packet.payload()[..4]),
+                    profile_hash: read_u32(&packet.payload()[4..8]),
+                };
+                match mirror_receiver.begin(begin) {
+                    Ok(()) => log::info!(
+                        "@HIDSHIFT-MIRROR:BEGIN,{},{}",
+                        packet.sequence,
+                        packet.transfer_id
+                    ),
                     Err(error) => log::warn!(
-                        "@HIDSHIFT-MIRROR:ERROR,{},inject,{:?}",
+                        "@HIDSHIFT-MIRROR:ERROR,{},begin,{:?}",
                         packet.sequence,
                         error
                     ),
-                },
-                OPCODE_SET_CONTROL_RESPONSE if !packet.payload().is_empty() => {
-                    let status = match packet.payload()[0] {
-                        0 => Some(ControlStatus::Success),
-                        1 => Some(ControlStatus::Stall),
-                        2 => Some(ControlStatus::Timeout),
-                        3 => Some(ControlStatus::Disconnected),
-                        4 => Some(ControlStatus::Unsupported),
-                        _ => None,
-                    };
-                    match status.and_then(|status| {
-                        MirrorControlResponse::new(0, status, &packet.payload()[1..]).ok()
-                    }) {
-                        Some(response) => {
-                            sender
-                                .send(RuntimeInputMessage::SyntheticMirrorControlResponse(
-                                    response,
-                                ))
-                                .await;
-                            log::info!(
-                                "@HIDSHIFT-MIRROR:CONTROL_RESPONSE_SET,{},{}",
-                                packet.sequence,
-                                packet.payload().len() - 1
-                            );
-                        }
-                        None => log::warn!(
-                            "@HIDSHIFT-MIRROR:ERROR,{},control-response",
-                            packet.sequence
-                        ),
-                    }
                 }
-                OPCODE_INJECT_SPI_CRC_FAILURE if packet.payload().is_empty() => {
-                    let count = packet.transfer_id.clamp(1, u32::from(u8::MAX));
-                    super::mirror_e2e_fault::request_tx_crc_failures(count);
-                    log::info!(
-                        "@HIDSHIFT-MIRROR:SPI_CRC_ARMED,{},{}",
+            }
+            OPCODE_REGISTER_CHUNK => {
+                match mirror_receiver.chunk(ProfileChunk {
+                    transfer_id: packet.transfer_id,
+                    offset: packet.offset,
+                    data: packet.payload(),
+                }) {
+                    Ok(_) => log::info!(
+                        "@HIDSHIFT-MIRROR:CHUNK,{},{}",
                         packet.sequence,
-                        count
-                    );
+                        packet.offset
+                    ),
+                    Err(error) => log::warn!(
+                        "@HIDSHIFT-MIRROR:ERROR,{},chunk,{:?}",
+                        packet.sequence,
+                        error
+                    ),
                 }
-                OPCODE_DROP_SPI_CELLS => match requested_spi_drop_cells(&packet) {
-                    Some(count) => {
-                        super::mirror_e2e_fault::request_spi_cell_drops(count);
+            }
+            OPCODE_REGISTER_COMMIT => {
+                let result = mirror_receiver.commit(packet.transfer_id);
+                if result.status == ProfileResultStatus::Accepted
+                    && let Some((metadata, image)) = mirror_receiver.committed()
+                {
+                    if let Ok(transfer) = ProfileTransferEncoder::new(
+                        metadata.transfer_id,
+                        metadata.profile_hash,
+                        image,
+                    ) {
+                        for command in transfer {
+                            device_sender.send(command.into()).await;
+                        }
+                        sender
+                            .send(RuntimeInputMessage::MirrorCandidateRegistered {
+                                candidate: MirrorCandidateId(0),
+                                stable_id: hidshift::MirrorStableId::synthetic(
+                                    metadata.profile_hash,
+                                ),
+                                profile_hash: Some(metadata.profile_hash),
+                                synthetic: true,
+                                source_device: None,
+                            })
+                            .await;
                         log::info!(
-                            "@HIDSHIFT-MIRROR:SPI_DROP_ARMED,{},{}",
+                            "@HIDSHIFT-MIRROR:REGISTERED,{},{},{}",
                             packet.sequence,
-                            count
+                            metadata.profile_hash,
+                            metadata.length
                         );
                     }
-                    None => {
-                        log::warn!("@HIDSHIFT-MIRROR:ERROR,{},spi-drop", packet.sequence)
-                    }
-                },
-                OPCODE_READ_MOCK_STATUS => {
-                    let status = super::mirror_e2e_fault::snapshot();
-                    log::info!(
-                        "@HIDSHIFT-MIRROR:MOCK_STATUS,{},{},{},{}",
+                } else {
+                    log::warn!(
+                        "@HIDSHIFT-MIRROR:ERROR,{},commit,{},{}",
                         packet.sequence,
-                        status.crc_failures_remaining,
-                        status.crc_failures_injected,
-                        status.crc_retransmissions_observed
+                        result.status as u8,
+                        result.reject_reason
                     );
                 }
-                OPCODE_RESET_MOCK_STATUS => {
-                    super::mirror_e2e_fault::reset();
-                    log::info!("@HIDSHIFT-MIRROR:MOCK_STATUS_RESET,{}", packet.sequence);
-                }
-                _ => log::warn!(
-                    "@HIDSHIFT-MIRROR:ERROR,{},opcode,{}",
-                    packet.sequence,
-                    packet.opcode
-                ),
             }
+            OPCODE_CLEAR_CANDIDATES => {
+                mirror_receiver.cancel();
+                mirror_receiver.clear_committed();
+                sender
+                    .send(RuntimeInputMessage::MirrorCandidateRegistered {
+                        candidate: MirrorCandidateId(0),
+                        stable_id: hidshift::MirrorStableId::synthetic(0),
+                        profile_hash: None,
+                        synthetic: true,
+                        source_device: None,
+                    })
+                    .await;
+                log::info!("@HIDSHIFT-MIRROR:CLEARED,{}", packet.sequence);
+            }
+            OPCODE_INJECT_ENDPOINT_IN => match raw_injection_receiver.push(&packet) {
+                Ok(Some(injection)) => {
+                    let report = RawEndpointReport::new(
+                        injection.endpoint_address,
+                        packet.sequence as u16,
+                        injection.data(),
+                    );
+                    let Ok(report) = report else {
+                        log::warn!("@HIDSHIFT-MIRROR:ERROR,{},inject,report", packet.sequence);
+                        continue;
+                    };
+                    sender
+                        .send(RuntimeInputMessage::DeviceCommandRequested(
+                            DeviceTaskCommand::RawEndpointIn(report),
+                        ))
+                        .await;
+                    log::info!(
+                        "@HIDSHIFT-MIRROR:INJECTED,{},{:02x},{}",
+                        packet.sequence,
+                        injection.endpoint_address,
+                        injection.data().len()
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => log::warn!(
+                    "@HIDSHIFT-MIRROR:ERROR,{},inject,{:?}",
+                    packet.sequence,
+                    error
+                ),
+            },
+            OPCODE_SET_CONTROL_RESPONSE if !packet.payload().is_empty() => {
+                let status = match packet.payload()[0] {
+                    0 => Some(ControlStatus::Success),
+                    1 => Some(ControlStatus::Stall),
+                    2 => Some(ControlStatus::Timeout),
+                    3 => Some(ControlStatus::Disconnected),
+                    4 => Some(ControlStatus::Unsupported),
+                    _ => None,
+                };
+                match status.and_then(|status| {
+                    MirrorControlResponse::new(0, status, &packet.payload()[1..]).ok()
+                }) {
+                    Some(response) => {
+                        sender
+                            .send(RuntimeInputMessage::SyntheticMirrorControlResponse(
+                                response,
+                            ))
+                            .await;
+                        log::info!(
+                            "@HIDSHIFT-MIRROR:CONTROL_RESPONSE_SET,{},{}",
+                            packet.sequence,
+                            packet.payload().len() - 1
+                        );
+                    }
+                    None => log::warn!(
+                        "@HIDSHIFT-MIRROR:ERROR,{},control-response",
+                        packet.sequence
+                    ),
+                }
+            }
+            OPCODE_INJECT_LINK_CRC_FAILURE if packet.payload().is_empty() => {
+                let count = packet.transfer_id.clamp(1, u32::from(u8::MAX));
+                super::mirror_e2e_fault::request_tx_crc_failures(count);
+                log::info!(
+                    "@HIDSHIFT-MIRROR:LINK_CRC_ARMED,{},{}",
+                    packet.sequence,
+                    count
+                );
+            }
+            OPCODE_MUTE_LINK => match requested_link_mute_ms(&packet) {
+                Some(duration_ms) => {
+                    super::mirror_e2e_fault::request_link_mute(
+                        Instant::now().as_millis(),
+                        duration_ms,
+                    );
+                    log::info!(
+                        "@HIDSHIFT-MIRROR:LINK_MUTE_ARMED,{},{}",
+                        packet.sequence,
+                        duration_ms
+                    );
+                }
+                None => {
+                    log::warn!("@HIDSHIFT-MIRROR:ERROR,{},link-mute", packet.sequence)
+                }
+            },
+            OPCODE_READ_MOCK_STATUS => {
+                let status = super::mirror_e2e_fault::snapshot();
+                log::info!(
+                    "@HIDSHIFT-MIRROR:MOCK_STATUS,{},{},{},{}",
+                    packet.sequence,
+                    status.crc_failures_remaining,
+                    status.crc_failures_injected,
+                    status.crc_retransmissions_observed
+                );
+            }
+            OPCODE_RESET_MOCK_STATUS => {
+                super::mirror_e2e_fault::reset();
+                log::info!("@HIDSHIFT-MIRROR:MOCK_STATUS_RESET,{}", packet.sequence);
+            }
+            _ => log::warn!(
+                "@HIDSHIFT-MIRROR:ERROR,{},opcode,{}",
+                packet.sequence,
+                packet.opcode
+            ),
         }
     }
 }

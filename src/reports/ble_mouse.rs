@@ -13,27 +13,27 @@ impl MouseReport {
         Self { bytes }
     }
     pub const fn from_mouse(report: MouseInputReport) -> Self {
-        let x = report.x.to_le_bytes();
-        let y = report.y.to_le_bytes();
-        Self {
-            bytes: [
-                report.buttons.bits(),
-                x[0],
-                x[1],
-                y[0],
-                y[1],
-                report.wheel as u8,
-                report.pan as u8,
-            ],
-        }
+        Self::from_movement(
+            report.buttons.bits(),
+            MouseMovement {
+                x: report.x,
+                y: report.y,
+                wheel: report.wheel,
+                pan: report.pan,
+            },
+        )
     }
 
-    pub fn from_frame(buttons: MouseButtons, movement: MouseMovement) -> Self {
+    pub const fn from_frame(buttons: MouseButtons, movement: MouseMovement) -> Self {
+        Self::from_movement(buttons.bits(), movement)
+    }
+
+    pub(crate) const fn from_movement(buttons: u8, movement: MouseMovement) -> Self {
         let x = movement.x.to_le_bytes();
         let y = movement.y.to_le_bytes();
         Self {
             bytes: [
-                buttons.bits(),
+                buttons,
                 x[0],
                 x[1],
                 y[0],

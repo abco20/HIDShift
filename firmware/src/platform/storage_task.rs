@@ -1,15 +1,15 @@
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::{Receiver, Sender};
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_hal::peripherals::FLASH;
+#[cfg(not(feature = "dual-s3-wired"))]
 use esp_hal::{peripherals::Interrupt, system::Cpu};
 use hidshift::ids::HostId;
+use hidshift::runtime::RUNTIME_INPUT_QUEUE_CAPACITY;
 use hidshift::runtime::bootstrap::storage_with_default_target;
 use hidshift::runtime::message::RuntimeInputMessage;
-use hidshift::runtime::{
-    RUNTIME_INPUT_QUEUE_CAPACITY, RUNTIME_STORAGE_COMMAND_QUEUE_CAPACITY, StorageTaskCommand,
-};
 use hidshift::storage::{
     QuiescedPersistCompletion, QuiescedPersistCompletionAction, StorageError, StorageHealth,
     StoragePersistPriority, StoragePersistence, StorageSlotBackend, StorageState,
@@ -28,14 +28,42 @@ pub const STORAGE_ACTIVE_BLE_RETRY_MS: u64 = 1_000;
 pub const STORAGE_CRITICAL_FORCE_QUIESCE_MS: u64 = 5_000;
 const STORAGE_QUIESCE_HANDSHAKE_TIMEOUT_MS: u64 = 2_000;
 
+static RESTORED_STORAGE: static_cell::StaticCell<StorageState> = static_cell::StaticCell::new();
+static PERSIST_SLOT: critical_section::Mutex<
+    core::cell::RefCell<Option<(StorageState, StoragePersistPriority)>>,
+> = critical_section::Mutex::new(core::cell::RefCell::new(None));
+static PERSIST_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+pub fn publish_storage_snapshot(state: StorageState, priority: StoragePersistPriority) {
+    // The runtime is the sole producer. It must be able to publish while
+    // storage is waiting for a fresh snapshot through the BLE barrier.
+    critical_section::with(|cs| {
+        let mut slot = PERSIST_SLOT.borrow_ref_mut(cs);
+        let priority = slot
+            .as_ref()
+            .map_or(priority, |(_, old)| (*old).max(priority));
+        *slot = Some((state, priority));
+    });
+    PERSIST_READY.signal(());
+}
+
+pub fn storage_pending() -> bool {
+    critical_section::with(|cs| PERSIST_SLOT.borrow_ref(cs).is_some())
+}
+
+async fn next_snapshot() -> (StorageState, StoragePersistPriority) {
+    loop {
+        if let Some(snapshot) = critical_section::with(|cs| PERSIST_SLOT.borrow_ref_mut(cs).take())
+        {
+            return snapshot;
+        }
+        PERSIST_READY.wait().await;
+    }
+}
+
 #[embassy_executor::task]
 pub async fn storage_command_task(
-    receiver: Receiver<
-        'static,
-        CriticalSectionRawMutex,
-        StorageTaskCommand,
-        RUNTIME_STORAGE_COMMAND_QUEUE_CAPACITY,
-    >,
+    factory_reset: Receiver<'static, CriticalSectionRawMutex, (), 1>,
     runtime_input: Sender<
         'static,
         CriticalSectionRawMutex,
@@ -72,15 +100,13 @@ pub async fn storage_command_task(
         .await;
     let restored_state = restore_latest_storage_state(&backend);
     ble_restore.send(restored_state.clone()).await;
-    if let Some(state) = restored_state {
+    let state = if let Some(state) = restored_state {
         let had_active_target = state.last_active_host.is_some();
         let state = storage_with_default_target(&state, HostId(1));
         if !had_active_target {
             log::info!("firmware: storage has no active target; restoring default host=1");
         }
-        runtime_input
-            .send(RuntimeInputMessage::RestoreStorage(state))
-            .await;
+        state
     } else {
         let state = StorageState::new(0);
         let state = storage_with_default_target(&state, HostId(1));
@@ -88,17 +114,16 @@ pub async fn storage_command_task(
         log::info!("firmware: storage empty; restoring default active target host=1");
         #[cfg(feature = "dual-s3-wired")]
         log::info!("firmware: storage empty; restoring default wired target");
-        runtime_input
-            .send(RuntimeInputMessage::RestoreStorage(state))
-            .await;
-    }
+        state
+    };
+    let stored = RESTORED_STORAGE.init(state);
+    runtime_input
+        .send(RuntimeInputMessage::RestoreStorage(stored))
+        .await;
     loop {
         if backend_health == StorageHealth::Unavailable {
-            let command = receiver.receive().await;
-            log::error!(
-                "firmware: rejected storage command {:?} because flash is unavailable",
-                command
-            );
+            let _ = select(factory_reset.receive(), next_snapshot()).await;
+            log::error!("firmware: rejected storage request because flash is unavailable");
             runtime_input
                 .send(RuntimeInputMessage::DiagnosticsEvent(
                     hidshift::runtime::RuntimeDiagnosticsEvent::FlashWrite { success: false },
@@ -109,17 +134,21 @@ pub async fn storage_command_task(
         let now_ms = Instant::now().as_millis();
         match storage_policy.evaluate(&persistence, now_ms, active_ble_connections()) {
             StorageTaskAction::AwaitCommand => {
-                let command = receiver.receive().await;
-                handle_storage_command(
-                    command,
-                    &mut persistence,
-                    &mut backend,
-                    runtime_input,
-                    ble_quiesce_request,
-                    ble_quiesce_ready,
-                    ble_quiesce_done,
-                )
-                .await;
+                match select(factory_reset.receive(), next_snapshot()).await {
+                    Either::First(_) => {
+                        reset_storage(
+                            &mut backend,
+                            runtime_input,
+                            ble_quiesce_request,
+                            ble_quiesce_ready,
+                            ble_quiesce_done,
+                        )
+                        .await
+                    }
+                    Either::Second((state, priority)) => {
+                        stage_storage_snapshot(&mut persistence, state, priority)
+                    }
+                }
             }
             StorageTaskAction::WaitForDeadline { delay_ms }
             | StorageTaskAction::DeferForActiveBle { delay_ms } => {
@@ -133,16 +162,15 @@ pub async fn storage_command_task(
                         persistence.pending_priority()
                     );
                 }
-                match select(
-                    receiver.receive(),
+                match embassy_futures::select::select3(
+                    factory_reset.receive(),
+                    next_snapshot(),
                     Timer::after(Duration::from_millis(delay_ms)),
                 )
                 .await
                 {
-                    Either::First(command) => {
-                        handle_storage_command(
-                            command,
-                            &mut persistence,
+                    embassy_futures::select::Either3::First(_) => {
+                        reset_storage(
                             &mut backend,
                             runtime_input,
                             ble_quiesce_request,
@@ -151,7 +179,10 @@ pub async fn storage_command_task(
                         )
                         .await
                     }
-                    Either::Second(()) => {}
+                    embassy_futures::select::Either3::Second((state, priority)) => {
+                        stage_storage_snapshot(&mut persistence, state, priority);
+                    }
+                    embassy_futures::select::Either3::Third(()) => {}
                 }
             }
             StorageTaskAction::QuiesceAndPersist { forced } => {
@@ -169,10 +200,13 @@ pub async fn storage_command_task(
                     resume_ble_after_flash_write(ble_quiesce_done).await;
                     continue;
                 };
+                // The runtime stays paused until the write is done. Its
+                // barrier snapshot already includes any queued publication.
+                critical_section::with(|cs| *PERSIST_SLOT.borrow_ref_mut(cs) = None);
                 persistence.stage_quiesce_snapshot(state, Instant::now().as_millis());
-                let usb_interrupt_guard = UsbInterruptQuiesceGuard::new();
+                let flash_interrupt_guard = FlashInterruptQuiesceGuard::new();
                 let persisted = persist_due_storage_snapshot(&mut persistence, &mut backend);
-                drop(usb_interrupt_guard);
+                drop(flash_interrupt_guard);
                 let next_health = persistence.effective_health(backend_health);
                 let health_change = if next_health != reported_storage_health {
                     reported_storage_health = next_health;
@@ -197,9 +231,7 @@ pub async fn storage_command_task(
     }
 }
 
-async fn handle_storage_command(
-    command: StorageTaskCommand,
-    persistence: &mut StoragePersistence,
+async fn reset_storage(
     backend: &mut FirmwareStorageBackend,
     runtime_input: Sender<
         'static,
@@ -211,32 +243,25 @@ async fn handle_storage_command(
     ble_quiesce_ready: Receiver<'static, CriticalSectionRawMutex, Option<StorageState>, 1>,
     ble_quiesce_done: Sender<'static, CriticalSectionRawMutex, (), 1>,
 ) {
-    match command {
-        StorageTaskCommand::Persist { state, priority } => {
-            stage_storage_snapshot(persistence, state, priority)
+    log::warn!("firmware: factory reset requested; quiescing BLE");
+    let _ = quiesce_ble_for_flash_write(ble_quiesce_request, ble_quiesce_ready).await;
+    let flash_interrupt_guard = FlashInterruptQuiesceGuard::new();
+    let result = backend.factory_reset();
+    drop(flash_interrupt_guard);
+    match result {
+        Ok(()) => {
+            log::warn!("firmware: factory reset complete; rebooting");
+            Timer::after(Duration::from_millis(100)).await;
+            esp_hal::system::software_reset();
         }
-        StorageTaskCommand::FactoryReset => {
-            log::warn!("firmware: factory reset requested; quiescing BLE");
-            let _ = quiesce_ble_for_flash_write(ble_quiesce_request, ble_quiesce_ready).await;
-            let usb_interrupt_guard = UsbInterruptQuiesceGuard::new();
-            let result = backend.factory_reset();
-            drop(usb_interrupt_guard);
-            match result {
-                Ok(()) => {
-                    log::warn!("firmware: factory reset complete; rebooting");
-                    Timer::after(Duration::from_millis(100)).await;
-                    esp_hal::system::software_reset();
-                }
-                Err(error) => {
-                    log::error!("firmware: factory reset failed {:?}", error);
-                    complete_quiesced_persist(
-                        QuiescedPersistCompletion::new(None, false),
-                        runtime_input,
-                        ble_quiesce_done,
-                    )
-                    .await;
-                }
-            }
+        Err(error) => {
+            log::error!("firmware: factory reset failed {:?}", error);
+            complete_quiesced_persist(
+                QuiescedPersistCompletion::new(None, false),
+                runtime_input,
+                ble_quiesce_done,
+            )
+            .await;
         }
     }
 }
@@ -311,13 +336,14 @@ async fn complete_quiesced_persist(
     }
 }
 
-struct UsbInterruptQuiesceGuard {
-    active: bool,
-}
+struct FlashInterruptQuiesceGuard;
 
-impl UsbInterruptQuiesceGuard {
+impl FlashInterruptQuiesceGuard {
     fn new() -> Self {
         log::info!("firmware: storage_command disabling cache-unsafe interrupts for flash write");
+        // On dual S3 the flash backend parks AppCpu, which owns USB and
+        // UART1. Never map its peripheral interrupts onto ProCpu.
+        #[cfg(not(feature = "dual-s3-wired"))]
         esp_hal::interrupt::disable(Cpu::ProCpu, Interrupt::USB);
         // The BLE task has already dropped its controller future. Ensure a
         // pending radio interrupt cannot enter esp-radio while flash erase
@@ -330,17 +356,14 @@ impl UsbInterruptQuiesceGuard {
             bt.disable_rwble_interrupt_on_all_cores();
             bt.disable_bb_interrupt_on_all_cores();
         }
-        Self { active: true }
+        Self
     }
 }
 
-impl Drop for UsbInterruptQuiesceGuard {
+impl Drop for FlashInterruptQuiesceGuard {
     fn drop(&mut self) {
-        if self.active {
-            esp_hal::interrupt::enable(Interrupt::USB, esp_hal::interrupt::Priority::max());
-            self.active = false;
-            log::info!("firmware: storage_command restored USB interrupt");
-        }
+        #[cfg(not(feature = "dual-s3-wired"))]
+        esp_hal::interrupt::enable(Interrupt::USB, esp_hal::interrupt::Priority::max());
     }
 }
 

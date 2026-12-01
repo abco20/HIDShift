@@ -5,10 +5,15 @@
 # Keep lifecycle and fault logs by default. Bench builds can override this with
 # ESP_LOG=debug or ESP_LOG=trace.
 ESP_LOG = { value = "info", force = false }
+ESP_HAL_CONFIG_USE_RWTEXT_LD_HOOK = "true"
+ESP_HAL_CONFIG_USE_RWDATA_LD_HOOK = "true"
+# On ESP32-S3 the low 32 KiB of the 64 KiB D-cache SRAM window is
+# available as DRAM with this setting. The dual-S3 image uses it after boot.
+ESP_HAL_CONFIG_DATA_CACHE_SIZE = { value = "32KB", force = true }
 
 [target.xtensa-esp32s3-none-elf]
 runner = "espflash flash --monitor"
-rustflags = ["-C", "link-arg=-Tlinkall.x"]
+rustflags = ["-C", "link-arg=-Tlinkall.x", "-C", "link-arg=-Twired_work_ram.x"]
 
 [target.xtensa-esp32-none-elf]
 runner = "espflash flash --monitor"

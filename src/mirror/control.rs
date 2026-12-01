@@ -15,7 +15,7 @@ pub struct PendingMirrorControl {
     pub deadline_ms: u64,
 }
 
-/// Owns the single EP0 request that may be forwarded across the SPI link.
+/// Owns the single EP0 request that may be forwarded across the inter-chip link.
 ///
 /// The USB adapter remains responsible for holding and completing EP0; this
 /// state machine owns IDs, timeout policy, and rejection of stale responses.

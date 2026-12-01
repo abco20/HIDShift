@@ -149,52 +149,17 @@ pub enum FrameError {
 }
 
 pub fn encode_stream(frame: &Frame) -> Vec<u8, STREAM_FRAME_CAPACITY> {
-    let source = frame.encode();
-    let mut encoded = Vec::new();
-    let mut code_index = 0;
-    let _ = encoded.push(0);
-    let mut code = 1u8;
-    for byte in source {
-        if byte == 0 {
-            encoded[code_index] = code;
-            code_index = encoded.len();
-            let _ = encoded.push(0);
-            code = 1;
-        } else {
-            let _ = encoded.push(byte);
-            code += 1;
-            if code == 0xff {
-                encoded[code_index] = code;
-                code_index = encoded.len();
-                let _ = encoded.push(0);
-                code = 1;
-            }
-        }
-    }
-    encoded[code_index] = code;
+    let mut encoded = crate::cobs::encode(&frame.encode()).unwrap_or_default();
     let _ = encoded.push(0);
     encoded
 }
 
 pub fn decode_stream(bytes: &[u8]) -> Result<Frame, FrameError> {
     let encoded = bytes.strip_suffix(&[0]).unwrap_or(bytes);
-    let mut decoded = Vec::<u8, FRAME_CAPACITY>::new();
-    let mut index = 0;
-    while index < encoded.len() {
-        let code = encoded[index] as usize;
-        if code == 0 || index + code > encoded.len() + 1 {
-            return Err(FrameError::MalformedCobs);
-        }
-        index += 1;
-        let end = index + code - 1;
-        decoded
-            .extend_from_slice(&encoded[index..end])
-            .map_err(|_| FrameError::PayloadTooLarge)?;
-        index = end;
-        if code != 0xff && index < encoded.len() {
-            decoded.push(0).map_err(|_| FrameError::PayloadTooLarge)?;
-        }
-    }
+    let decoded = crate::cobs::decode::<FRAME_CAPACITY>(encoded).map_err(|error| match error {
+        crate::cobs::CobsError::Capacity => FrameError::PayloadTooLarge,
+        crate::cobs::CobsError::Malformed => FrameError::MalformedCobs,
+    })?;
     Frame::decode(&decoded)
 }
 

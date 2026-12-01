@@ -184,6 +184,7 @@ source "$export_file"
 
 espflash flash \
   --chip esp32s3 \
+  --flash-mode dio --flash-freq 80mhz \
   --port "$HIDSHIFT_HOST_PORT" \
   --partition-table partitions/bridge.csv \
   --target-app-partition ota_0 \
@@ -191,22 +192,24 @@ espflash flash \
 """
 
 [tasks."device-firmware:flash"]
-description = "Flash the native USB Device firmware using HIDSHIFT_DEVICE_PORT"
+description = "Flash the native USB Device firmware via Host-managed USB-JTAG handoff"
 depends = ["device-firmware:build"]
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
-: "${HIDSHIFT_DEVICE_PORT:?Set HIDSHIFT_DEVICE_PORT to the Device S3 UART path}"
+args=(--device-update-mode "${HIDSHIFT_DEVICE_UPDATE_MODE:-usb-jtag}")
+if [[ -n "${HIDSHIFT_HOST_PORT:-}" ]]; then
+  args+=(--host-port "$HIDSHIFT_HOST_PORT")
+fi
+if [[ -n "${HIDSHIFT_DEVICE_PORT:-}" ]]; then
+  args+=(--device-flash-port "$HIDSHIFT_DEVICE_PORT")
+fi
+if [[ "${HIDSHIFT_DEVICE_USB_JTAG:-1}" == 0 ]]; then
+  args+=(--device-uart)
+fi
 
-export_file="$MISE_PROJECT_ROOT/.mise/esp/export-esp.sh"
-source "$export_file"
-
-espflash flash \
-  --chip esp32s3 \
-  --port "$HIDSHIFT_DEVICE_PORT" \
-  --partition-table partitions/bridge.csv \
-  --target-app-partition ota_0 \
-  device-firmware/target/xtensa-esp32s3-none-elf/release/hidshift-device
+mise exec -- cargo run --locked --manifest-path e2e/mirror-runner/Cargo.toml -- \
+  --device-image device-firmware/target/xtensa-esp32s3-none-elf/release/hidshift-device "${args[@]}"
 """
 
 [tasks."firmware:check"]
@@ -259,6 +262,7 @@ source "$export_file"
 
 espflash flash \
   --chip esp32s3 \
+  --flash-mode dio --flash-freq 80mhz \
   --partition-table partitions/bridge.csv \
   --target-app-partition ota_0 \
 target/xtensa-esp32s3-none-elf/release/firmware
@@ -271,7 +275,7 @@ run = "e2e/pc-smoke.sh"
 [tasks."e2e:linux"]
 description = "Run the primary one-DUT Linux BLE input, latency, and stability suite"
 run = """
-mise exec -- cargo run --locked --manifest-path e2e/runner/Cargo.toml -- \
+mise exec -- cargo run --locked --manifest-path e2e/runner/Cargo.toml --bin hidshift-e2e -- \
   --linux-only \
   --latency-samples 200 \
   --stability-seconds 120
@@ -280,13 +284,13 @@ mise exec -- cargo run --locked --manifest-path e2e/runner/Cargo.toml -- \
 [tasks."e2e:radio"]
 description = "Run the optional DUT plus Probe direct-radio and retained-session suite"
 run = """
-mise exec -- cargo run --locked --manifest-path e2e/runner/Cargo.toml -- \
+mise exec -- cargo run --locked --manifest-path e2e/runner/Cargo.toml --bin hidshift-e2e -- \
   --latency-samples 200 \
   --stability-seconds 120
 """
 
 [tasks."e2e:dual"]
-description = "Run the dual-S3 exact USB presentation and SPI suite"
+description = "Run the dual-S3 exact USB presentation and UART suite"
 run = """
 set -eu
 : "${HIDSHIFT_HOST_PORT:?Set HIDSHIFT_HOST_PORT to the Host S3 serial path}"
@@ -297,12 +301,19 @@ mise exec -- cargo run --locked --manifest-path e2e/mirror-runner/Cargo.toml -- 
 """
 
 [tasks."e2e:dual-wired"]
-description = "Measure the dual-S3 Wired path without changing Device firmware"
+description = "Flash both hardware-E2E images and measure the dual-S3 Wired path"
 run = """
 set -eu
 : "${HIDSHIFT_HOST_PORT:?Set HIDSHIFT_HOST_PORT to the Host S3 serial path}"
+set -- --device-update-mode "${HIDSHIFT_DEVICE_UPDATE_MODE:-usb-jtag}"
+if [ -n "${HIDSHIFT_DEVICE_PORT:-}" ]; then
+  set -- "$@" --device-flash-port "$HIDSHIFT_DEVICE_PORT"
+fi
+if [ "${HIDSHIFT_DEVICE_USB_JTAG:-1}" = 0 ]; then
+  set -- "$@" --device-uart
+fi
 mise exec -- cargo run --locked --manifest-path e2e/mirror-runner/Cargo.toml -- \
   --host-port "$HIDSHIFT_HOST_PORT" \
   --wired-performance-only \
-  --latency-samples 200
+  --latency-samples 200 "$@"
 """

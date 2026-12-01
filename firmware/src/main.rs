@@ -4,6 +4,8 @@
 extern crate alloc;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(feature = "dual-s3-wired")]
+use embassy_executor::SendSpawner;
 use embassy_executor::{SpawnError, SpawnToken, Spawner};
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -18,11 +20,14 @@ use esp_hal::interrupt::software::SoftwareInterruptControl;
 use esp_hal::ram;
 use esp_hal::system::Stack;
 use esp_hal::timer::timg::{MwdtStage, TimerGroup, Wdt};
-use esp32s3_platform::ble_hid_task::BleRuntimeSnapshot;
 use esp32s3_platform::ble_hid_task::active_ble_connections;
+use esp32s3_platform::ble_hid_task::{BleRuntimeSnapshot, BleTaskResources};
 use esp32s3_platform::button_task::control_task;
 #[cfg(feature = "dual-s3-wired")]
-use esp32s3_platform::mirror_spi_task::MirrorSpiResources;
+use esp32s3_platform::mirror_uart_task::{
+    DeviceCommandSender, MirrorUartResources, WIRED_INPUT_QUEUE_CAPACITY, WiredInput,
+    WiredInputSender,
+};
 use esp32s3_platform::storage_task::storage_command_task;
 use esp32s3_platform::usb_host_task::usb_input_task;
 use hidshift::DefaultRuntimeOwner;
@@ -32,9 +37,8 @@ use hidshift::runtime::message::RuntimeInputMessage;
 use hidshift::runtime::{
     BleCommandLane, BleTaskCommand, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY,
     RUNTIME_BLE_NOTIFY_COMMAND_QUEUE_CAPACITY, RUNTIME_INPUT_QUEUE_CAPACITY,
-    RUNTIME_STATUS_COMMAND_QUEUE_CAPACITY, RUNTIME_STORAGE_COMMAND_QUEUE_CAPACITY,
-    RUNTIME_USB_COMMAND_QUEUE_CAPACITY, RuntimeDiagnosticsEvent, StatusTaskCommand,
-    StorageTaskCommand, UsbHostTaskCommand,
+    RUNTIME_STATUS_COMMAND_QUEUE_CAPACITY, RUNTIME_USB_COMMAND_QUEUE_CAPACITY,
+    RuntimeDiagnosticsEvent, StatusTaskCommand, UsbHostTaskCommand,
 };
 #[cfg(feature = "dual-s3-wired")]
 use hidshift::runtime::{DeviceTaskCommand, RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY};
@@ -70,16 +74,18 @@ static USB_COMMAND_CHANNEL: Channel<
     RUNTIME_USB_COMMAND_QUEUE_CAPACITY,
 > = Channel::new();
 #[cfg(feature = "dual-s3-wired")]
+static WIRED_INPUT_CHANNEL: Channel<
+    CriticalSectionRawMutex,
+    WiredInput,
+    WIRED_INPUT_QUEUE_CAPACITY,
+> = Channel::new();
+#[cfg(feature = "dual-s3-wired")]
 static DEVICE_COMMAND_CHANNEL: Channel<
     CriticalSectionRawMutex,
     DeviceTaskCommand,
     RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY,
 > = Channel::new();
-static STORAGE_COMMAND_CHANNEL: Channel<
-    CriticalSectionRawMutex,
-    StorageTaskCommand,
-    RUNTIME_STORAGE_COMMAND_QUEUE_CAPACITY,
-> = Channel::new();
+static FACTORY_RESET_CHANNEL: Channel<CriticalSectionRawMutex, (), 1> = Channel::new();
 static BLE_RESTORE_CHANNEL: Channel<CriticalSectionRawMutex, Option<StorageState>, 1> =
     Channel::new();
 static BLE_QUIESCE_REQUEST_CHANNEL: Channel<CriticalSectionRawMutex, (), 1> = Channel::new();
@@ -107,36 +113,50 @@ static BLE_EXECUTOR: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new()
 #[cfg(not(feature = "dual-s3-wired"))]
 static BLE_CORE_STACK: StaticCell<Stack<BLE_CORE_STACK_SIZE>> = StaticCell::new();
 #[cfg(feature = "dual-s3-wired")]
-// Task futures live in static pools; 24 KiB is execution stack headroom while
-// keeping Rust BSS below the radio controller's high-DRAM working region.
+// Thread mode and interrupt execution share the 24 KiB AppCpu stack.
+// Allocate it outside the DRAM shared with the IRAM code and radio.
 const WIRED_CORE_STACK_SIZE: usize = 24 * 1024;
 #[cfg(feature = "dual-s3-wired")]
 static WIRED_EXECUTOR: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
 #[cfg(feature = "dual-s3-wired")]
-static WIRED_CORE_STACK: StaticCell<Stack<WIRED_CORE_STACK_SIZE>> = StaticCell::new();
+static WIRED_INTERRUPT_EXECUTOR: StaticCell<esp_rtos::embassy::InterruptExecutor<2>> =
+    StaticCell::new();
+#[cfg(feature = "dual-s3-wired")]
+static WIRED_IO_SPAWNER: embassy_sync::once_lock::OnceLock<SendSpawner> =
+    embassy_sync::once_lock::OnceLock::new();
+#[cfg(feature = "dual-s3-wired")]
+#[unsafe(link_section = ".wired_work_ram.stack")]
+static mut WIRED_CORE_STACK: core::mem::MaybeUninit<Stack<WIRED_CORE_STACK_SIZE>> =
+    core::mem::MaybeUninit::uninit();
 static CHANNEL_TASK_SINK: StaticCell<ChannelTaskSink> = StaticCell::new();
 static PENDING_USB_COMMANDS: ConstStaticCell<
     [Option<UsbHostTaskCommand>; RUNTIME_USB_COMMAND_QUEUE_CAPACITY],
 > = ConstStaticCell::new([None; RUNTIME_USB_COMMAND_QUEUE_CAPACITY]);
+#[cfg(not(feature = "dual-s3-wired"))]
 static RUNTIME_OWNER_STORAGE: ConstStaticCell<DefaultRuntimeOwner> =
     ConstStaticCell::new(DefaultRuntimeOwner::new(0));
+
+// The runtime task owns configuration and routing transitions. Ingress can
+// borrow its state for a synchronous Wired input transaction. The lease is
+// held through output dispatch so a release cannot overtake earlier input.
+#[cfg(feature = "dual-s3-wired")]
+static RUNTIME_OWNER_STORAGE: embassy_sync::mutex::Mutex<
+    CriticalSectionRawMutex,
+    DefaultRuntimeOwner,
+> = embassy_sync::mutex::Mutex::new(DefaultRuntimeOwner::new(0));
+#[cfg(feature = "dual-s3-wired")]
+static WIRED_FAST_READY: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "dual-s3-wired")]
 struct WiredCoreResources {
     cpu_control: esp_hal::peripherals::CPU_CTRL<'static>,
     interrupt: esp_hal::interrupt::software::SoftwareInterrupt<'static, 1>,
+    io_interrupt: esp_hal::interrupt::software::SoftwareInterrupt<'static, 2>,
     usb0: esp_hal::peripherals::USB0<'static>,
     gpio20: esp_hal::peripherals::GPIO20<'static>,
     gpio19: esp_hal::peripherals::GPIO19<'static>,
     boot_session_id: u32,
-    mirror_spi: MirrorSpiResources,
-}
-
-#[cfg(feature = "dual-s3-wired")]
-struct BleTaskResources {
-    bt: esp_hal::peripherals::BT<'static>,
-    rng: esp_hal::peripherals::RNG<'static>,
-    adc1: esp_hal::peripherals::ADC1<'static>,
+    mirror_uart: MirrorUartResources,
 }
 
 fn spawn_or_reset<S>(
@@ -152,6 +172,17 @@ fn spawn_or_reset<S>(
                 task_name,
                 error
             );
+            esp_hal::system::software_reset();
+        }
+    }
+}
+
+#[cfg(feature = "dual-s3-wired")]
+fn spawn_wired_io<S: Send>(task: Result<SpawnToken<S>, SpawnError>, task_name: &'static str) {
+    match (WIRED_IO_SPAWNER.try_get(), task) {
+        (Some(spawner), Ok(token)) => spawner.spawn(token),
+        _ => {
+            log::error!("firmware: failed to start Wired I/O task {}", task_name);
             esp_hal::system::software_reset();
         }
     }
@@ -173,7 +204,6 @@ fn main() -> ! {
     );
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
-    esp32s3_platform::usb_host_task::bind_interrupt_handler();
     let boot_session_id = esp_hal::rng::Rng::new().random();
     #[cfg(feature = "hardware-e2e")]
     log::info!(
@@ -220,24 +250,21 @@ fn run_firmware(
     let gpio20 = peripherals.GPIO20;
     let gpio19 = peripherals.GPIO19;
     #[cfg(feature = "dual-s3-wired")]
-    let mirror_spi = MirrorSpiResources::new(
-        peripherals.SPI2,
-        peripherals.DMA_CH0,
-        peripherals.GPIO41,
-        peripherals.GPIO40,
-        peripherals.GPIO39,
-        peripherals.GPIO42,
-        peripherals.GPIO2,
-    );
+    let mirror_uart = MirrorUartResources {
+        uart: peripherals.UART1,
+        tx: peripherals.GPIO40,
+        rx: peripherals.GPIO42,
+    };
     #[cfg(feature = "dual-s3-wired")]
     let wired_core = WiredCoreResources {
         cpu_control,
         interrupt: secondary_core_interrupt,
+        io_interrupt: sw_ints.software_interrupt2,
         usb0,
         gpio20,
         gpio19,
         boot_session_id,
-        mirror_spi,
+        mirror_uart,
     };
     let flash = peripherals.FLASH;
 
@@ -279,7 +306,8 @@ fn init_channel_task_sink() -> &'static mut ChannelTaskSink {
         usb: USB_COMMAND_CHANNEL.sender(),
         #[cfg(feature = "dual-s3-wired")]
         device: DEVICE_COMMAND_CHANNEL.sender(),
-        storage: STORAGE_COMMAND_CHANNEL.sender(),
+        #[cfg(feature = "dual-s3-wired")]
+        wired_input: WIRED_INPUT_CHANNEL.sender(),
         status: STATUS_COMMAND_CHANNEL.sender(),
         mouse: MouseReportAccumulator::new(),
         pending_usb,
@@ -303,12 +331,18 @@ fn spawn_runtime(spawner: &Spawner, sink: &'static mut ChannelTaskSink) {
     );
 }
 
-fn spawn_ble(
-    spawner: &Spawner,
-    bt: esp_hal::peripherals::BT<'static>,
-    rng: esp_hal::peripherals::RNG<'static>,
-    adc1: esp_hal::peripherals::ADC1<'static>,
-) {
+#[inline(never)]
+fn spawn_ble(spawner: &Spawner, resources: BleTaskResources) {
+    let server = match esp32s3_platform::ble_hid_task::init_gatt_server() {
+        Ok(server) => server,
+        Err(error) => {
+            log::error!(
+                "firmware: GATT initialization failed {:?}; resetting",
+                error
+            );
+            esp_hal::system::software_reset();
+        }
+    };
     spawn_or_reset(
         spawner,
         ble_executor_heartbeat_task(),
@@ -330,9 +364,8 @@ fn spawn_ble(
             BLE_RUNTIME_BARRIER_REQUEST_CHANNEL.sender(),
             BLE_RUNTIME_BARRIER_DONE_CHANNEL.receiver(),
             BLE_RUNTIME_BARRIER_RESUME_CHANNEL.sender(),
-            bt,
-            rng,
-            adc1,
+            resources,
+            server,
         ),
         "ble-host-event",
     );
@@ -347,7 +380,7 @@ fn spawn_runtime_and_ble(
     adc1: esp_hal::peripherals::ADC1<'static>,
 ) {
     spawn_runtime(spawner, sink);
-    spawn_ble(spawner, bt, rng, adc1);
+    spawn_ble(spawner, BleTaskResources { bt, rng, adc1 });
 }
 
 #[embassy_executor::task]
@@ -383,24 +416,44 @@ fn start_wired_core(resources: WiredCoreResources) {
     let WiredCoreResources {
         cpu_control,
         interrupt,
+        io_interrupt,
         usb0,
         gpio20,
         gpio19,
         boot_session_id,
-        mirror_spi,
+        mirror_uart,
     } = resources;
     let sink = init_channel_task_sink();
-    let wired_stack = WIRED_CORE_STACK.init_with(Stack::new);
+    // SAFETY: startup calls this once, after esp-hal configured the cache.
+    // Nothing else accesses this storage before it becomes the AppCpu stack.
+    let wired_stack =
+        unsafe { (&mut *core::ptr::addr_of_mut!(WIRED_CORE_STACK)).write(Stack::new()) };
     esp_rtos::start_second_core(cpu_control, interrupt, wired_stack, move || {
+        // SWI0/1 are reserved for RTOS scheduling. SWI2 runs on AppCpu
+        // below the DWC2 interrupt (level 3), away from the BLE controller.
+        let io = WIRED_INTERRUPT_EXECUTOR
+            .init(esp_rtos::embassy::InterruptExecutor::new(io_interrupt))
+            .start(esp_hal::interrupt::Priority::Priority2);
+        let _ = WIRED_IO_SPAWNER.init(io);
+        let uart = esp32s3_platform::mirror_uart_task::init(mirror_uart, boot_session_id);
         let executor = WIRED_EXECUTOR.init(esp_rtos::embassy::Executor::new());
         executor.run(|spawner| {
             spawn_runtime(&spawner, sink);
+            #[cfg(feature = "hardware-e2e")]
+            {
+                use esp32s3_platform::wired_e2e;
+                spawn_wired_io(
+                    wired_e2e::injection_task(RUNTIME_INPUT_CHANNEL.sender()),
+                    "wired-injection",
+                );
+            }
             spawn_or_reset(
                 &spawner,
                 usb_input_bootstrap(
                     spawner,
                     RUNTIME_INPUT_CHANNEL.sender(),
                     USB_COMMAND_CHANNEL.receiver(),
+                    DEVICE_COMMAND_CHANNEL.sender(),
                     usb0,
                     gpio20,
                     gpio19,
@@ -410,15 +463,14 @@ fn start_wired_core(resources: WiredCoreResources) {
                 ),
                 "usb-input-bootstrap",
             );
-            spawn_or_reset(
-                &spawner,
-                esp32s3_platform::mirror_spi_task::mirror_spi_master_task(
+            spawn_wired_io(
+                esp32s3_platform::mirror_uart_task::mirror_uart_task(
+                    WIRED_INPUT_CHANNEL.receiver(),
                     DEVICE_COMMAND_CHANNEL.receiver(),
                     RUNTIME_INPUT_CHANNEL.sender(),
-                    boot_session_id,
-                    mirror_spi,
+                    uart,
                 ),
-                "mirror-spi-master",
+                "mirror-uart",
             );
         })
     });
@@ -444,12 +496,7 @@ async fn startup_task(
     spawn_or_reset(&spawner, watchdog_task(watchdog), "watchdog");
     #[cfg(feature = "dual-s3-wired")]
     {
-        spawn_ble(
-            &spawner,
-            ble_resources.bt,
-            ble_resources.rng,
-            ble_resources.adc1,
-        );
+        spawn_ble(&spawner, ble_resources);
     }
     let storage_sender = RUNTIME_INPUT_CHANNEL.sender();
     #[cfg(not(feature = "dual-s3-wired"))]
@@ -471,18 +518,25 @@ async fn startup_task(
         &spawner,
         control_task(
             RUNTIME_INPUT_CHANNEL.sender(),
-            STORAGE_COMMAND_CHANNEL.sender(),
+            FACTORY_RESET_CHANNEL.sender(),
             &RUNTIME_TICK_PENDING,
             gpio0,
         ),
         "control",
     );
+    #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
+    spawn_or_reset(
+        &spawner,
+        esp32s3_platform::serial_management_task::mirror_e2e_task(
+            RUNTIME_INPUT_CHANNEL.sender(),
+            DEVICE_COMMAND_CHANNEL.sender(),
+        ),
+        "mirror-e2e",
+    );
     spawn_or_reset(
         &spawner,
         esp32s3_platform::serial_management_task::serial_management_task(
             RUNTIME_INPUT_CHANNEL.sender(),
-            #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
-            DEVICE_COMMAND_CHANNEL.sender(),
             uart0,
             gpio44,
             boot_session_id,
@@ -508,7 +562,7 @@ async fn startup_task(
     spawn_or_reset(
         &spawner,
         storage_command_task(
-            STORAGE_COMMAND_CHANNEL.receiver(),
+            FACTORY_RESET_CHANNEL.receiver(),
             storage_sender,
             BLE_RESTORE_CHANNEL.sender(),
             BLE_QUIESCE_REQUEST_CHANNEL.sender(),
@@ -552,6 +606,7 @@ async fn usb_input_bootstrap(
         UsbHostTaskCommand,
         RUNTIME_USB_COMMAND_QUEUE_CAPACITY,
     >,
+    #[cfg(feature = "dual-s3-wired")] device_commands: DeviceCommandSender,
     usb0: esp_hal::peripherals::USB0<'static>,
     usb_dp: esp_hal::peripherals::GPIO20<'static>,
     usb_dm: esp_hal::peripherals::GPIO19<'static>,
@@ -565,6 +620,8 @@ async fn usb_input_bootstrap(
             spawner,
             sender,
             receiver,
+            #[cfg(feature = "dual-s3-wired")]
+            device_commands,
             usb0,
             usb_dp,
             usb_dm,
@@ -591,24 +648,43 @@ async fn runtime_owner_task(
     barrier_resume: Receiver<'static, CriticalSectionRawMutex, (), 1>,
     mut sink: &'static mut ChannelTaskSink,
 ) {
+    #[cfg(not(feature = "dual-s3-wired"))]
     let mut owner = RUNTIME_OWNER_STORAGE.take();
     log::info!("firmware: runtime owner task boot");
 
     loop {
-        owner.observe_transport_metrics(hidshift::runtime::RuntimeTransportMetrics {
+        let metrics = || hidshift::runtime::RuntimeTransportMetrics {
             runtime_input_depth: receiver.len(),
             ble_control_depth: sink.ble_control.len(),
             ble_notify_depth: sink.ble_notify.len(),
             usb_depth: sink.usb.len(),
-            storage_depth: sink.storage.len(),
+            storage_depth: usize::from(esp32s3_platform::storage_task::storage_pending()),
             status_depth: sink.status.len(),
             mouse: sink.mouse.stats(),
             status_updates_dropped: sink.status_updates_dropped,
-        });
-        let message = match select(receiver.receive(), barrier_request.receive()).await {
+        };
+        #[cfg(not(feature = "dual-s3-wired"))]
+        owner.observe_transport_metrics(metrics());
+        #[cfg(not(feature = "dual-s3-wired"))]
+        let ready = select(receiver.receive(), barrier_request.receive()).await;
+        #[cfg(feature = "dual-s3-wired")]
+        let ready = select(receiver.ready_to_receive(), barrier_request.receive()).await;
+        #[cfg(feature = "dual-s3-wired")]
+        let mut owner = RUNTIME_OWNER_STORAGE.lock().await;
+        #[cfg(feature = "dual-s3-wired")]
+        owner.observe_transport_metrics(metrics());
+        let message = match ready {
+            #[cfg(not(feature = "dual-s3-wired"))]
             Either::First(message) => message,
+            #[cfg(feature = "dual-s3-wired")]
+            Either::First(()) => match receiver.try_receive() {
+                Ok(message) => message,
+                Err(_) => continue,
+            },
             Either::Second(active_host_mask) => {
                 RUNTIME_QUIESCED.store(true, Ordering::Release);
+                #[cfg(feature = "dual-s3-wired")]
+                WIRED_FAST_READY.store(false, Ordering::Release);
                 if let Err(error) = owner.prepare_for_quiesce() {
                     log::error!("firmware: runtime quiesce preparation failed {:?}", error);
                 }
@@ -636,6 +712,8 @@ async fn runtime_owner_task(
                     .await;
                 barrier_resume.receive().await;
                 RUNTIME_QUIESCED.store(false, Ordering::Release);
+                #[cfg(feature = "dual-s3-wired")]
+                WIRED_FAST_READY.store(owner.runtime().wired_fast_input_ready(), Ordering::Release);
                 RUNTIME_HEARTBEAT.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -644,6 +722,8 @@ async fn runtime_owner_task(
             tick_pending.mark_processed();
         }
         process_runtime_message(&mut owner, &mut sink, message).await;
+        #[cfg(feature = "dual-s3-wired")]
+        WIRED_FAST_READY.store(owner.runtime().wired_fast_input_ready(), Ordering::Release);
         RUNTIME_HEARTBEAT.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -711,11 +791,87 @@ async fn watchdog_task(mut watchdog: Wdt<esp_hal::peripherals::TIMG0<'static>>) 
     }
 }
 
+/// Transactionally share the runtime state with the normalized input producer
+/// so the next wakeup can be the UART sender. The actor dequeues only while
+/// holding the same lease, and queued control messages have priority.
+#[cfg(feature = "dual-s3-wired")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WiredIngress {
+    Accepted,
+    Busy,
+    Runtime,
+}
+
+#[cfg(feature = "dual-s3-wired")]
+#[inline(never)]
+pub(crate) fn try_wired_fast_input(
+    frame: &hidshift::input::InputFrame,
+    #[cfg(feature = "hardware-e2e")] mut trace: Option<hidshift::e2e::WiredInputTrace>,
+) -> WiredIngress {
+    if !WIRED_FAST_READY.load(Ordering::Acquire) {
+        return WiredIngress::Runtime;
+    }
+    if esp32s3_platform::usb_host_task::reader_events_pending() {
+        return WiredIngress::Busy;
+    }
+    let Ok(mut owner) = RUNTIME_OWNER_STORAGE.try_lock() else {
+        return WiredIngress::Busy;
+    };
+    if !RUNTIME_INPUT_CHANNEL.is_empty() || WIRED_INPUT_CHANNEL.free_capacity() < 3 {
+        return WiredIngress::Busy;
+    }
+    #[cfg(feature = "hardware-e2e")]
+    let started = embassy_time::Instant::now().as_micros();
+    let reports = match owner.try_wired_fast_input(frame) {
+        Ok(Some(reports)) => reports,
+        Ok(None) => return WiredIngress::Runtime,
+        Err(error) => {
+            log::error!("firmware: Wired input error {:?}", error);
+            return WiredIngress::Accepted;
+        }
+    };
+    #[cfg(feature = "hardware-e2e")]
+    if let Some(trace) = trace.as_mut() {
+        trace.input_processed(
+            started,
+            embassy_time::Instant::now().as_micros(),
+            WIRED_INPUT_CHANNEL.len() as u8,
+            true,
+        );
+    }
+    for report in reports {
+        let input = WiredInput::standard(report);
+        #[cfg(feature = "hardware-e2e")]
+        let input = input.with_trace(trace);
+        // All other lane producers hold this lease. The UART task can only
+        // free slots between the capacity check and this enqueue.
+        if WIRED_INPUT_CHANNEL.try_send(input).is_err() {
+            log::error!("firmware: Wired input capacity changed while leased");
+        }
+    }
+    WiredIngress::Accepted
+}
+
+#[cfg(feature = "dual-s3-wired")]
+fn wired_fast_ready() -> bool {
+    WIRED_FAST_READY.load(Ordering::Acquire)
+        && !esp32s3_platform::usb_host_task::reader_events_pending()
+}
+
 async fn process_runtime_message(
     owner: &mut DefaultRuntimeOwner,
     sink: &mut ChannelTaskSink,
     message: RuntimeInputMessage,
 ) {
+    #[cfg(all(feature = "dual-s3-wired", feature = "hardware-e2e"))]
+    let received_us = embassy_time::Instant::now().as_micros();
+    #[cfg(all(feature = "dual-s3-wired", feature = "hardware-e2e"))]
+    let (message, mut trace) = match message {
+        RuntimeInputMessage::MeasuredWiredInput { event, trace } => {
+            (RuntimeInputMessage::BridgeEvent(event), Some(trace))
+        }
+        message => (message, None),
+    };
     #[cfg(feature = "hardware-e2e")]
     if matches!(
         message,
@@ -744,13 +900,41 @@ async fn process_runtime_message(
         crate::e2e_telemetry::record_runtime_dispatch(embassy_time::Instant::now().as_micros());
     }
 
-    if let Err(error) = sink.dispatch_runtime_queues(owner.default_queues()).await {
+    #[cfg(all(feature = "dual-s3-wired", feature = "hardware-e2e"))]
+    if let Some(trace) = trace.as_mut() {
+        trace.input_processed(
+            received_us,
+            embassy_time::Instant::now().as_micros(),
+            0,
+            false,
+        );
+    }
+
+    if let Err(error) = sink
+        .dispatch_runtime_queues(
+            owner,
+            #[cfg(all(feature = "dual-s3-wired", feature = "hardware-e2e"))]
+            trace,
+        )
+        .await
+    {
         owner.rollback_message(checkpoint);
         log::error!("firmware: runtime drive error {:?}", error);
         return;
     }
     for effect in owner.default_queues().effects.iter().copied() {
         apply_runtime_effect(effect);
+    }
+}
+
+#[inline(never)]
+fn publish_storage_snapshot(owner: &DefaultRuntimeOwner) {
+    match owner.pending_storage_snapshot() {
+        Ok(Some((state, priority))) => {
+            esp32s3_platform::storage_task::publish_storage_snapshot(state, priority);
+        }
+        Ok(None) => {}
+        Err(error) => log::error!("firmware: storage snapshot failed {:?}", error),
     }
 }
 
@@ -836,17 +1020,13 @@ struct ChannelTaskSink {
         RUNTIME_USB_COMMAND_QUEUE_CAPACITY,
     >,
     #[cfg(feature = "dual-s3-wired")]
+    wired_input: WiredInputSender,
+    #[cfg(feature = "dual-s3-wired")]
     device: Sender<
         'static,
         CriticalSectionRawMutex,
         DeviceTaskCommand,
         RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY,
-    >,
-    storage: Sender<
-        'static,
-        CriticalSectionRawMutex,
-        StorageTaskCommand,
-        RUNTIME_STORAGE_COMMAND_QUEUE_CAPACITY,
     >,
     status: Sender<
         'static,
@@ -867,8 +1047,12 @@ impl ChannelTaskSink {
 
     async fn dispatch_runtime_queues(
         &mut self,
-        queues: &hidshift::DefaultRuntimeCommandQueues,
+        owner: &DefaultRuntimeOwner,
+        #[cfg(all(feature = "dual-s3-wired", feature = "hardware-e2e"))] trace: Option<
+            hidshift::e2e::WiredInputTrace,
+        >,
     ) -> Result<(), ChannelTaskSendError> {
+        let queues = owner.default_queues();
         self.flush_mouse_accumulator();
         self.flush_usb_commands();
         self.flush_status_snapshot();
@@ -888,13 +1072,23 @@ impl ChannelTaskSink {
         }
         #[cfg(feature = "dual-s3-wired")]
         for command in queues.device.iter().copied() {
-            self.device.send(command).await;
+            match WiredInput::from_command(command) {
+                Ok(input) => {
+                    #[cfg(feature = "hardware-e2e")]
+                    let input = input.with_trace(trace.map(|mut trace| {
+                        trace.uart_depth = self.wired_input.len() as u8;
+                        trace
+                    }));
+                    self.wired_input.send(input).await;
+                }
+                Err(command) => self.device.send(command).await,
+            }
         }
         for command in queues.usb_host.iter().copied() {
             self.send_usb_with_policy(command).await?;
         }
-        for command in queues.storage.iter().cloned() {
-            self.send_storage_with_policy(command).await?;
+        if !queues.storage.is_empty() {
+            publish_storage_snapshot(owner);
         }
         for command in queues.status.iter().copied() {
             self.send_status_with_policy(command).await?;
@@ -937,9 +1131,6 @@ impl ChannelTaskSink {
         let notify = notify.saturating_sub(coalesced_mouse);
         if self.ble_control.free_capacity() < control || self.ble_notify.free_capacity() < notify {
             return Err(ChannelTaskSendError::BleQueueFull);
-        }
-        if self.storage.free_capacity() < queues.storage.len() {
-            return Err(ChannelTaskSendError::StorageQueueFull);
         }
         let required_status = queues
             .status
@@ -1125,26 +1316,6 @@ impl ChannelTaskSink {
         }
     }
 
-    async fn send_storage_with_policy(
-        &mut self,
-        command: StorageTaskCommand,
-    ) -> Result<(), ChannelTaskSendError> {
-        match command.class() {
-            hidshift::CommandClass::Critical => {
-                self.storage.send(command).await;
-                Ok(())
-            }
-            hidshift::CommandClass::Realtime => self
-                .storage
-                .try_send(command)
-                .map_err(ChannelTaskSendError::from),
-            hidshift::CommandClass::BestEffort => {
-                let _ = self.storage.try_send(command);
-                Ok(())
-            }
-        }
-    }
-
     async fn send_status_with_policy(
         &mut self,
         command: StatusTaskCommand,
@@ -1202,7 +1373,6 @@ fn apply_runtime_effect(effect: hidshift::runtime::RuntimeEffect) {
 enum ChannelTaskSendError {
     BleQueueFull,
     UsbQueueFull,
-    StorageQueueFull,
     StatusQueueFull,
 }
 
@@ -1215,12 +1385,6 @@ impl From<TrySendError<BleTaskCommand>> for ChannelTaskSendError {
 impl From<TrySendError<UsbHostTaskCommand>> for ChannelTaskSendError {
     fn from(_: TrySendError<UsbHostTaskCommand>) -> Self {
         Self::UsbQueueFull
-    }
-}
-
-impl From<TrySendError<StorageTaskCommand>> for ChannelTaskSendError {
-    fn from(_: TrySendError<StorageTaskCommand>) -> Self {
-        Self::StorageQueueFull
     }
 }
 

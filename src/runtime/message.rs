@@ -9,10 +9,13 @@ use crate::usb_hid::output::KeyboardLedOutputReport;
 use super::{RUNTIME_BLE_GATT_WRITE_MAX_LEN, RuntimeDiagnosticsEvent, RuntimeInput};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-// Fixed-capacity no_std messages deliberately carry storage snapshots inline.
-#[allow(clippy::large_enum_variant)]
 pub enum RuntimeInputMessage {
     BridgeEvent(BridgeEvent),
+    #[cfg(all(feature = "dual-s3-wired", feature = "hardware-e2e"))]
+    MeasuredWiredInput {
+        event: BridgeEvent,
+        trace: crate::e2e::WiredInputTrace,
+    },
     ButtonIntent {
         intent: ButtonIntent,
         now_ms: u64,
@@ -83,13 +86,15 @@ pub enum RuntimeInputMessage {
     MirrorSourceDisconnected {
         device_id: DeviceId,
     },
-    RestoreStorage(StorageState),
+    RestoreStorage(&'static StorageState),
 }
 
 impl RuntimeInputMessage {
     pub fn as_runtime_input(&self) -> RuntimeInput<'_> {
         match self {
             Self::BridgeEvent(event) => RuntimeInput::BridgeEvent(event.clone()),
+            #[cfg(all(feature = "dual-s3-wired", feature = "hardware-e2e"))]
+            Self::MeasuredWiredInput { event, .. } => RuntimeInput::BridgeEvent(event.clone()),
             Self::ButtonIntent { intent, now_ms } => RuntimeInput::ButtonIntent {
                 intent: *intent,
                 now_ms: *now_ms,
@@ -299,7 +304,7 @@ impl TryFrom<RuntimeInput<'_>> for RuntimeInputMessage {
             RuntimeInput::MirrorSourceDisconnected { device_id } => {
                 Ok(Self::MirrorSourceDisconnected { device_id })
             }
-            RuntimeInput::RestoreStorage(storage) => Ok(Self::RestoreStorage(storage.clone())),
+            RuntimeInput::RestoreStorage(_) => Err(RuntimeInputMessageError::BorrowedStorage),
         }
     }
 }
@@ -404,6 +409,7 @@ impl RuntimeBleGattWrite {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeInputMessageError {
     BleGattWriteTooLong,
+    BorrowedStorage,
 }
 
 #[cfg(test)]
@@ -439,16 +445,19 @@ mod tests {
     }
 
     #[test]
-    fn owned_runtime_message_round_trips_back_to_borrowed_runtime_input() {
-        let mut storage = StorageState::new(12);
-        storage.last_active_host = Some(HostId(1));
-        let message = RuntimeInputMessage::RestoreStorage(storage.clone());
+    fn boot_restore_message_borrows_static_storage() {
+        static STORAGE: StorageState = StorageState::new(12);
+        let message = RuntimeInputMessage::RestoreStorage(&STORAGE);
 
         let RuntimeInput::RestoreStorage(restored) = message.as_runtime_input() else {
             panic!("expected storage restore input");
         };
 
-        assert_eq!(restored, &storage);
+        assert!(core::ptr::eq(restored, &STORAGE));
+        assert_eq!(
+            RuntimeInputMessage::try_from(RuntimeInput::RestoreStorage(restored)),
+            Err(RuntimeInputMessageError::BorrowedStorage)
+        );
     }
 
     #[test]

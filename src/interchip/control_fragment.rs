@@ -3,7 +3,7 @@ use crate::interchip::message::{CONTROL_DATA_MAX_LEN, MessageError};
 
 pub const CONTROL_FRAGMENT_FIRST: u8 = 1 << 0;
 pub const CONTROL_FRAGMENT_LAST: u8 = 1 << 1;
-// Record headers and four-byte alignment must also fit the 110-byte Cell payload.
+// The largest request fragment and its record header fill one link frame.
 pub const CONTROL_FRAGMENT_DATA_MAX_LEN: usize = 86;
 pub const CONTROL_REQUEST_FRAGMENT_HEADER_LEN: usize = 18;
 pub const CONTROL_RESPONSE_FRAGMENT_HEADER_LEN: usize = 10;

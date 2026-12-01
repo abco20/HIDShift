@@ -2,11 +2,9 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Sender;
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::gpio::{Input, InputConfig, Pull};
+use hidshift::runtime::RUNTIME_INPUT_QUEUE_CAPACITY;
 use hidshift::runtime::RuntimeTickPending;
 use hidshift::runtime::message::RuntimeInputMessage;
-use hidshift::runtime::{
-    RUNTIME_INPUT_QUEUE_CAPACITY, RUNTIME_STORAGE_COMMAND_QUEUE_CAPACITY, StorageTaskCommand,
-};
 use hidshift::target_control::{BootRecoveryAction, BootRecoveryControl, TargetSwitchControl};
 
 pub const TARGET_BUTTON_SAMPLE_MS: u64 = 5;
@@ -24,12 +22,7 @@ pub async fn control_task(
         RuntimeInputMessage,
         RUNTIME_INPUT_QUEUE_CAPACITY,
     >,
-    storage: Sender<
-        'static,
-        CriticalSectionRawMutex,
-        StorageTaskCommand,
-        RUNTIME_STORAGE_COMMAND_QUEUE_CAPACITY,
-    >,
+    factory_reset: Sender<'static, CriticalSectionRawMutex, (), 1>,
     tick_pending: &'static RuntimeTickPending,
     button_pin: esp_hal::peripherals::GPIO0<'static>,
 ) {
@@ -68,7 +61,7 @@ pub async fn control_task(
         match boot_recovery.sample(pressed, now_ms) {
             BootRecoveryAction::FactoryReset => {
                 log::warn!("firmware: GPIO0 recovery hold released; requesting factory reset");
-                storage.send(StorageTaskCommand::FactoryReset).await;
+                factory_reset.send(()).await;
             }
             BootRecoveryAction::Suppress => {}
             BootRecoveryAction::Normal => {

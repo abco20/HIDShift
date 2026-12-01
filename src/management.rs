@@ -57,6 +57,8 @@ const OP_SET_MIRROR_TARGET: u8 = 0x13;
 const OP_CLEAR_MIRROR_TARGET: u8 = 0x14;
 #[cfg(feature = "dual-s3-wired")]
 const OP_SET_WIRED_HOST_LINK: u8 = 0x15;
+#[cfg(feature = "dual-s3-wired")]
+const OP_ENTER_DEVICE_UPDATE_MODE: u8 = 0x16;
 
 const PAYLOAD_NONE: u8 = 0;
 const PAYLOAD_STATUS: u8 = 1;
@@ -166,6 +168,11 @@ impl ManagementRequest {
             ),
             #[cfg(feature = "dual-s3-wired")]
             (OP_CLEAR_MIRROR_TARGET, []) => ManagementCommand::ClearMirrorTarget,
+            #[cfg(feature = "dual-s3-wired")]
+            (OP_ENTER_DEVICE_UPDATE_MODE, _) => ManagementCommand::EnterDeviceUpdateMode(
+                crate::interchip::DeviceUpdateMode::decode(payload)
+                    .map_err(|_| ManagementProtocolError::InvalidArgument)?,
+            ),
             #[cfg(feature = "dual-s3-wired")]
             (OP_SET_WIRED_HOST_LINK, [host]) => ManagementCommand::SetWiredHostLink {
                 ble_host: match *host {
@@ -302,6 +309,12 @@ impl ManagementRequest {
                 bytes[3] = 1;
                 bytes[4] = ble_host.map_or(0, |host| host.0);
             }
+            #[cfg(feature = "dual-s3-wired")]
+            ManagementCommand::EnterDeviceUpdateMode(mode) => {
+                bytes[2] = OP_ENTER_DEVICE_UPDATE_MODE;
+                bytes[3] = 1;
+                bytes[4] = mode as u8;
+            }
             ManagementCommand::GetHistory { index } => {
                 bytes[2] = OP_GET_HISTORY;
                 bytes[3] = 1;
@@ -385,6 +398,8 @@ pub enum ManagementCommand {
     SetWiredHostLink {
         ble_host: Option<HostId>,
     },
+    #[cfg(feature = "dual-s3-wired")]
+    EnterDeviceUpdateMode(crate::interchip::DeviceUpdateMode),
 }
 
 #[cfg(feature = "dual-s3-wired")]
@@ -1160,6 +1175,25 @@ fn decode_bool(value: u8) -> Result<bool, ManagementProtocolError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "dual-s3-wired")]
+    #[test]
+    fn device_update_request_requires_one_valid_mode_byte() {
+        use crate::interchip::DeviceUpdateMode;
+        for mode in [DeviceUpdateMode::UsbJtag, DeviceUpdateMode::ForceDownload] {
+            let request = ManagementRequest {
+                request_id: 42,
+                command: ManagementCommand::EnterDeviceUpdateMode(mode),
+            };
+            let mut bytes = request.encode();
+            assert_eq!(bytes[2..5], [0x16, 1, mode as u8]);
+            assert_eq!(ManagementRequest::decode(&bytes), Ok(request));
+            bytes[4] = 0xff;
+            assert!(ManagementRequest::decode(&bytes).is_err());
+            bytes[3] = 0;
+            assert!(ManagementRequest::decode(&bytes).is_err());
+        }
+    }
+
     use super::*;
 
     #[test]

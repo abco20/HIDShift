@@ -6,32 +6,23 @@ Device. The default firmware does not include this path and runs on one
 ESP32-S3.
 
 Host S3 keeps BLE and management on the primary core. After the BLE controller
-is ready, a dedicated second-core executor starts USB Host, routing, and the SPI
-poller so Wired input cannot be starved by radio work. The normal one-board
-image instead runs routing and BLE together on the second core; task behavior
-and message boundaries remain shared between topologies.
+is ready, the second-core executor owns USB Host and the inter-chip UART,
+including their interrupts. During active Wired fallback, standard input uses
+the runtime's existing profile, aggregation, and suppression state and queues
+reports directly to UART. Shortcuts and presentation changes run through the
+runtime transaction.
 
 ## Wiring
 
-Connect a common ground, the four SPI signals, and READY:
+Connect a common ground and cross the UART1 TX and RX lines.
 
-| Signal | Host S3 | Device S3 |
+| Direction | Host S3 | Device S3 |
 | --- | --- | --- |
-| CS | GPIO41 output | GPIO10 input |
-| MOSI | GPIO40 output | GPIO11 input |
-| SCLK | GPIO39 output | GPIO12 input |
-| MISO | GPIO42 input | GPIO9 output |
-| READY | GPIO2 input | GPIO8 output |
+| Host → Device | GPIO40 TX | GPIO11 RX |
+| Device → Host | GPIO42 RX | GPIO9 TX |
 
-The link uses SPI2, mode 0, MSB first, 10 MHz, DMA, and fixed 128-byte
-transactions. Device S3 asserts READY only after its next DMA transaction is
-armed. Host S3 checks it every 200 µs and requires a latched deassertion before
-starting another transaction. A still-high READY recovers a missed edge after
-5 ms instead of wedging the link. Host S3 drives CS in software, asserting it
-2 µs before SCLK and holding it 1 µs after the final edge so the ESP32-S3 slave
-cannot miss the transaction boundary. Host S3 uses 5 mA drive strength for
-SCLK, MOSI, and CS; the default 20 mA setting causes ringing and corrupt cells
-on jumper wiring. Device S3 native USB uses GPIO19 D- and GPIO20 D+.
+The link runs at 5 Mbaud, 8N1. Update both boards for inter-chip protocol v2.
+Device S3 native USB uses GPIO19 D− and GPIO20 D+.
 
 ## Output and presentation
 
@@ -68,8 +59,7 @@ preserved in the Configuration Descriptor, including the standard
 SET/CLEAR_FEATURE and GET_STATUS state. Fallback also advertises Remote
 Wakeup. While USB is suspended, Device S3 emits one 10 ms resume signal for
 the first standard or mirrored input only when the PC has enabled Remote
-Wakeup. The pulse is advanced by the normal main loop instead of a blocking
-delay, so the READY-gated SPI service remains responsive.
+Wakeup. The main loop services UART and USB while the resume signal is active.
 
 ## Build and flash
 
@@ -84,8 +74,19 @@ mise run firmware:build-dual
 mise run device-firmware:build
 
 HIDSHIFT_HOST_PORT=/dev/serial/by-id/<host> mise run firmware:flash-dual
-HIDSHIFT_DEVICE_PORT=/dev/serial/by-id/<device> mise run device-firmware:flash
+HIDSHIFT_HOST_PORT=/dev/serial/by-id/<host> mise run device-firmware:flash
 ```
+
+Both flash tasks use DIO at 80 MHz. The Device task finds the Super Mini by its
+USB-Serial-JTAG identity. If the
+port is hidden by HID, it asks the connected Host S3 to hand off the USB PHY.
+For the first update from older firmware, hold BOOT while pressing and
+releasing RESET, then release BOOT when prompted. The task waits for the
+Device to re-enumerate as USB HID on the same port after flashing.
+
+The default `HIDSHIFT_DEVICE_UPDATE_MODE=usb-jtag` uses the standard USB
+reset-to-download sequence. Set `HIDSHIFT_DEVICE_UPDATE_MODE=force-download`
+to enter ROM from the Device firmware and clear the boot flag after flashing.
 
 Host S3 connects to the USB Hub. Device S3 connects its native USB port to the
 Wired PC. Device USB contains HID only; use Host S3 BLE management during
@@ -100,7 +101,7 @@ the Device S3 USB-UART and then continues normal enumeration:
 ```
 
 This verifies the PHY clock ungate and DCTL Remote Wakeup signal read-back.
-The production Device build omits the self-test.
+For Wired latency measurements, use the [dual-S3 E2E run](../e2e/README.md#dual-s3-wired-and-mirror-e2e).
 
 ## Management
 
@@ -120,7 +121,7 @@ detach/re-enumeration.
 ## Recovery
 
 Device S3 validates and stores profiles transactionally in two flash slots.
-Invalid images preserve the current presentation. A missing or incompatible
-SPI link falls back to `HIDShift Wired`; it never sends input to BLE
-automatically. Profile activation holds USB detached for 100 ms so the PC
+Invalid images preserve the current presentation. A UART link that is missing
+for 1.5 seconds or uses an incompatible protocol falls back to `HIDShift Wired`.
+Wired remains selected and input stays inactive until the link returns. Profile activation holds USB detached for 100 ms so the PC
 cannot retain stale descriptors across profile changes.

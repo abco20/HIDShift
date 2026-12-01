@@ -28,6 +28,9 @@ pub const RECORD_MANAGEMENT_EVENT: u8 = 0x2b;
 pub const RECORD_GET_DIAGNOSTICS: u8 = 0x30;
 pub const RECORD_DIAGNOSTICS: u8 = 0x31;
 pub const RECORD_TEST_FAULT: u8 = 0x32;
+#[cfg(feature = "hardware-e2e")]
+pub const RECORD_USB_INPUT_COMPLETE: u8 = 0x33;
+pub const RECORD_ENTER_UPDATE_MODE: u8 = 0x34;
 
 pub const HELLO_WIRE_LEN: usize = 12;
 pub const USB_STATE_WIRE_LEN: usize = 8;
@@ -65,6 +68,29 @@ pub const CAPABILITY_PROFILE_FLASH_CACHE: u32 = 1 << 5;
 pub const CAPABILITY_STANDARD_WIRED_HID: u32 = 1 << 6;
 pub const CAPABILITY_USB_STATE_REPORTING: u32 = 1 << 7;
 pub const CAPABILITY_HID_MANAGEMENT: u32 = 1 << 8;
+pub const CAPABILITY_USB_UPDATE: u32 = 1 << 9;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum DeviceUpdateMode {
+    UsbJtag = 0,
+    ForceDownload = 1,
+}
+
+impl DeviceUpdateMode {
+    pub const fn encode(self) -> [u8; 1] {
+        [self as u8]
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, MessageError> {
+        match bytes {
+            [0] => Ok(Self::UsbJtag),
+            [1] => Ok(Self::ForceDownload),
+            [_] => Err(MessageError::InvalidFlags),
+            _ => Err(MessageError::InvalidLength),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Hello {
@@ -729,6 +755,16 @@ pub enum StandardOutputReportError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn device_update_mode_has_a_strict_one_byte_wire_format() {
+        for mode in [DeviceUpdateMode::UsbJtag, DeviceUpdateMode::ForceDownload] {
+            assert_eq!(DeviceUpdateMode::decode(&mode.encode()), Ok(mode));
+        }
+        for invalid in [&[][..], &[0xff], &[0, 1]] {
+            assert!(DeviceUpdateMode::decode(invalid).is_err());
+        }
+    }
+
     use super::*;
 
     #[test]

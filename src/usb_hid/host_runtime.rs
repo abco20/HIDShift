@@ -1,12 +1,12 @@
 use crate::ids::{DeviceId, InterfaceId};
+use crate::input::{InputFrame, StandardInputFrame};
 use crate::runtime::message::RuntimeInputMessage;
-use crate::usb_hid::frame::UsbInputFrameError;
+use crate::usb_hid::frame::{UsbInputFrameError, decode_standard_input_frame};
 use crate::usb_hid::output::{KeyboardLedOutputError, KeyboardLedOutputReport};
 use crate::usb_hid::report::{
     HidReportDescriptor, HidReportError, USAGE_PAGE_BUTTON, USAGE_PAGE_CONSUMER,
     USAGE_PAGE_GENERIC_DESKTOP, USAGE_PAGE_KEYBOARD,
 };
-use crate::usb_hid::runtime_adapter::runtime_input_from_usb_report;
 use crate::usb_hid::source::{UsbHidInputReport, UsbHidInterfaceSnapshot, UsbHidSourceError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -139,13 +139,23 @@ impl<const FIELDS: usize, const EVENTS: usize> UsbHidInterfaceRuntimeSession<FIE
         &self,
         report: UsbHidInputReport<'_>,
     ) -> Result<RuntimeInputMessage, UsbHidInterfaceRuntimeInputError> {
+        let frame = self.input_frame(report)?;
+        Ok(RuntimeInputMessage::BridgeEvent(
+            crate::bridge::BridgeEvent::InputFrame(InputFrame::Standard(frame)),
+        ))
+    }
+
+    pub fn input_frame(
+        &self,
+        report: UsbHidInputReport<'_>,
+    ) -> Result<StandardInputFrame, UsbHidInterfaceRuntimeInputError> {
         if report.device_id != self.device_id() {
             return Err(UsbHidInterfaceRuntimeInputError::WrongDevice);
         }
         if report.interface_id != self.interface_id() {
             return Err(UsbHidInterfaceRuntimeInputError::WrongInterface);
         }
-        Ok(runtime_input_from_usb_report::<FIELDS, EVENTS>(
+        Ok(decode_standard_input_frame::<FIELDS, EVENTS>(
             self.device_id(),
             self.interface_id(),
             &self.descriptor,
@@ -258,6 +268,7 @@ mod tests {
         let bytes = [0, 0, 0x04, 0, 0, 0, 0, 0];
         let report = session.capture_input_report(&bytes).unwrap();
         let input = session.input_message(report).unwrap();
+        let normalized = session.input_frame(report).unwrap();
 
         let RuntimeInput::BridgeEvent(BridgeEvent::InputFrame(InputFrame::Standard(frame))) =
             input.as_runtime_input()
@@ -266,6 +277,7 @@ mod tests {
         };
 
         assert_eq!(frame.device_id, DeviceId(9));
+        assert_eq!(frame, normalized);
         assert_eq!(
             frame.keyboard.unwrap().keys_down(),
             &[crate::input::KeyUsage(0x04)]

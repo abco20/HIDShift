@@ -222,7 +222,7 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         self.handle_standard_input_frame(frame, out)
     }
 
-    fn handle_standard_input_frame<const ACTIONS: usize>(
+    pub(crate) fn handle_standard_input_frame<const ACTIONS: usize>(
         &mut self,
         frame: StandardInputFrame,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,

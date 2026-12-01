@@ -45,6 +45,172 @@ pub fn tx_pdu_fingerprint(pdu: &[u8]) -> u32 {
 const OP_HELLO: u8 = 0x01;
 const OP_RELEASE_ALL: u8 = 0x02;
 const OP_READ_TIMESTAMP: u8 = 0x03;
+#[cfg(feature = "dual-s3-wired")]
+const OP_READ_WIRED_LATENCY: u8 = 0x04;
+#[cfg(feature = "dual-s3-wired")]
+const OP_SET_WIRED_RUNTIME_PATH: u8 = 0x05;
+#[cfg(feature = "dual-s3-wired")]
+const OP_SET_WIRED_ASYNC_UART: u8 = 0x07;
+#[cfg(feature = "dual-s3-wired")]
+pub const WIRED_LATENCY_REPORTS_MAX: u16 = 1_000;
+#[cfg(feature = "dual-s3-wired")]
+pub const WIRED_STAGE_SATURATED: u16 = u16::MAX;
+
+#[cfg(feature = "dual-s3-wired")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WiredInputTrace {
+    pub sequence: u32,
+    pub index: u16,
+    pub ingress_us: u64,
+    pub input_wait_us: u16,
+    pub input_processing_us: u16,
+    pub runtime_depth: u8,
+    pub uart_depth: u8,
+    pub fast_path: bool,
+}
+
+#[cfg(feature = "dual-s3-wired")]
+impl WiredInputTrace {
+    pub const fn new(sequence: u32, index: u16, ingress_us: u64, runtime_depth: u8) -> Self {
+        Self {
+            sequence,
+            index,
+            ingress_us,
+            input_wait_us: 0,
+            input_processing_us: 0,
+            runtime_depth,
+            uart_depth: 0,
+            fast_path: false,
+        }
+    }
+
+    pub fn input_processed(
+        &mut self,
+        start_us: u64,
+        done_us: u64,
+        uart_depth: u8,
+        fast_path: bool,
+    ) {
+        self.input_wait_us = wired_delta(self.ingress_us, start_us);
+        self.input_processing_us = wired_delta(start_us, done_us);
+        self.uart_depth = uart_depth;
+        self.fast_path = fast_path;
+    }
+
+    pub fn complete(
+        self,
+        dequeued_us: u64,
+        fifo_us: u64,
+        echo_us: u64,
+        device: crate::interchip::usb_input::UsbCompletionTiming,
+        uart_write_async_us: Option<u16>,
+    ) -> WiredLatencySample {
+        let processed_us =
+            self.ingress_us + u64::from(self.input_wait_us) + u64::from(self.input_processing_us);
+        WiredLatencySample {
+            stages_us: [
+                self.input_wait_us,
+                self.input_processing_us,
+                wired_delta(processed_us, dequeued_us),
+                wired_delta(dequeued_us, fifo_us),
+                wired_delta(fifo_us, echo_us),
+            ],
+            depths: [self.runtime_depth, self.uart_depth, device.pending],
+            path: if self.fast_path { 2 } else { 1 },
+            uart_write_async_us: uart_write_async_us.unwrap_or(WIRED_STAGE_SATURATED),
+            device_queue_to_write_us: device.queue_to_write_us,
+            device_write_to_xfrc_us: device.write_to_xfrc_us,
+        }
+    }
+}
+
+#[cfg(feature = "dual-s3-wired")]
+fn wired_delta(from: u64, to: u64) -> u16 {
+    to.checked_sub(from)
+        .and_then(|delta| u16::try_from(delta).ok())
+        .unwrap_or(WIRED_STAGE_SATURATED)
+}
+
+#[cfg(feature = "dual-s3-wired")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WiredLatencySample {
+    pub stages_us: [u16; 5],
+    pub depths: [u8; 3],
+    // 0 is an unfilled sample, 1 is the runtime path, 2 is the fast path.
+    pub path: u8,
+    // Saturation sentinel indicates that no asynchronous write was needed.
+    pub uart_write_async_us: u16,
+    pub device_queue_to_write_us: u16,
+    pub device_write_to_xfrc_us: u16,
+}
+
+#[cfg(feature = "dual-s3-wired")]
+impl WiredLatencySample {
+    pub const SERIAL_LEN: usize = 25;
+
+    // Fixed-width ASCII85 blocks keep UART0 output short while preserving
+    // every sample, including missing completions and saturated deltas.
+    pub fn encode_serial(self) -> [u8; Self::SERIAL_LEN] {
+        let mut words = [0; 20];
+        let timings = [
+            self.stages_us[0],
+            self.stages_us[1],
+            self.stages_us[2],
+            self.stages_us[3],
+            self.stages_us[4],
+            self.uart_write_async_us,
+            self.device_queue_to_write_us,
+            self.device_write_to_xfrc_us,
+        ];
+        for (word, value) in words.chunks_exact_mut(2).zip(timings) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        words[16..19].copy_from_slice(&self.depths);
+        words[19] = self.path;
+        let mut encoded = [0; Self::SERIAL_LEN];
+        for (word, digits) in words
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(encoded.chunks_exact_mut(5))
+        {
+            let mut value = u32::from_be_bytes(*word);
+            for digit in digits.iter_mut().rev() {
+                *digit = b'!' + (value % 85) as u8;
+                value /= 85;
+            }
+        }
+        encoded
+    }
+
+    pub fn decode_serial(encoded: &[u8]) -> Option<Self> {
+        if encoded.len() != Self::SERIAL_LEN {
+            return None;
+        }
+        let mut words = [0u8; 20];
+        for (digits, word) in encoded.chunks_exact(5).zip(words.chunks_exact_mut(4)) {
+            let mut value = 0u32;
+            for &digit in digits {
+                if !(b'!'..=b'u').contains(&digit) {
+                    return None;
+                }
+                value = value
+                    .checked_mul(85)?
+                    .checked_add(u32::from(digit - b'!'))?;
+            }
+            word.copy_from_slice(&value.to_be_bytes());
+        }
+        let timing = |index: usize| u16::from_le_bytes(words.as_chunks::<2>().0[index]);
+        (words[19] <= 2).then(|| Self {
+            stages_us: core::array::from_fn(timing),
+            depths: [words[16], words[17], words[18]],
+            path: words[19],
+            uart_write_async_us: timing(5),
+            device_queue_to_write_us: timing(6),
+            device_write_to_xfrc_us: timing(7),
+        })
+    }
+}
 const OP_KEYBOARD: u8 = 0x10;
 const OP_MOUSE: u8 = 0x11;
 const OP_CONSUMER: u8 = 0x12;
@@ -64,6 +230,19 @@ pub enum E2eCommand {
     Hello,
     ReadTimestamp {
         target_sequence: u32,
+    },
+    #[cfg(feature = "dual-s3-wired")]
+    ReadWiredLatency {
+        input_sequence: u32,
+        reports: u16,
+    },
+    #[cfg(feature = "dual-s3-wired")]
+    SetWiredRuntimePath {
+        enabled: bool,
+    },
+    #[cfg(feature = "dual-s3-wired")]
+    SetWiredAsyncUart {
+        enabled: bool,
     },
     ReleaseAll,
     Keyboard {
@@ -129,6 +308,25 @@ impl E2ePacket {
                 bytes[1] = OP_READ_TIMESTAMP;
                 bytes[6..10].copy_from_slice(&target_sequence.to_le_bytes());
             }
+            #[cfg(feature = "dual-s3-wired")]
+            E2eCommand::ReadWiredLatency {
+                input_sequence,
+                reports,
+            } => {
+                bytes[1] = OP_READ_WIRED_LATENCY;
+                bytes[6..10].copy_from_slice(&input_sequence.to_le_bytes());
+                bytes[10..12].copy_from_slice(&reports.to_le_bytes());
+            }
+            #[cfg(feature = "dual-s3-wired")]
+            E2eCommand::SetWiredRuntimePath { enabled } => {
+                bytes[1] = OP_SET_WIRED_RUNTIME_PATH;
+                bytes[6] = u8::from(enabled);
+            }
+            #[cfg(feature = "dual-s3-wired")]
+            E2eCommand::SetWiredAsyncUart { enabled } => {
+                bytes[1] = OP_SET_WIRED_ASYNC_UART;
+                bytes[6] = u8::from(enabled);
+            }
             E2eCommand::ReleaseAll => bytes[1] = OP_RELEASE_ALL,
             E2eCommand::Keyboard { modifiers, keys } => {
                 bytes[1] = OP_KEYBOARD;
@@ -187,6 +385,19 @@ impl E2ePacket {
             OP_HELLO => E2eCommand::Hello,
             OP_READ_TIMESTAMP => E2eCommand::ReadTimestamp {
                 target_sequence: u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]),
+            },
+            #[cfg(feature = "dual-s3-wired")]
+            OP_READ_WIRED_LATENCY => E2eCommand::ReadWiredLatency {
+                input_sequence: u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]),
+                reports: u16::from_le_bytes([bytes[10], bytes[11]]),
+            },
+            #[cfg(feature = "dual-s3-wired")]
+            OP_SET_WIRED_RUNTIME_PATH if bytes[6] <= 1 => E2eCommand::SetWiredRuntimePath {
+                enabled: bytes[6] != 0,
+            },
+            #[cfg(feature = "dual-s3-wired")]
+            OP_SET_WIRED_ASYNC_UART if bytes[6] <= 1 => E2eCommand::SetWiredAsyncUart {
+                enabled: bytes[6] != 0,
             },
             OP_RELEASE_ALL => E2eCommand::ReleaseAll,
             OP_KEYBOARD => E2eCommand::Keyboard {
@@ -255,6 +466,10 @@ impl E2ePacket {
         };
         match self.command {
             E2eCommand::Hello | E2eCommand::ReadTimestamp { .. } => Ok([None, None, None]),
+            #[cfg(feature = "dual-s3-wired")]
+            E2eCommand::ReadWiredLatency { .. }
+            | E2eCommand::SetWiredRuntimePath { .. }
+            | E2eCommand::SetWiredAsyncUart { .. } => Ok([None, None, None]),
             E2eCommand::ReleaseAll => Ok([
                 Some(standard(
                     Some(KeyboardFrame::new(ModifierState::empty())),
@@ -353,6 +568,31 @@ pub fn crc16_ccitt_false(bytes: &[u8]) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "dual-s3-wired")]
+    #[test]
+    fn wired_sample_serial_codec_preserves_all_fields_and_rejects_malformed_values() {
+        let sample = WiredLatencySample {
+            stages_us: [1, 3, 7, 16000, 20_000],
+            depths: [16, 32, 4],
+            path: 2,
+            uart_write_async_us: WIRED_STAGE_SATURATED,
+            device_queue_to_write_us: 7,
+            device_write_to_xfrc_us: 998,
+        };
+        let mut encoded = sample.encode_serial();
+        assert_eq!(WiredLatencySample::decode_serial(&encoded), Some(sample));
+        encoded[3] = b'z';
+        assert_eq!(WiredLatencySample::decode_serial(&encoded), None);
+        encoded[..5].fill(b'u'); // Would overflow a 32-bit ASCII85 word.
+        assert_eq!(WiredLatencySample::decode_serial(&encoded), None);
+        assert_eq!(
+            WiredLatencySample::decode_serial(
+                &WiredLatencySample { path: 3, ..sample }.encode_serial()
+            ),
+            None
+        );
+        assert_eq!(WiredLatencySample::decode_serial(&encoded[..12]), None);
+    }
     use super::*;
 
     #[test]
@@ -429,6 +669,42 @@ mod tests {
             assert_eq!(E2ePacket::decode(&packet.encode()), Ok(packet));
             assert_eq!(E2ePacket::decode_line(&packet.encode_line()), Ok(packet));
         }
+    }
+
+    #[cfg(feature = "dual-s3-wired")]
+    #[test]
+    fn wired_latency_query_round_trips_without_injecting_a_report() {
+        let packet = E2ePacket {
+            sequence: 11,
+            command: E2eCommand::ReadWiredLatency {
+                input_sequence: 10,
+                reports: WIRED_LATENCY_REPORTS_MAX,
+            },
+        };
+        assert_eq!(E2ePacket::decode_line(&packet.encode_line()), Ok(packet));
+        assert_eq!(packet.input_frames(), Ok([None, None, None]));
+    }
+
+    #[cfg(feature = "dual-s3-wired")]
+    #[test]
+    fn wired_stages_are_deltas_from_one_clock_and_keep_queue_depths() {
+        let device = crate::interchip::usb_input::UsbCompletionTiming {
+            pending: 6,
+            queue_to_write_us: 14,
+            write_to_xfrc_us: 471,
+        };
+        let mut trace = WiredInputTrace::new(1, 7, 1_000, 4);
+        trace.input_processed(1_030, 1_080, 5, true);
+        let sample = trace.complete(1_100, 1_115, 1_700, device, Some(3));
+        assert_eq!(sample.stages_us, [30, 50, 20, 15, 585]);
+        assert_eq!(sample.depths, [4, 5, 6]);
+        assert_eq!(sample.path, 2);
+        assert_eq!(sample.device_queue_to_write_us, 14);
+        assert_eq!(sample.device_write_to_xfrc_us, 471);
+        assert_eq!(
+            trace.complete(1_100, 1_115, 80_000, device, None).stages_us[4],
+            WIRED_STAGE_SATURATED
+        );
     }
 
     #[test]

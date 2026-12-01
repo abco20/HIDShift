@@ -12,8 +12,8 @@ use clap::Parser;
 use hidshift::checksum::{crc16_ccitt_false, crc32_ieee};
 use hidshift::e2e::{E2eCommand, E2ePacket};
 use hidshift::e2e_mirror::{
-    MIRROR_E2E_PAYLOAD_MAX, MirrorE2ePacket, OPCODE_DROP_SPI_CELLS, OPCODE_HELLO,
-    OPCODE_INJECT_ENDPOINT_IN, OPCODE_INJECT_SPI_CRC_FAILURE, OPCODE_READ_MOCK_STATUS,
+    MIRROR_E2E_PAYLOAD_MAX, MirrorE2ePacket, OPCODE_HELLO, OPCODE_INJECT_ENDPOINT_IN,
+    OPCODE_INJECT_LINK_CRC_FAILURE, OPCODE_MUTE_LINK, OPCODE_READ_MOCK_STATUS,
     OPCODE_REGISTER_BEGIN, OPCODE_REGISTER_CHUNK, OPCODE_REGISTER_COMMIT, OPCODE_RESET_MOCK_STATUS,
     OPCODE_SET_CONTROL_RESPONSE, raw_injection_transfer_id,
 };
@@ -30,25 +30,42 @@ use hidshift_client::{
 };
 use serialport::SerialPort;
 
+mod device_update;
 mod wired_performance;
+
+const FLASH_SETTINGS: [&str; 4] = ["--flash-mode", "dio", "--flash-freq", "80mhz"];
 
 #[derive(Debug, Parser)]
 struct Arguments {
     #[arg(long)]
-    host_port: PathBuf,
+    host_port: Option<PathBuf>,
     #[arg(long)]
     device_flash_port: Option<PathBuf>,
-    /// Use the USB-JTAG reset sequence for the Device S3 flash port.
-    #[arg(long, requires = "device_flash_port")]
+    /// Use the Super Mini USB-Serial-JTAG port for Device flashing.
+    #[arg(long, conflicts_with = "device_uart")]
     device_usb_jtag: bool,
+    /// Flash through a separate Device USB-to-UART adapter.
+    #[arg(long, requires = "device_flash_port")]
+    device_uart: bool,
+    #[arg(long, value_enum, default_value_t)]
+    device_update_mode: device_update::UpdateMethod,
+    /// Flash this prebuilt Device image and exit.
+    #[arg(long, conflicts_with_all = ["skip_flash", "wired_performance_only", "link_loss_only"])]
+    device_image: Option<PathBuf>,
     #[arg(long = "reuse-firmware", alias = "skip-flash")]
     skip_flash: bool,
-    /// Run only the SPI link-loss/no-failover scenario against existing images.
+    /// Run only the UART link-loss/no-failover scenario against existing images.
     #[arg(long)]
-    spi_loss_only: bool,
-    /// Measure the Wired path without flashing the Device S3.
-    #[arg(long, conflicts_with = "spi_loss_only")]
+    link_loss_only: bool,
+    /// Measure the Wired path with latency instrumentation on both boards.
+    #[arg(long, conflicts_with = "link_loss_only")]
     wired_performance_only: bool,
+    /// Route measured injections through the ordinary runtime for comparison.
+    #[arg(long, requires = "wired_performance_only")]
+    wired_runtime_path: bool,
+    /// Use UART write_async even when the FIFO has space, to measure its call cost.
+    #[arg(long, requires = "wired_performance_only")]
+    wired_async_uart: bool,
     #[arg(long, default_value_t = 200)]
     latency_samples: usize,
     #[arg(long, default_value = "e2e/results")]
@@ -138,9 +155,45 @@ fn run() -> Result<(), Box<dyn Error>> {
         .device_flash_port
         .as_deref()
         .map(|port| EspflashTarget::device(port, arguments.device_usb_jtag));
+    let boot_timeout = Duration::from_secs(arguments.usb_timeout_seconds);
+    if arguments.device_update_mode == device_update::UpdateMethod::ForceDownload
+        && (arguments.device_uart
+            || (arguments.device_image.is_none() && !arguments.wired_performance_only))
+    {
+        return Err("--device-update-mode force-download requires a native Device image flash or Wired performance run".into());
+    }
+    if let Some(image) = arguments.device_image.as_deref() {
+        let root = repository_root()?;
+        return if arguments.device_uart {
+            flash_device_image(
+                root,
+                device_target.ok_or("missing Device UART port")?,
+                image,
+            )
+        } else {
+            device_update::flash_native_device(
+                root,
+                image,
+                arguments.host_port.as_deref(),
+                arguments.device_flash_port.as_deref(),
+                arguments.device_update_mode,
+                boot_timeout,
+            )
+        };
+    }
+    let host_port = arguments
+        .host_port
+        .as_deref()
+        .ok_or("--host-port is required for E2E")?;
     if !arguments.skip_flash {
         if arguments.wired_performance_only {
-            flash_wired_performance_host(&arguments.host_port)?;
+            flash_wired_performance(
+                host_port,
+                arguments.device_flash_port.as_deref(),
+                arguments.device_uart,
+                arguments.device_update_mode,
+                boot_timeout,
+            )?;
         } else {
             let device_target = device_target
                 .ok_or("--device-flash-port is required unless --reuse-firmware is used")?;
@@ -151,13 +204,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                 );
             }
             flash_firmware(
-                &arguments.host_port,
+                host_port,
                 device_target,
                 arguments.linux_controller_address.as_deref(),
             )?;
         }
     }
-    let mut serial = serialport::new(arguments.host_port.to_string_lossy(), 115_200)
+    let mut serial = serialport::new(host_port.to_string_lossy(), 115_200)
         .timeout(Duration::from_millis(100))
         .preserve_dtr_on_open()
         .open()?;
@@ -211,10 +264,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             events,
             arguments.latency_samples,
             &arguments.results_dir,
+            arguments.wired_runtime_path,
+            arguments.wired_async_uart,
         )?;
         return Ok(());
     }
-    if arguments.spi_loss_only {
+    if arguments.link_loss_only {
         send_management_command(
             &mut *serial,
             &mut client,
@@ -238,13 +293,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             &mut client,
             Duration::from_secs(arguments.usb_timeout_seconds),
         )?;
-        let device_target = device_target
-            .ok_or("--device-flash-port is required with --spi-loss-only to restore the link")?;
-        verify_spi_loss(
+        verify_link_loss(
             &mut *serial,
             &mut sequence,
             &mut client,
-            device_target,
             arguments.usb_timeout_seconds,
         )?;
         return Ok(());
@@ -435,7 +487,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         b"@HIDSHIFT-MIRROR:WIRED_LEDS,02",
         Duration::from_secs(3),
     )?;
-    println!("T23 passed: fallback Caps Lock output crossed SPI to Host S3");
+    println!("T23 passed: fallback Caps Lock output crossed UART to Host S3");
 
     if let Some(address) = arguments.ble_address.as_deref() {
         verify_ble_management_switching(
@@ -450,17 +502,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         println!("T06-T08 skipped: pass --ble-address for bonded BlueZ Management E2E");
     }
 
-    if let Some(device_target) = device_target {
-        verify_spi_loss(
-            &mut *serial,
-            &mut sequence,
-            &mut client,
-            device_target,
-            arguments.usb_timeout_seconds,
-        )?;
-    } else {
-        println!("T26 skipped: --device-flash-port is required to restore the SPI link");
-    }
+    verify_link_loss(
+        &mut *serial,
+        &mut sequence,
+        &mut client,
+        arguments.usb_timeout_seconds,
+    )?;
 
     register_profile(&mut *serial, &profile_a, 1, &mut sequence, true)?;
     wait_for_text(
@@ -502,7 +549,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!("T13 passed: raw endpoint 0x81 produced KEY_A press/release in evdev");
 
     reset_mock_status(&mut *serial, &mut sequence)?;
-    arm_spi_crc_failure(&mut *serial, &mut sequence)?;
+    arm_link_crc_failure(&mut *serial, &mut sequence)?;
     inject_endpoint(
         &mut *serial,
         &mut sequence,
@@ -512,8 +559,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     wait_for_key_event(&mut keyboard_events, 48, 1, Duration::from_secs(3))?;
     inject_endpoint(&mut *serial, &mut sequence, 0x81, &[0; 8])?;
     wait_for_key_event(&mut keyboard_events, 48, 0, Duration::from_secs(3))?;
-    assert_spi_crc_retry(&mut *serial, &mut sequence)?;
-    println!("T25 passed: corrupted SPI cell was retried and delivered once");
+    assert_link_crc_retry(&mut *serial, &mut sequence)?;
+    println!("T25 passed: corrupted UART frame was retried and delivered once");
 
     // Force an edge even when Caps Lock was already enabled by an earlier run.
     set_keyboard_led(&mut keyboard_events, 1, false)?;
@@ -712,24 +759,63 @@ fn flash_firmware(
         &mut erase_device,
         "erase Device S3 Mirror profile partition",
     )?;
-    let mut flash_device = device_target.command("flash");
-    flash_device
+    flash_e2e_device(root, device_target)?;
+    flash_e2e_host(root, host_port, true)
+}
+
+const DEVICE_IMAGE: &str = "device-firmware/target/xtensa-esp32s3-none-elf/release/hidshift-device";
+
+fn flash_e2e_device(root: &Path, target: EspflashTarget<'_>) -> Result<(), Box<dyn Error>> {
+    flash_device_image(root, target, Path::new(DEVICE_IMAGE))
+}
+
+fn flash_device_image(
+    root: &Path,
+    target: EspflashTarget<'_>,
+    image: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let mut command = target.command("flash");
+    if matches!(target.reset, EspflashReset::UsbJtag) {
+        command.args(["--after", "watchdog-reset"]);
+    }
+    command
+        .args(FLASH_SETTINGS)
         .args([
             "--partition-table",
             "partitions/bridge.csv",
             "--target-app-partition",
             "ota_0",
-            "device-firmware/target/xtensa-esp32s3-none-elf/release/hidshift-device",
         ])
+        .arg(image)
         .current_dir(root);
-    run_command(&mut flash_device, "flash Device S3")?;
-    flash_e2e_host(root, host_port, true)?;
-    Ok(())
+    run_command(&mut command, "flash Device S3")
 }
 
-fn flash_wired_performance_host(host_port: &Path) -> Result<(), Box<dyn Error>> {
+fn flash_wired_performance(
+    host_port: &Path,
+    device_port: Option<&Path>,
+    device_uart: bool,
+    update_mode: device_update::UpdateMethod,
+    boot_timeout: Duration,
+) -> Result<(), Box<dyn Error>> {
     let root = repository_root()?;
     build_e2e_host(root, "")?;
+    build_e2e_device(root)?;
+    if device_uart {
+        flash_e2e_device(
+            root,
+            EspflashTarget::uart(device_port.ok_or("missing Device UART port")?),
+        )?;
+    } else {
+        device_update::flash_native_device(
+            root,
+            Path::new(DEVICE_IMAGE),
+            Some(host_port),
+            device_port,
+            update_mode,
+            boot_timeout,
+        )?;
+    }
     flash_e2e_host(root, host_port, false)
 }
 
@@ -793,6 +879,7 @@ fn flash_e2e_host(
     }
     let mut flash_host = host_target.command("flash");
     flash_host
+        .args(FLASH_SETTINGS)
         .args([
             "--partition-table",
             "partitions/bridge.csv",
@@ -913,45 +1000,44 @@ fn reset_mock_status(
     wait_for_text(serial, expected.as_bytes(), Duration::from_secs(3))
 }
 
-fn arm_spi_crc_failure(
+fn arm_link_crc_failure(
     serial: &mut dyn SerialPort,
     sequence: &mut u32,
 ) -> Result<(), Box<dyn Error>> {
     let sent_sequence = *sequence;
     send_mirror(
         serial,
-        MirrorE2ePacket::new(OPCODE_INJECT_SPI_CRC_FAILURE, sent_sequence, 1, 0, &[])
-            .map_err(|error| format!("INJECT_SPI_CRC_FAILURE packet: {error:?}"))?,
+        MirrorE2ePacket::new(OPCODE_INJECT_LINK_CRC_FAILURE, sent_sequence, 1, 0, &[])
+            .map_err(|error| format!("INJECT_LINK_CRC_FAILURE packet: {error:?}"))?,
     )?;
     *sequence = sequence.wrapping_add(1);
-    let expected = format!("@HIDSHIFT-MIRROR:SPI_CRC_ARMED,{sent_sequence},1");
+    let expected = format!("@HIDSHIFT-MIRROR:LINK_CRC_ARMED,{sent_sequence},1");
     wait_for_text(serial, expected.as_bytes(), Duration::from_secs(3))
 }
 
-fn arm_spi_cell_drop(
+fn mute_link(
     serial: &mut dyn SerialPort,
     sequence: &mut u32,
-    cells: u32,
+    duration_ms: u32,
 ) -> Result<(), Box<dyn Error>> {
     let sent_sequence = *sequence;
     send_mirror(
         serial,
-        MirrorE2ePacket::new(OPCODE_DROP_SPI_CELLS, sent_sequence, cells, 0, &[])
-            .map_err(|error| format!("DROP_SPI_CELLS packet: {error:?}"))?,
+        MirrorE2ePacket::new(OPCODE_MUTE_LINK, sent_sequence, duration_ms, 0, &[])
+            .map_err(|error| format!("MUTE_LINK packet: {error:?}"))?,
     )?;
     *sequence = sequence.wrapping_add(1);
-    let expected = format!("@HIDSHIFT-MIRROR:SPI_DROP_ARMED,{sent_sequence},{cells}");
+    let expected = format!("@HIDSHIFT-MIRROR:LINK_MUTE_ARMED,{sent_sequence},{duration_ms}");
     wait_for_text(serial, expected.as_bytes(), Duration::from_secs(3))
 }
 
-fn verify_spi_loss(
+fn verify_link_loss(
     serial: &mut dyn SerialPort,
     sequence: &mut u32,
     client: &mut ManagementClient,
-    device_target: EspflashTarget<'_>,
     usb_timeout_seconds: u64,
 ) -> Result<(), Box<dyn Error>> {
-    arm_spi_cell_drop(serial, sequence, 5_000)?;
+    mute_link(serial, sequence, 5_000)?;
     std::thread::sleep(Duration::from_millis(1_650));
     let status = output_target_status(serial, client)?;
     if status.selected != ManagementOutputTarget::Wired
@@ -959,17 +1045,13 @@ fn verify_spi_loss(
         || status.availability != OutputTargetAvailability::Unavailable
     {
         return Err(format!(
-            "SPI loss unexpectedly changed/routed the target: selected={:?} active={:?} availability={:?}",
+            "UART link loss unexpectedly changed/routed the target: selected={:?} active={:?} availability={:?}",
             status.selected, status.active, status.availability
         )
         .into());
     }
-    println!("T26 passed: SPI loss kept Wired selected with no active failover target");
+    println!("T26 passed: UART link loss kept Wired selected with no active failover target");
 
-    // T26 models an unavailable inter-chip link. Reset the Device S3 after
-    // observing that terminal state so the remaining suite starts from a
-    // deterministic SPI slave DMA transaction.
-    reset_device_s3(device_target)?;
     wait_for_wired_ready(serial, client, Duration::from_secs(10))?;
     wait_for_usb_identity(
         serial,
@@ -977,11 +1059,11 @@ fn verify_spi_loss(
         FALLBACK_USB_PRODUCT_ID,
         Duration::from_secs(usb_timeout_seconds + 5),
     )?;
-    println!("T26 cleanup: Device S3 reset restored Wired fallback");
+    println!("T26 passed: UART link recovered in Wired fallback");
     Ok(())
 }
 
-fn assert_spi_crc_retry(
+fn assert_link_crc_retry(
     serial: &mut dyn SerialPort,
     sequence: &mut u32,
 ) -> Result<(), Box<dyn Error>> {
@@ -1789,6 +1871,33 @@ fn wait_for_line_containing(
     expected: &[u8],
     timeout: Duration,
 ) -> Result<String, Box<dyn Error>> {
+    wait_serial_line(serial, expected, timeout, false)
+}
+
+fn wait_for_measurement_line(
+    serial: &mut dyn SerialPort,
+    expected: &[u8],
+    timeout: Duration,
+) -> Result<String, Box<dyn Error>> {
+    wait_serial_line(serial, expected, timeout, true)
+}
+
+fn is_host_reset_line(line: &[u8]) -> bool {
+    [
+        b"ESP-ROM:esp32s3".as_slice(),
+        b"rst:0x",
+        b"@HIDSHIFT-BRIDGE:BOOT,",
+    ]
+    .iter()
+    .any(|marker| line.windows(marker.len()).any(|window| window == *marker))
+}
+
+fn wait_serial_line(
+    serial: &mut dyn SerialPort,
+    expected: &[u8],
+    timeout: Duration,
+    fail_on_reset: bool,
+) -> Result<String, Box<dyn Error>> {
     let deadline = Instant::now() + timeout;
     let mut line = Vec::new();
     let mut byte = [0; 1];
@@ -1797,6 +1906,14 @@ fn wait_for_line_containing(
             Ok(1) if byte[0] == b'\n' || byte[0] == b'\r' => {
                 if !line.is_empty() {
                     eprintln!("host: {}", String::from_utf8_lossy(&line));
+                }
+                if fail_on_reset && is_host_reset_line(&line) {
+                    return Err(format!(
+                        "Host S3 reset during Wired E2E while waiting for {} ({})",
+                        String::from_utf8_lossy(expected),
+                        String::from_utf8_lossy(&line),
+                    )
+                    .into());
                 }
                 if line
                     .windows(expected.len())
@@ -2121,6 +2238,15 @@ const fn nonzero_hash(hash: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn measurement_serial_detects_rom_reset_even_after_partial_sample() {
+        let line = b"INFO @HIDSHIFT-E2E:WIRED_STAGES,7,6,808,abc\xffESP-ROM:esp32s3-20210327";
+        assert!(is_host_reset_line(line));
+        assert!(is_host_reset_line(b"host: rst:0x7 (TG0WDT_SYS_RST)"));
+        assert!(!is_host_reset_line(
+            b"INFO @HIDSHIFT-E2E:WIRED_STAGES,7,6,0,abcdef"
+        ));
+    }
     use super::*;
 
     #[test]
