@@ -1,16 +1,12 @@
 use std::collections::VecDeque;
 
-use btleplug::api::{Peripheral as _, WriteType};
 use futures_util::StreamExt;
 use hidshift::{
-    HostId, MANAGEMENT_EVENT_UUID, MANAGEMENT_RESPONSE_UUID, ManagementClientSession,
-    ManagementCommand, ManagementOutputTarget, ManagementOutputTargetStatus, ManagementResponse,
-    ManagementResponsePayload, ManagementStatus, ManagementUsbPresentationKind, SettingId,
-    SettingTarget,
+    HostId, ManagementCommand, ManagementOutputTarget, ManagementOutputTargetStatus,
+    ManagementResponse, ManagementResponsePayload, ManagementResult, ManagementStatus,
+    ManagementUsbPresentationKind, SettingId, SettingTarget,
 };
-use hidshift_client::{
-    ActiveTargetNotification, ClientError, ClientSessionTracker, ManagementClient,
-};
+use hidshift_client::{ActiveTargetNotification, ClientSessionTracker, ManagementClient};
 use hidshift_manager_ui::{
     DestinationRoute, LocalComputer, LocalComputerIdentity, LocalComputerMetadata,
     select_destination_command, target_belongs_to_local_computer,
@@ -18,7 +14,6 @@ use hidshift_manager_ui::{
 use tauri::Emitter;
 use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::{mpsc, oneshot};
-use uuid::Uuid;
 
 use crate::native_bluetooth::{BluetoothManager, NativeBluetooth, NotificationStream};
 use crate::native_hid::{NativeHid, NativeHidEvent};
@@ -29,6 +24,11 @@ use crate::native_state::{
     load_preferences, local_computer_metadata, retain_registered_local_host, save_preferences,
     standard_wired_present,
 };
+
+mod cache;
+mod management;
+
+use cache::ManagementCache;
 
 pub enum ActorCommand {
     Connect(oneshot::Sender<Result<String, String>>),
@@ -42,6 +42,7 @@ pub enum ActorCommand {
     SelectDestination(DestinationRoute),
     Request(
         ManagementCommand,
+        bool,
         oneshot::Sender<Result<ManagementResponse, String>>,
     ),
     Shutdown,
@@ -63,9 +64,15 @@ impl Connection {
 
 type Reply = oneshot::Sender<Result<ManagementResponse, String>>;
 
+struct QueuedRequest {
+    command: ManagementCommand,
+    fresh: bool,
+    reply: Reply,
+}
+
 /// Fails every queued request; callers hold their replies until answered.
-fn reject_requests(queued: &mut VecDeque<(ManagementCommand, Reply)>, error: &str) {
-    for (_, reply) in queued.drain(..) {
+fn reject_requests(queued: &mut VecDeque<QueuedRequest>, error: &str) {
+    for QueuedRequest { reply, .. } in queued.drain(..) {
         let _ = reply.send(Err(error.into()));
     }
 }
@@ -80,8 +87,9 @@ pub struct CompanionActor {
     connection: Option<Connection>,
     notifications: Option<NotificationStream>,
     hid_events: Option<mpsc::UnboundedReceiver<NativeHidEvent>>,
-    current_reply: Option<Reply>,
-    queued: VecDeque<(ManagementCommand, Reply)>,
+    current_request: Option<QueuedRequest>,
+    queued: VecDeque<QueuedRequest>,
+    cache: ManagementCache,
     host_names: [Option<String>; 4],
     dual_s3: bool,
     computer_target_links: bool,
@@ -105,7 +113,7 @@ pub struct CompanionActor {
     preferences: NativePreferences,
     autostart_enabled: bool,
     snapshot_revision: u64,
-    device_revision: u64,
+    connection_revision: u64,
     usb_probe: Option<tokio::task::JoinHandle<Result<NativeHid, String>>>,
     wired_probe: Option<tokio::task::JoinHandle<bool>>,
     ble_identity_probe: Option<tokio::task::JoinHandle<Result<Option<HostId>, String>>>,
@@ -164,8 +172,9 @@ impl CompanionActor {
             connection: None,
             notifications: None,
             hid_events: None,
-            current_reply: None,
+            current_request: None,
             queued: VecDeque::new(),
+            cache: ManagementCache::default(),
             host_names: core::array::from_fn(|_| None),
             dual_s3: false,
             computer_target_links: false,
@@ -189,7 +198,7 @@ impl CompanionActor {
             preferences,
             autostart_enabled,
             snapshot_revision: 0,
-            device_revision: 0,
+            connection_revision: 0,
             usb_probe: None,
             wired_probe: None,
             ble_identity_probe: None,
@@ -226,7 +235,11 @@ impl CompanionActor {
                     }
                     Some(ActorCommand::SelectThisComputer) => self.select_this_computer().await,
                     Some(ActorCommand::SelectDestination(route)) => self.select_destination(route).await,
-                    Some(ActorCommand::Request(command, reply)) => self.enqueue(command, reply).await,
+                    Some(ActorCommand::Request(command, fresh, reply)) => {
+                        self.observe_requested_selection(command);
+                        self.queued.push_back(QueuedRequest { command, fresh, reply });
+                        self.start_next().await;
+                    }
                     Some(ActorCommand::Shutdown) | None => break,
                 },
                 notification = async { self.notifications.as_mut().expect("guarded").next().await }, if self.notifications.is_some() => {
@@ -245,18 +258,14 @@ impl CompanionActor {
                     let _ = self.client.cancel();
                     self.request_deadline = None;
                     self.response_read_deadline = None;
-                    if let Some(reply) = self.current_reply.take() { let _ = reply.send(Err("management request timed out".into())); }
+                    if let Some(request) = self.current_request.take() { let _ = request.reply.send(Err("management request timed out".into())); }
                     self.disconnect();
                 }
                 _ = async { tokio::time::sleep_until(self.response_read_deadline.expect("guarded")).await }, if self.response_read_deadline.is_some() => {
                     self.read_response_fallback().await;
                 }
-                _ = reconciliation.tick(), if self.usb_connected() && self.current_reply.is_none() => {
-                    if self.dual_s3 {
-                        self.queue_internal(ManagementCommand::GetOutputTargetStatus).await;
-                    } else {
-                        self.queue_internal(ManagementCommand::GetStatus).await;
-                    }
+                _ = reconciliation.tick(), if self.usb_connected() && self.current_request.is_none() => {
+                    self.queue_summary().await;
                 }
                 _ = maintenance.tick() => self.start_maintenance_probes(),
                 result = async { self.usb_probe.as_mut().expect("guarded").await }, if self.usb_probe.is_some() => {
@@ -355,17 +364,22 @@ impl CompanionActor {
     }
 
     async fn initialize_connection(&mut self) {
+        self.connection_revision = self.connection_revision.wrapping_add(1);
         self.wired_host_link.reset();
         self.computer_metadata_registration.reset();
         self.computer_target_links = false;
-        self.queue_internal(ManagementCommand::GetClientSession)
-            .await;
-        self.queue_internal(ManagementCommand::GetSchema).await;
-        self.queue_internal(ManagementCommand::GetStatus).await;
-        for slot in 1..=4 {
-            self.queue_internal(ManagementCommand::GetHostInfo(HostId(slot)))
-                .await;
-        }
+        self.dual_s3 = false;
+        self.cache = ManagementCache::default();
+        self.status = None;
+        self.output_status = None;
+        self.host_names = Default::default();
+        self.host_name_sources = [0; 4];
+        self.host_info_loaded = [false; 4];
+        self.host_name_write_attempted = None;
+        self.push_internal(ManagementCommand::GetClientSession);
+        self.push_internal(ManagementCommand::GetSchema);
+        self.push_internal(ManagementCommand::GetStatus);
+        self.start_next().await;
     }
 
     fn usb_connected(&self) -> bool {
@@ -385,7 +399,14 @@ impl CompanionActor {
         };
         CompanionSnapshot {
             revision: self.snapshot_revision,
-            device_revision: self.device_revision,
+            connection_revision: self.connection_revision,
+            status: self
+                .status
+                .map(|value| snapshot_response(ManagementResponsePayload::Status(value))),
+            output_status: self.output_status.map(|value| {
+                snapshot_response(ManagementResponsePayload::OutputTargetStatus(value))
+            }),
+            host_names: self.host_names.clone(),
             connection_kind,
             connection_label,
             computer: (&self.local_computer()).into(),
@@ -454,7 +475,7 @@ impl CompanionActor {
     }
 
     async fn promote_usb(&mut self, mut connection: NativeHid) {
-        if self.current_reply.is_some() || !self.queued.is_empty() {
+        if self.current_request.is_some() || !self.queued.is_empty() {
             return;
         }
         self.hid_events = connection.take_events();
@@ -569,14 +590,10 @@ impl CompanionActor {
         }
         self.host_name_write_attempted = Some(host);
         if let Some(name) = firmware_host_name(&self.computer_metadata.name) {
-            let (send, _receive) = oneshot::channel();
-            self.queued.push_back((
-                ManagementCommand::SetHostName {
-                    host_id: host,
-                    name,
-                },
-                send,
-            ));
+            self.push_internal(ManagementCommand::SetHostName {
+                host_id: host,
+                name,
+            });
         }
     }
 
@@ -588,13 +605,9 @@ impl CompanionActor {
         ) else {
             return;
         };
-        let (send, _receive) = oneshot::channel();
-        self.queued.push_back((
-            ManagementCommand::SetWiredHostLink {
-                ble_host: Some(host),
-            },
-            send,
-        ));
+        self.push_internal(ManagementCommand::SetWiredHostLink {
+            ble_host: Some(host),
+        });
     }
 
     fn maybe_sync_local_computer_metadata(&mut self) {
@@ -605,15 +618,11 @@ impl CompanionActor {
             .into_iter()
             .flatten()
         {
-            let (send, _receive) = oneshot::channel();
-            self.queued.push_back((
-                ManagementCommand::SetSetting {
-                    id: SettingId::DestinationPlatform,
-                    target: SettingTarget::Destination(target),
-                    value: computer.metadata.platform as i32,
-                },
-                send,
-            ));
+            self.push_internal(ManagementCommand::SetSetting {
+                id: SettingId::DestinationPlatform,
+                target: SettingTarget::Destination(target),
+                value: computer.metadata.platform as i32,
+            });
         }
     }
 
@@ -649,230 +658,7 @@ impl CompanionActor {
         } else {
             AutoRouteNotification::Silent
         });
-        let (send, _receive) = oneshot::channel();
-        self.queued
-            .push_back((select_destination_command(route, self.dual_s3), send));
-    }
-
-    async fn enqueue(&mut self, command: ManagementCommand, reply: Reply) {
-        self.observe_requested_selection(command);
-        self.queued.push_back((command, reply));
-        self.start_next().await;
-    }
-
-    async fn queue_internal(&mut self, command: ManagementCommand) {
-        let (send, _receive) = oneshot::channel();
-        self.enqueue(command, send).await;
-    }
-
-    async fn start_next(&mut self) {
-        if self.current_reply.is_some() {
-            return;
-        }
-        while let Some((command, reply)) = self.queued.pop_front() {
-            if matches!(self.connection, Some(Connection::Usb(_))) {
-                let result = match self.connection.as_mut() {
-                    Some(Connection::Usb(connection)) => {
-                        connection.request(&mut self.client, command)
-                    }
-                    _ => unreachable!(),
-                };
-                match result {
-                    Ok(response) => {
-                        self.observe_response(response);
-                        let _ = reply.send(Ok(response));
-                    }
-                    Err(error) => {
-                        let _ = reply.send(Err(error));
-                        self.disconnect();
-                        return;
-                    }
-                }
-                continue;
-            }
-
-            let Some(Connection::Bluetooth(connection)) = self.connection.as_ref() else {
-                // Reject everything: a request left queued here blocks
-                // `promote_usb`, so the actor could never reconnect.
-                let _ = reply.send(Err("disconnected".into()));
-                reject_requests(&mut self.queued, "disconnected");
-                return;
-            };
-            match self.client.begin(command) {
-                Ok(pending) => match connection
-                    .peripheral
-                    .write(
-                        &connection.request,
-                        &pending.encode(),
-                        WriteType::WithResponse,
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        self.current_reply = Some(reply);
-                        self.request_deadline = Some(tokio::time::Instant::now() + REQUEST_TIMEOUT);
-                        self.response_read_deadline =
-                            Some(tokio::time::Instant::now() + RESPONSE_READ_FALLBACK_DELAY);
-                        return;
-                    }
-                    Err(error) => {
-                        let _ = self.client.cancel();
-                        let _ = reply.send(Err(error.to_string()));
-                    }
-                },
-                Err(error) => {
-                    let _ = reply.send(Err(format!("{error:?}")));
-                }
-            }
-        }
-    }
-
-    async fn notification(&mut self, notification: btleplug::api::ValueNotification) {
-        let event_uuid = match parse_uuid(MANAGEMENT_EVENT_UUID) {
-            Ok(uuid) => uuid,
-            Err(_) => return,
-        };
-        if notification.uuid == event_uuid {
-            self.management_event(&notification.value).await;
-            return;
-        }
-        let response_uuid = match parse_uuid(MANAGEMENT_RESPONSE_UUID) {
-            Ok(uuid) => uuid,
-            Err(_) => return,
-        };
-        let Ok(Some(response)) = accept_response_notification(
-            &mut self.client,
-            notification.uuid,
-            response_uuid,
-            &notification.value,
-        ) else {
-            return;
-        };
-        self.complete_response(response).await;
-    }
-
-    async fn hid_event(&mut self, event: NativeHidEvent) {
-        match event {
-            NativeHidEvent::Management(bytes) => self.management_event(&bytes).await,
-            NativeHidEvent::Disconnected(error) => {
-                eprintln!("USB HID management connection closed: {error}");
-                self.disconnect();
-            }
-        }
-    }
-
-    async fn management_event(&mut self, bytes: &[u8]) {
-        if !self.session.accept_event(bytes).unwrap_or(false) {
-            return;
-        }
-        if self.dual_s3 {
-            self.queue_internal(ManagementCommand::GetOutputTargetStatus)
-                .await;
-        } else {
-            self.queue_internal(ManagementCommand::GetStatus).await;
-        }
-    }
-
-    async fn read_response_fallback(&mut self) {
-        self.response_read_deadline = None;
-        let Some(Connection::Bluetooth(connection)) = self.connection.as_ref() else {
-            return;
-        };
-        let response = connection.peripheral.read(&connection.response).await;
-        if let Ok(bytes) = response
-            && let Ok(Some(response)) = self.client.accept_notification(&bytes)
-        {
-            self.complete_response(response).await;
-        }
-        // A read is only a one-shot fallback for a notification lost around
-        // subscription setup. Repeated ATT reads keep an otherwise idle host
-        // connection active and can steal radio events from the HID target.
-    }
-
-    async fn complete_response(&mut self, response: ManagementResponse) {
-        let load_output_status = matches!(
-            response.payload,
-            ManagementResponsePayload::Schema(schema)
-                if schema.capabilities & hidshift::MANAGEMENT_CAPABILITY_DUAL_S3_WIRED != 0
-        );
-        self.observe_response(response);
-        self.request_deadline = None;
-        self.response_read_deadline = None;
-        if let Some(reply) = self.current_reply.take() {
-            let _ = reply.send(Ok(response));
-        }
-        self.start_next().await;
-        if load_output_status {
-            self.queue_internal(ManagementCommand::GetOutputTargetStatus)
-                .await;
-        }
-    }
-
-    fn observe_response(&mut self, response: ManagementResponse) {
-        match response.payload {
-            ManagementResponsePayload::ClientSession(ManagementClientSession {
-                host_id: Some(host),
-            }) => self.set_local_ble_host(host),
-            ManagementResponsePayload::ClientSession(ManagementClientSession { host_id: None }) => {
-            }
-            ManagementResponsePayload::Status(status) => {
-                self.observe_local_host_registration(status);
-                if self.status != Some(status) {
-                    self.device_revision = self.device_revision.wrapping_add(1);
-                }
-                self.status = Some(status);
-                if !self.dual_s3 {
-                    let notification = self.session.observe_status(status);
-                    self.notify_target_change(notification);
-                }
-                self.publish_snapshot();
-            }
-            ManagementResponsePayload::OutputTargetStatus(status) => {
-                if self.output_status != Some(status) {
-                    self.device_revision = self.device_revision.wrapping_add(1);
-                }
-                self.output_status = Some(status);
-                self.route_switch_pending = false;
-                let notification = self.session.observe_output_status(status);
-                self.notify_target_change(notification);
-                self.reconcile_local_route();
-                self.maybe_sync_local_computer_metadata();
-                self.publish_snapshot();
-            }
-            ManagementResponsePayload::Schema(schema) => {
-                self.dual_s3 =
-                    schema.capabilities & hidshift::MANAGEMENT_CAPABILITY_DUAL_S3_WIRED != 0;
-                self.computer_target_links = schema.capabilities
-                    & hidshift::MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS
-                    != 0;
-                self.maybe_register_wired_host_link();
-                self.maybe_sync_local_computer_metadata();
-            }
-            ManagementResponsePayload::HostInfo(info) => {
-                if let Some(index) = info
-                    .host_id
-                    .0
-                    .checked_sub(1)
-                    .map(usize::from)
-                    .filter(|index| *index < 4)
-                {
-                    let name = core::str::from_utf8(info.name.as_bytes())
-                        .ok()
-                        .map(str::to_owned);
-                    if self.host_names[index] != name
-                        || self.host_name_sources[index] != info.name_source
-                    {
-                        self.device_revision = self.device_revision.wrapping_add(1);
-                    }
-                    self.host_names[index] = name;
-                    self.host_name_sources[index] = info.name_source;
-                    self.host_info_loaded[index] = true;
-                    self.maybe_write_local_host_name();
-                    self.publish_snapshot();
-                }
-            }
-            _ => {}
-        }
+        self.push_internal(select_destination_command(route, self.dual_s3));
     }
 
     fn notify_target_change(&mut self, notification: Option<ActiveTargetNotification>) {
@@ -922,21 +708,34 @@ impl CompanionActor {
         self.client.cancel();
         self.request_deadline = None;
         self.response_read_deadline = None;
-        if let Some(reply) = self.current_reply.take() {
-            let _ = reply.send(Err("disconnected".into()));
+        if let Some(request) = self.current_request.take() {
+            let _ = request.reply.send(Err("disconnected".into()));
         }
         reject_requests(&mut self.queued, "disconnected");
         if was_connected {
             self.schedule_reconnect();
         }
+        self.cache = ManagementCache::default();
         self.status = None;
         self.output_status = None;
+        self.host_names = Default::default();
         self.route_switch_pending = false;
         self.auto_notification = None;
         self.wired_host_link.reset();
         self.computer_metadata_registration.reset();
         self.publish_snapshot();
     }
+}
+
+fn snapshot_response(
+    payload: ManagementResponsePayload,
+) -> [u8; hidshift::MANAGEMENT_RESPONSE_LEN] {
+    ManagementResponse {
+        request_id: 0,
+        result: ManagementResult::Ok,
+        payload,
+    }
+    .encode()
 }
 
 fn target_change_notification_body(
@@ -965,28 +764,15 @@ fn target_change_notification_body(
     format!("入力先を「{destination}」へ切り替えました")
 }
 
-fn parse_uuid(value: &str) -> Result<Uuid, String> {
-    Uuid::parse_str(value).map_err(|error| error.to_string())
-}
-
-fn accept_response_notification(
-    client: &mut ManagementClient,
-    notification_uuid: Uuid,
-    response_uuid: Uuid,
-    bytes: &[u8],
-) -> Result<Option<ManagementResponse>, ClientError> {
-    if notification_uuid != response_uuid {
-        return Ok(None);
-    }
-    client.accept_notification(bytes)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::management::{accept_response_notification, parse_uuid};
     use super::*;
+    use hidshift::MANAGEMENT_RESPONSE_UUID;
     use hidshift::{
         MANAGEMENT_RESPONSE_LEN, ManagementResponsePayload, ManagementResult, ManagementStatus,
     };
+    use uuid::Uuid;
 
     fn response(request_id: u8) -> [u8; MANAGEMENT_RESPONSE_LEN] {
         ManagementResponse {
@@ -1006,7 +792,11 @@ mod tests {
         let mut receivers = Vec::new();
         for command in [ManagementCommand::GetStatus, ManagementCommand::GetSchema] {
             let (reply, receiver) = oneshot::channel();
-            queued.push_back((command, reply));
+            queued.push_back(QueuedRequest {
+                command,
+                fresh: false,
+                reply,
+            });
             receivers.push(receiver);
         }
 

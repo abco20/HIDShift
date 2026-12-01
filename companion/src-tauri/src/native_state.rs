@@ -42,7 +42,10 @@ impl From<&LocalComputer> for LocalComputerSnapshot {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CompanionSnapshot {
     pub revision: u64,
-    pub device_revision: u64,
+    pub connection_revision: u64,
+    pub status: Option<[u8; hidshift::MANAGEMENT_RESPONSE_LEN]>,
+    pub output_status: Option<[u8; hidshift::MANAGEMENT_RESPONSE_LEN]>,
+    pub host_names: [Option<String>; 4],
     pub connection_kind: NativeConnectionKind,
     pub connection_label: String,
     pub computer: LocalComputerSnapshot,
