@@ -581,14 +581,7 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         self.state.input_devices.remove_interface(interface_id);
         self.state.input = self.state.input_devices.aggregate().clone();
 
-        if let Some(host_id) = self.state.hosts.active_target() {
-            self.emit_detach_updates(
-                host_id,
-                &previous_input,
-                NotifyReason::UsbDeviceRemovedRelease,
-                out,
-            )?;
-        }
+        self.emit_input_removal_updates(&previous_input, out)?;
         self.push_status(out)
     }
 
@@ -602,15 +595,7 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             return Ok(());
         }
         self.state.input = self.state.input_devices.aggregate().clone();
-        if let Some(host_id) = self.state.hosts.active_target() {
-            self.emit_detach_updates(
-                host_id,
-                &previous_input,
-                NotifyReason::UsbDeviceRemovedRelease,
-                out,
-            )?;
-        }
-        Ok(())
+        self.emit_input_removal_updates(&previous_input, out)
     }
 
     fn apply_active_host_leds<const ACTIONS: usize>(
@@ -657,21 +642,20 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         Ok(())
     }
 
-    fn emit_detach_updates<const ACTIONS: usize>(
+    fn emit_input_removal_updates<const ACTIONS: usize>(
         &mut self,
-        host_id: HostId,
         previous_input: &PhysicalInputState,
-        reason: NotifyReason,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
+        let reason = NotifyReason::UsbDeviceRemovedRelease;
         let keyboard = self.state.input.keyboard.to_frame()?;
         self.state
             .input
             .keyboard
             .apply_frame(&keyboard, &mut self.state.suppression.keyboard)?;
 
-        if self.can_send(host_id, ReportKind::Keyboard)
-            && previous_input.keyboard != self.state.input.keyboard
+        if previous_input.keyboard != self.state.input.keyboard
+            && let Some(target) = self.ready_active_target(ReportKind::Keyboard)
         {
             let visible = self
                 .state
@@ -681,7 +665,7 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             push_action(
                 out,
                 BridgeAction::Notify {
-                    target: OutputTarget::Ble(host_id),
+                    target,
                     report: StandardHidReport::Keyboard(
                         Keyboard6KroReport::from_visible_state(&visible).report,
                     ),
@@ -695,8 +679,8 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             .suppression
             .mouse_buttons
             .intersection(self.state.input.mouse.buttons);
-        if self.can_send(host_id, ReportKind::Mouse)
-            && previous_input.mouse.buttons != self.state.input.mouse.buttons
+        if previous_input.mouse.buttons != self.state.input.mouse.buttons
+            && let Some(target) = self.ready_active_target(ReportKind::Mouse)
         {
             let visible_buttons = self
                 .state
@@ -707,7 +691,7 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             push_action(
                 out,
                 BridgeAction::Notify {
-                    target: OutputTarget::Ble(host_id),
+                    target,
                     report: StandardHidReport::Mouse(MouseReport::from_frame(
                         visible_buttons,
                         MouseMovement::neutral(),
@@ -720,8 +704,8 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         if self.state.input.consumer.active != self.state.suppression.consumer.active {
             self.state.suppression.consumer.active = None;
         }
-        if self.can_send(host_id, ReportKind::Consumer)
-            && previous_input.consumer.active != self.state.input.consumer.active
+        if previous_input.consumer.active != self.state.input.consumer.active
+            && let Some(target) = self.ready_active_target(ReportKind::Consumer)
         {
             let report = match self.state.input.consumer.active {
                 Some(usage) => ConsumerReport::from_usage(usage),
@@ -730,7 +714,7 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             push_action(
                 out,
                 BridgeAction::Notify {
-                    target: OutputTarget::Ble(host_id),
+                    target,
                     report: StandardHidReport::Consumer(report),
                     reason,
                 },
@@ -2145,12 +2129,32 @@ mod tests {
 
     #[test]
     fn usb_removal_emits_all_ready_release_reports_and_clears_state() {
+        assert_usb_removal_releases_reports(OutputTarget::Ble(HOST_A));
+        #[cfg(feature = "dual-s3-wired")]
+        assert_usb_removal_releases_reports(OutputTarget::Wired);
+    }
+
+    fn assert_usb_removal_releases_reports(target: OutputTarget) {
         let mut bridge = ready_bridge_with(&[
             ReportKind::Keyboard,
             ReportKind::Mouse,
             ReportKind::Consumer,
         ]);
-        let mut actions = heapless::Vec::<BridgeAction, 8>::new();
+        let mut actions = heapless::Vec::<BridgeAction, 12>::new();
+        #[cfg(feature = "dual-s3-wired")]
+        if target == OutputTarget::Wired {
+            bridge
+                .handle_event(
+                    BridgeEvent::WiredAvailabilityChanged {
+                        availability: OutputTargetAvailability::Ready,
+                    },
+                    &mut actions,
+                )
+                .unwrap();
+            bridge
+                .handle_event(BridgeEvent::SelectOutputTarget { target }, &mut actions)
+                .unwrap();
+        }
         bridge
             .handle_event(
                 BridgeEvent::UsbHidInterfaceConnected {
@@ -2196,23 +2200,24 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            &actions.as_slice()[..3],
+            actions.as_slice(),
             &[
                 BridgeAction::Notify {
-                    target: OutputTarget::Ble(HOST_A),
+                    target,
                     report: StandardHidReport::Keyboard(Keyboard6KroReport::release()),
                     reason: NotifyReason::UsbDeviceRemovedRelease,
                 },
                 BridgeAction::Notify {
-                    target: OutputTarget::Ble(HOST_A),
+                    target,
                     report: StandardHidReport::Mouse(MouseReport::release_buttons()),
                     reason: NotifyReason::UsbDeviceRemovedRelease,
                 },
                 BridgeAction::Notify {
-                    target: OutputTarget::Ble(HOST_A),
+                    target,
                     report: StandardHidReport::Consumer(ConsumerReport::release()),
                     reason: NotifyReason::UsbDeviceRemovedRelease,
                 },
+                BridgeAction::StatusChanged(bridge.status()),
             ]
         );
         assert!(bridge.state().input.keyboard.keys().is_empty());

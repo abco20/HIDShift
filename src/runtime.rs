@@ -4898,6 +4898,10 @@ mod tests {
         );
         assert_eq!(fast, ordinary);
 
+        let input = crate::input::InputFrame::Standard(keyboard_input(KeyUsage(4)));
+        assert!(fast.try_wired_fast_input(&input).unwrap().is_some());
+        assert_eq!(fast.bridge.state().input.keyboard.keys(), &[KeyUsage(6)]);
+
         fast.handle_input::<16, 16, 2>(
             management_request(
                 ManagementCommand::SetSetting {
@@ -4910,11 +4914,17 @@ mod tests {
             &mut commands,
         )
         .unwrap();
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            RuntimeCommand::DeviceCommand(DeviceTaskCommand::StandardReport {
+                report: crate::reports::StandardHidReport::Keyboard(report),
+                reason: NotifyReason::UsbDeviceRemovedRelease,
+            }) if report.as_bytes() == &[0; 8]
+        )));
         assert_eq!(
             fast.storage_state().unwrap().wired_mapping.keyboard_layout,
             crate::key_mapping::HostKeyboardLayout::Us
         );
-        let input = crate::input::InputFrame::Standard(keyboard_input(KeyUsage(4)));
         assert_eq!(fast.try_wired_fast_input(&input).unwrap(), None);
         fast.handle_realtime_input_frame_in_place(
             input.clone(),
