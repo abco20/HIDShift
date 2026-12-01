@@ -2,6 +2,7 @@
 
 use crate::bridge::BridgeEvent;
 use crate::ids::HostId;
+use crate::key_mapping::{HostKeyboardLayout, HostPlatform, ModifierPreset};
 use crate::management::{
     ManagementCommand, ManagementDestination, ManagementHostInfo, ManagementHostName,
     ManagementHostStatus, ManagementHostTiming, ManagementRequest, ManagementResponse,
@@ -13,11 +14,12 @@ use crate::management::{
     ManagementMirrorCandidate, ManagementOutputTarget, ManagementOutputTargetStatus,
     ManagementUsbPresentationKind,
 };
+use crate::output_target::OutputTarget;
 #[cfg(feature = "dual-s3-wired")]
-use crate::output_target::{MirrorCandidateId, OutputTarget, StoredMirrorTarget};
+use crate::output_target::{MirrorCandidateId, StoredMirrorTarget};
 use crate::settings::{
     SETTING_COUNT, SETTINGS_SCHEMA_HASH, SETTINGS_SCHEMA_VERSION, SettingId, SettingScope,
-    SettingTarget, setting_descriptor, validate_setting_value,
+    SettingTarget, destination_setting_value, setting_descriptor, validate_setting_value,
 };
 use crate::storage::{FixedName, StoragePersistPriority};
 
@@ -185,17 +187,27 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 ManagementCommand::SetSetting { id, target, value } => {
                     let changed = self.setting_value(id, target) != Some(value);
                     if self.set_setting(id, target, value) {
-                        if changed && let SettingTarget::Input(profile_id) = target {
-                            self.reset_profile_inputs::<COMMANDS, ACTIONS>(profile_id, commands)?;
-                        }
-                        self.push_storage_snapshot(commands, StoragePersistPriority::Critical)?;
-                        if changed && id == SettingId::LogLevel {
-                            push_command(
-                                commands,
-                                RuntimeCommand::ApplyEffect(RuntimeEffect::SetLogLevel(
-                                    value as u8,
-                                )),
-                            )?;
+                        if changed {
+                            if let SettingTarget::Input(profile_id) = target {
+                                self.reset_profile_inputs::<COMMANDS, ACTIONS>(
+                                    profile_id, commands,
+                                )?;
+                            }
+                            if matches!(target, SettingTarget::Destination(_))
+                                && id != SettingId::DestinationPlatform
+                            {
+                                self.suppress_mapping_for_connected_inputs();
+                                self.reset_all_input_devices::<COMMANDS, ACTIONS>(commands)?;
+                            }
+                            self.push_storage_snapshot(commands, StoragePersistPriority::Critical)?;
+                            if id == SettingId::LogLevel {
+                                push_command(
+                                    commands,
+                                    RuntimeCommand::ApplyEffect(RuntimeEffect::SetLogLevel(
+                                        value as u8,
+                                    )),
+                                )?;
+                            }
                         }
                         ManagementResult::Ok
                     } else {
@@ -560,6 +572,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             != match target {
                 SettingTarget::Global => SettingScope::Global,
                 SettingTarget::Input(_) => SettingScope::Input,
+                SettingTarget::Destination(_) => SettingScope::Destination,
             }
         {
             return None;
@@ -590,18 +603,29 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             (id, SettingTarget::Input(profile_id)) => {
                 let settings = self.input_profiles.get(profile_id)?.settings;
                 match id {
-                    SettingId::KeyboardLayout => settings.keyboard_layout as i32,
-                    SettingId::RemapFromUsage => settings.remap_from_usage as i32,
-                    SettingId::RemapToUsage => settings.remap_to_usage as i32,
+                    SettingId::PhysicalKeyboardLayout => settings.physical_layout as i32,
+                    SettingId::RemapFromUsage => settings.key_corrections[0].from.0 as i32,
+                    SettingId::RemapToUsage => settings.key_corrections[0].to.0 as i32,
                     SettingId::MouseSensitivityPercent => settings.mouse_sensitivity_percent as i32,
                     SettingId::ScrollMultiplierPercent => settings.scroll_multiplier_percent as i32,
-                    SettingId::ConsumerFromUsage => settings.consumer_from_usage as i32,
-                    SettingId::ConsumerToUsage => settings.consumer_to_usage as i32,
+                    SettingId::ConsumerFromUsage => settings.consumer_corrections[0].from.0 as i32,
+                    SettingId::ConsumerToUsage => settings.consumer_corrections[0].to.0 as i32,
+                    SettingId::Remap2FromUsage => settings.key_corrections[1].from.0 as i32,
+                    SettingId::Remap2ToUsage => settings.key_corrections[1].to.0 as i32,
+                    SettingId::Remap3FromUsage => settings.key_corrections[2].from.0 as i32,
+                    SettingId::Remap3ToUsage => settings.key_corrections[2].to.0 as i32,
+                    SettingId::Remap4FromUsage => settings.key_corrections[3].from.0 as i32,
+                    SettingId::Remap4ToUsage => settings.key_corrections[3].to.0 as i32,
+                    SettingId::Consumer2FromUsage => settings.consumer_corrections[1].from.0 as i32,
+                    SettingId::Consumer2ToUsage => settings.consumer_corrections[1].to.0 as i32,
                     SettingId::TargetSwitchShortcut => {
                         settings.target_switch_shortcut.packed() as i32
                     }
                     _ => return None,
                 }
+            }
+            (id, SettingTarget::Destination(target)) => {
+                destination_setting_value(self.destination_mapping(target)?, id)?
             }
             _ => return None,
         })
@@ -642,17 +666,40 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 };
                 let settings = &mut profile.settings;
                 match id {
-                    SettingId::KeyboardLayout => settings.keyboard_layout = value as u8,
-                    SettingId::RemapFromUsage => settings.remap_from_usage = value as u8,
-                    SettingId::RemapToUsage => settings.remap_to_usage = value as u8,
+                    SettingId::PhysicalKeyboardLayout => {
+                        let Some(layout) =
+                            crate::key_mapping::PhysicalKeyboardLayout::from_u8(value as u8)
+                        else {
+                            return false;
+                        };
+                        settings.physical_layout = layout;
+                    }
+                    SettingId::RemapFromUsage => settings.key_corrections[0].from.0 = value as u8,
+                    SettingId::RemapToUsage => settings.key_corrections[0].to.0 = value as u8,
                     SettingId::MouseSensitivityPercent => {
                         settings.mouse_sensitivity_percent = value as u16
                     }
                     SettingId::ScrollMultiplierPercent => {
                         settings.scroll_multiplier_percent = value as u16
                     }
-                    SettingId::ConsumerFromUsage => settings.consumer_from_usage = value as u16,
-                    SettingId::ConsumerToUsage => settings.consumer_to_usage = value as u16,
+                    SettingId::ConsumerFromUsage => {
+                        settings.consumer_corrections[0].from.0 = value as u16
+                    }
+                    SettingId::ConsumerToUsage => {
+                        settings.consumer_corrections[0].to.0 = value as u16
+                    }
+                    SettingId::Remap2FromUsage => settings.key_corrections[1].from.0 = value as u8,
+                    SettingId::Remap2ToUsage => settings.key_corrections[1].to.0 = value as u8,
+                    SettingId::Remap3FromUsage => settings.key_corrections[2].from.0 = value as u8,
+                    SettingId::Remap3ToUsage => settings.key_corrections[2].to.0 = value as u8,
+                    SettingId::Remap4FromUsage => settings.key_corrections[3].from.0 = value as u8,
+                    SettingId::Remap4ToUsage => settings.key_corrections[3].to.0 = value as u8,
+                    SettingId::Consumer2FromUsage => {
+                        settings.consumer_corrections[1].from.0 = value as u16
+                    }
+                    SettingId::Consumer2ToUsage => {
+                        settings.consumer_corrections[1].to.0 = value as u16
+                    }
                     SettingId::TargetSwitchShortcut => {
                         let Some(shortcut) =
                             crate::settings::KeyboardShortcut::from_packed(value as u16)
@@ -664,9 +711,120 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     _ => return false,
                 }
             }
+            (id, SettingTarget::Destination(target)) => {
+                let Some(settings) = self.destination_mapping_mut(target) else {
+                    return false;
+                };
+                match id {
+                    SettingId::DestinationPlatform => {
+                        let Some(platform) = HostPlatform::from_u8(value as u8) else {
+                            return false;
+                        };
+                        settings.platform = platform;
+                    }
+                    SettingId::DestinationKeyboardLayout => {
+                        let Some(layout) = HostKeyboardLayout::from_u8(value as u8) else {
+                            return false;
+                        };
+                        settings.keyboard_layout = layout;
+                    }
+                    SettingId::DestinationModifierPreset => {
+                        let Some(preset) = ModifierPreset::from_u8(value as u8) else {
+                            return false;
+                        };
+                        settings.modifier_preset = preset;
+                    }
+                    SettingId::DestinationRemapFromUsage => {
+                        settings.key_remaps[0].from.0 = value as u8
+                    }
+                    SettingId::DestinationRemapToUsage => settings.key_remaps[0].to.0 = value as u8,
+                    SettingId::DestinationConsumerFromUsage => {
+                        settings.consumer_remaps[0].from.0 = value as u16
+                    }
+                    SettingId::DestinationConsumerToUsage => {
+                        settings.consumer_remaps[0].to.0 = value as u16
+                    }
+                    SettingId::DestinationRemap2FromUsage => {
+                        settings.key_remaps[1].from.0 = value as u8
+                    }
+                    SettingId::DestinationRemap2ToUsage => {
+                        settings.key_remaps[1].to.0 = value as u8
+                    }
+                    SettingId::DestinationRemap3FromUsage => {
+                        settings.key_remaps[2].from.0 = value as u8
+                    }
+                    SettingId::DestinationRemap3ToUsage => {
+                        settings.key_remaps[2].to.0 = value as u8
+                    }
+                    SettingId::DestinationRemap4FromUsage => {
+                        settings.key_remaps[3].from.0 = value as u8
+                    }
+                    SettingId::DestinationRemap4ToUsage => {
+                        settings.key_remaps[3].to.0 = value as u8
+                    }
+                    SettingId::DestinationConsumer2FromUsage => {
+                        settings.consumer_remaps[1].from.0 = value as u16
+                    }
+                    SettingId::DestinationConsumer2ToUsage => {
+                        settings.consumer_remaps[1].to.0 = value as u16
+                    }
+                    SettingId::DestinationChord1From => {
+                        let Some(chord) =
+                            crate::key_mapping::KeyChord::try_from_packed(value as u16)
+                        else {
+                            return false;
+                        };
+                        settings.chord_remaps[0].from = chord;
+                    }
+                    SettingId::DestinationChord1To => {
+                        let Some(chord) =
+                            crate::key_mapping::KeyChord::try_from_packed(value as u16)
+                        else {
+                            return false;
+                        };
+                        settings.chord_remaps[0].to = chord;
+                    }
+                    SettingId::DestinationChord2From => {
+                        let Some(chord) =
+                            crate::key_mapping::KeyChord::try_from_packed(value as u16)
+                        else {
+                            return false;
+                        };
+                        settings.chord_remaps[1].from = chord;
+                    }
+                    SettingId::DestinationChord2To => {
+                        let Some(chord) =
+                            crate::key_mapping::KeyChord::try_from_packed(value as u16)
+                        else {
+                            return false;
+                        };
+                        settings.chord_remaps[1].to = chord;
+                    }
+                    _ => return false,
+                }
+            }
             _ => return false,
         }
         true
+    }
+
+    fn destination_mapping_mut(
+        &mut self,
+        target: OutputTarget,
+    ) -> Option<&mut crate::key_mapping::DestinationMappingSettings> {
+        match target {
+            OutputTarget::Wired => {
+                #[cfg(feature = "dual-s3-wired")]
+                {
+                    Some(&mut self.wired_mapping)
+                }
+                #[cfg(not(feature = "dual-s3-wired"))]
+                {
+                    None
+                }
+            }
+            OutputTarget::Ble(host_id) => self.bridge.host_mapping_mut(host_id),
+        }
     }
 }
 

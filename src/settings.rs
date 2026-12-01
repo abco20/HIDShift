@@ -5,6 +5,11 @@
 
 use crate::input::{KeyUsage, ModifierState};
 use crate::input_profile::InputProfileId;
+use crate::key_mapping::{
+    ConsumerRemap, DestinationMappingSettings, KeyRemap, PhysicalKeyboardLayout,
+    SourceMappingSettings,
+};
+use crate::output_target::OutputTarget;
 
 pub const SETTINGS_SCHEMA_VERSION: u16 = 1;
 
@@ -67,6 +72,7 @@ impl KeyboardShortcut {
 pub enum SettingScope {
     Global = 0,
     Input = 1,
+    Destination = 2,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,15 +125,61 @@ const BUTTON_ACTION_CHOICES: &[SettingChoice] = &[
 const KEYBOARD_LAYOUT_CHOICES: &[SettingChoice] = &[
     SettingChoice {
         value: 0,
+        label: "未指定・そのまま",
+    },
+    SettingChoice {
+        value: 1,
+        label: "US ANSI",
+    },
+    SettingChoice {
+        value: 2,
+        label: "日本語 JIS",
+    },
+    SettingChoice {
+        value: 3,
+        label: "ISO",
+    },
+];
+const HOST_LAYOUT_CHOICES: &[SettingChoice] = &[
+    SettingChoice {
+        value: 0,
         label: "変換しない",
     },
     SettingChoice {
         value: 1,
-        label: "US配列向け",
+        label: "US",
     },
     SettingChoice {
         value: 2,
-        label: "JIS配列向け",
+        label: "日本語 JIS",
+    },
+];
+const HOST_PLATFORM_CHOICES: &[SettingChoice] = &[
+    SettingChoice {
+        value: 0,
+        label: "汎用",
+    },
+    SettingChoice {
+        value: 1,
+        label: "Windows",
+    },
+    SettingChoice {
+        value: 2,
+        label: "macOS",
+    },
+    SettingChoice {
+        value: 3,
+        label: "Linux",
+    },
+];
+const MODIFIER_PRESET_CHOICES: &[SettingChoice] = &[
+    SettingChoice {
+        value: 0,
+        label: "変更しない",
+    },
+    SettingChoice {
+        value: 1,
+        label: "Macの物理位置",
     },
 ];
 const LOG_LEVEL_CHOICES: &[SettingChoice] = &[
@@ -231,9 +283,9 @@ settings_schema! {
         key: "button_very_long_action", label: "超長押し操作", description: "0:なし 1:次の接続先 2:ペアリング 3:bond削除",
         kind: Choice, scope: Global, default: 3, min: 0, max: 3, step: 1, unit: "", choices: BUTTON_ACTION_CHOICES, restart: false
     },
-    KeyboardLayout = 8 => {
-        key: "keyboard_layout", label: "キーボード配列", description: "0:そのまま 1:US(Yen→Grave) 2:JIS(Grave→Yen)",
-        kind: Choice, scope: Input, default: 0, min: 0, max: 2, step: 1, unit: "", choices: KEYBOARD_LAYOUT_CHOICES, restart: false
+    PhysicalKeyboardLayout = 8 => {
+        key: "physical_keyboard_layout", label: "物理キーボード配列", description: "このUSBキーボードの物理配列です",
+        kind: Choice, scope: Input, default: 0, min: 0, max: 3, step: 1, unit: "", choices: KEYBOARD_LAYOUT_CHOICES, restart: false
     },
     RemapFromUsage = 9 => {
         key: "remap_from_usage", label: "変更元キー", description: "USB HID Usage ID。0でリマップ無効です",
@@ -267,6 +319,66 @@ settings_schema! {
         key: "target_switch_shortcut", label: "接続先切替ショートカット", description: "物理キーボードごとに次の接続先へ切り替えます",
         kind: KeyboardShortcut, scope: Input, default: 0, min: 0, max: 65535, step: 1, unit: "", choices: NO_CHOICES, restart: false
     },
+    DestinationPlatform = 17 => {
+        key: "destination_platform", label: "接続先OS", description: "Companionが動作しているPCでは自動認識します。キー変換は自動変更しません",
+        kind: Choice, scope: Destination, default: 0, min: 0, max: 3, step: 1, unit: "", choices: HOST_PLATFORM_CHOICES, restart: false
+    },
+    DestinationKeyboardLayout = 18 => {
+        key: "destination_keyboard_layout", label: "接続先のキーボード配列", description: "接続先OSで選択している配列です",
+        kind: Choice, scope: Destination, default: 0, min: 0, max: 2, step: 1, unit: "", choices: HOST_LAYOUT_CHOICES, restart: false
+    },
+    DestinationModifierPreset = 19 => {
+        key: "destination_modifier_preset", label: "修飾キー配置", description: "Macの物理位置ではAltとGUIを左右それぞれ交換します",
+        kind: Choice, scope: Destination, default: 0, min: 0, max: 1, step: 1, unit: "", choices: MODIFIER_PRESET_CHOICES, restart: false
+    },
+    DestinationRemapFromUsage = 20 => {
+        key: "destination_remap_from_usage", label: "接続先の変更元キー", description: "接続先だけで置き換えるUSB HID Usage ID。0で無効です",
+        kind: HidUsage, scope: Destination, default: 0, min: 0, max: 255, step: 1, unit: "", choices: NO_CHOICES, restart: false
+    },
+    DestinationRemapToUsage = 21 => {
+        key: "destination_remap_to_usage", label: "接続先の変更先キー", description: "0にするとキーを無効化します",
+        kind: HidUsage, scope: Destination, default: 0, min: 0, max: 255, step: 1, unit: "", choices: NO_CHOICES, restart: false
+    },
+    DestinationConsumerFromUsage = 22 => {
+        key: "destination_consumer_from_usage", label: "接続先のConsumer変更元", description: "Consumer Control Usage ID。0で無効です",
+        kind: HidUsage, scope: Destination, default: 0, min: 0, max: 1023, step: 1, unit: "", choices: NO_CHOICES, restart: false
+    },
+    DestinationConsumerToUsage = 23 => {
+        key: "destination_consumer_to_usage", label: "接続先のConsumer変更先", description: "0にすると操作を無効化します",
+        kind: HidUsage, scope: Destination, default: 0, min: 0, max: 1023, step: 1, unit: "", choices: NO_CHOICES, restart: false
+    },
+    DestinationChord1From = 24 => {
+        key: "destination_chord_1_from", label: "ショートカット1・変換元", description: "修飾キーとキーが完全一致した場合だけ変換します",
+        kind: KeyboardShortcut, scope: Destination, default: 0, min: 0, max: 65535, step: 1, unit: "", choices: NO_CHOICES, restart: false
+    },
+    DestinationChord1To = 25 => {
+        key: "destination_chord_1_to", label: "ショートカット1・変換先", description: "変換後の修飾キーとキーです",
+        kind: KeyboardShortcut, scope: Destination, default: 0, min: 0, max: 65535, step: 1, unit: "", choices: NO_CHOICES, restart: false
+    },
+    DestinationChord2From = 26 => {
+        key: "destination_chord_2_from", label: "ショートカット2・変換元", description: "修飾キーとキーが完全一致した場合だけ変換します",
+        kind: KeyboardShortcut, scope: Destination, default: 0, min: 0, max: 65535, step: 1, unit: "", choices: NO_CHOICES, restart: false
+    },
+    DestinationChord2To = 27 => {
+        key: "destination_chord_2_to", label: "ショートカット2・変換先", description: "変換後の修飾キーとキーです",
+        kind: KeyboardShortcut, scope: Destination, default: 0, min: 0, max: 65535, step: 1, unit: "", choices: NO_CHOICES, restart: false
+    },
+    Remap2FromUsage = 28 => { key: "remap_2_from_usage", label: "補正キー2・変更元", description: "入力機器固有の補正。0で無効です", kind: HidUsage, scope: Input, default: 0, min: 0, max: 255, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    Remap2ToUsage = 29 => { key: "remap_2_to_usage", label: "補正キー2・変更先", description: "0にするとキーを無効化します", kind: HidUsage, scope: Input, default: 0, min: 0, max: 255, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    Remap3FromUsage = 30 => { key: "remap_3_from_usage", label: "補正キー3・変更元", description: "入力機器固有の補正。0で無効です", kind: HidUsage, scope: Input, default: 0, min: 0, max: 255, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    Remap3ToUsage = 31 => { key: "remap_3_to_usage", label: "補正キー3・変更先", description: "0にするとキーを無効化します", kind: HidUsage, scope: Input, default: 0, min: 0, max: 255, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    Remap4FromUsage = 32 => { key: "remap_4_from_usage", label: "補正キー4・変更元", description: "入力機器固有の補正。0で無効です", kind: HidUsage, scope: Input, default: 0, min: 0, max: 255, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    Remap4ToUsage = 33 => { key: "remap_4_to_usage", label: "補正キー4・変更先", description: "0にするとキーを無効化します", kind: HidUsage, scope: Input, default: 0, min: 0, max: 255, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    Consumer2FromUsage = 34 => { key: "consumer_2_from_usage", label: "Consumer補正2・変更元", description: "入力機器固有のConsumer補正。0で無効です", kind: HidUsage, scope: Input, default: 0, min: 0, max: 1023, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    Consumer2ToUsage = 35 => { key: "consumer_2_to_usage", label: "Consumer補正2・変更先", description: "0にすると操作を無効化します", kind: HidUsage, scope: Input, default: 0, min: 0, max: 1023, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    DestinationRemap2FromUsage = 36 => { key: "destination_remap_2_from_usage", label: "接続先キー2・変更元", description: "接続先固有の変換。0で無効です", kind: HidUsage, scope: Destination, default: 0, min: 0, max: 255, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    DestinationRemap2ToUsage = 37 => { key: "destination_remap_2_to_usage", label: "接続先キー2・変更先", description: "0にするとキーを無効化します", kind: HidUsage, scope: Destination, default: 0, min: 0, max: 255, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    DestinationRemap3FromUsage = 38 => { key: "destination_remap_3_from_usage", label: "接続先キー3・変更元", description: "接続先固有の変換。0で無効です", kind: HidUsage, scope: Destination, default: 0, min: 0, max: 255, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    DestinationRemap3ToUsage = 39 => { key: "destination_remap_3_to_usage", label: "接続先キー3・変更先", description: "0にするとキーを無効化します", kind: HidUsage, scope: Destination, default: 0, min: 0, max: 255, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    DestinationRemap4FromUsage = 40 => { key: "destination_remap_4_from_usage", label: "接続先キー4・変更元", description: "接続先固有の変換。0で無効です", kind: HidUsage, scope: Destination, default: 0, min: 0, max: 255, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    DestinationRemap4ToUsage = 41 => { key: "destination_remap_4_to_usage", label: "接続先キー4・変更先", description: "0にするとキーを無効化します", kind: HidUsage, scope: Destination, default: 0, min: 0, max: 255, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    DestinationConsumer2FromUsage = 42 => { key: "destination_consumer_2_from_usage", label: "接続先Consumer2・変更元", description: "接続先固有のConsumer変換。0で無効です", kind: HidUsage, scope: Destination, default: 0, min: 0, max: 1023, step: 1, unit: "", choices: NO_CHOICES, restart: false },
+    DestinationConsumer2ToUsage = 43 => { key: "destination_consumer_2_to_usage", label: "接続先Consumer2・変更先", description: "0にすると操作を無効化します", kind: HidUsage, scope: Destination, default: 0, min: 0, max: 1023, step: 1, unit: "", choices: NO_CHOICES, restart: false },
 }
 
 pub const SETTING_COUNT: usize = SETTING_DESCRIPTORS.len();
@@ -389,26 +501,23 @@ impl GlobalSettings {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InputSettings {
-    pub keyboard_layout: u8,
-    pub remap_from_usage: u8,
-    pub remap_to_usage: u8,
+    pub physical_layout: PhysicalKeyboardLayout,
+    pub key_corrections: [KeyRemap; crate::key_mapping::KEY_REMAP_CAPACITY],
     pub mouse_sensitivity_percent: u16,
     pub scroll_multiplier_percent: u16,
-    pub consumer_from_usage: u16,
-    pub consumer_to_usage: u16,
+    pub consumer_corrections: [ConsumerRemap; crate::key_mapping::CONSUMER_REMAP_CAPACITY],
     pub target_switch_shortcut: KeyboardShortcut,
 }
 
 impl Default for InputSettings {
     fn default() -> Self {
         Self {
-            keyboard_layout: 0,
-            remap_from_usage: 0,
-            remap_to_usage: 0,
+            physical_layout: PhysicalKeyboardLayout::Unspecified,
+            key_corrections: [KeyRemap::DISABLED; crate::key_mapping::KEY_REMAP_CAPACITY],
             mouse_sensitivity_percent: 100,
             scroll_multiplier_percent: 100,
-            consumer_from_usage: 0,
-            consumer_to_usage: 0,
+            consumer_corrections: [ConsumerRemap::DISABLED;
+                crate::key_mapping::CONSUMER_REMAP_CAPACITY],
             target_switch_shortcut: KeyboardShortcut::DISABLED,
         }
     }
@@ -416,21 +525,57 @@ impl Default for InputSettings {
 
 impl InputSettings {
     pub const DEFAULT: Self = Self {
-        keyboard_layout: 0,
-        remap_from_usage: 0,
-        remap_to_usage: 0,
+        physical_layout: PhysicalKeyboardLayout::Unspecified,
+        key_corrections: [KeyRemap::DISABLED; crate::key_mapping::KEY_REMAP_CAPACITY],
         mouse_sensitivity_percent: 100,
         scroll_multiplier_percent: 100,
-        consumer_from_usage: 0,
-        consumer_to_usage: 0,
+        consumer_corrections: [ConsumerRemap::DISABLED;
+            crate::key_mapping::CONSUMER_REMAP_CAPACITY],
         target_switch_shortcut: KeyboardShortcut::DISABLED,
     };
+
+    pub const fn source_mapping(self) -> SourceMappingSettings {
+        let mut mapping = SourceMappingSettings::DEFAULT;
+        mapping.physical_layout = self.physical_layout;
+        mapping.key_corrections = self.key_corrections;
+        mapping.consumer_corrections = self.consumer_corrections;
+        mapping
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingTarget {
     Global,
     Input(InputProfileId),
+    Destination(OutputTarget),
+}
+
+pub const fn destination_setting_value(
+    settings: DestinationMappingSettings,
+    id: SettingId,
+) -> Option<i32> {
+    Some(match id {
+        SettingId::DestinationPlatform => settings.platform as i32,
+        SettingId::DestinationKeyboardLayout => settings.keyboard_layout as i32,
+        SettingId::DestinationModifierPreset => settings.modifier_preset as i32,
+        SettingId::DestinationRemapFromUsage => settings.key_remaps[0].from.0 as i32,
+        SettingId::DestinationRemapToUsage => settings.key_remaps[0].to.0 as i32,
+        SettingId::DestinationConsumerFromUsage => settings.consumer_remaps[0].from.0 as i32,
+        SettingId::DestinationConsumerToUsage => settings.consumer_remaps[0].to.0 as i32,
+        SettingId::DestinationChord1From => settings.chord_remaps[0].from.packed() as i32,
+        SettingId::DestinationChord1To => settings.chord_remaps[0].to.packed() as i32,
+        SettingId::DestinationChord2From => settings.chord_remaps[1].from.packed() as i32,
+        SettingId::DestinationChord2To => settings.chord_remaps[1].to.packed() as i32,
+        SettingId::DestinationRemap2FromUsage => settings.key_remaps[1].from.0 as i32,
+        SettingId::DestinationRemap2ToUsage => settings.key_remaps[1].to.0 as i32,
+        SettingId::DestinationRemap3FromUsage => settings.key_remaps[2].from.0 as i32,
+        SettingId::DestinationRemap3ToUsage => settings.key_remaps[2].to.0 as i32,
+        SettingId::DestinationRemap4FromUsage => settings.key_remaps[3].from.0 as i32,
+        SettingId::DestinationRemap4ToUsage => settings.key_remaps[3].to.0 as i32,
+        SettingId::DestinationConsumer2FromUsage => settings.consumer_remaps[1].from.0 as i32,
+        SettingId::DestinationConsumer2ToUsage => settings.consumer_remaps[1].to.0 as i32,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -439,7 +584,7 @@ mod tests {
 
     #[test]
     fn generated_schema_has_stable_unique_ids_and_keys() {
-        assert_eq!(SETTING_COUNT, 16);
+        assert_eq!(SETTING_COUNT, 43);
         for (index, left) in SETTING_DESCRIPTORS.iter().enumerate() {
             assert_eq!(SettingId::from_u16(left.id as u16), Some(left.id));
             assert!(!left.key.is_empty());

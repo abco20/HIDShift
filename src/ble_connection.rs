@@ -39,6 +39,56 @@ impl<const HOSTS: usize> Default for BleInputGate<HOSTS> {
     }
 }
 
+/// Consecutive HID notification failures tolerated before rebuilding a BLE
+/// connection. A successful notification proves forward progress and resets
+/// the streak.
+pub const BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BleNotifyFailureAction {
+    KeepConnection,
+    Disconnect,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BleNotifyHealth {
+    consecutive_failures: u8,
+}
+
+impl BleNotifyHealth {
+    pub const fn new() -> Self {
+        Self {
+            consecutive_failures: 0,
+        }
+    }
+
+    pub const fn consecutive_failures(self) -> u8 {
+        self.consecutive_failures
+    }
+
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    pub fn record_failure(&mut self) -> BleNotifyFailureAction {
+        self.consecutive_failures = self
+            .consecutive_failures
+            .saturating_add(1)
+            .min(BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD);
+        if self.consecutive_failures == BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD {
+            BleNotifyFailureAction::Disconnect
+        } else {
+            BleNotifyFailureAction::KeepConnection
+        }
+    }
+}
+
+impl Default for BleNotifyHealth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Restrict connectable advertising once at least one peer is bonded, except
 /// while the user has explicitly opened a pairing window for another peer.
 pub const fn restrict_advertising_to_bonded_peers(
@@ -61,6 +111,37 @@ pub struct BleConnectionParameters {
     pub interval_us: u32,
     pub peripheral_latency: u16,
     pub supervision_timeout_ms: u32,
+}
+
+/// Defers latency tuning until the security outcome has been delivered.
+///
+/// Pairing completion carries the bond material needed for reconnects. BLE
+/// controller events use a small fixed queue, so an awaited parameter update
+/// must never run ahead of that event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BleConnectionTimingGate {
+    requested: bool,
+}
+
+impl BleConnectionTimingGate {
+    pub const fn new() -> Self {
+        Self { requested: false }
+    }
+
+    pub fn on_security_established(&mut self, pairing_candidate: bool, bond_ready: bool) -> bool {
+        if self.requested || (pairing_candidate && !bond_ready) {
+            false
+        } else {
+            self.requested = true;
+            true
+        }
+    }
+}
+
+impl Default for BleConnectionTimingGate {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 pub const fn low_latency_ble_connection_timing() -> BleConnectionTiming {
@@ -528,6 +609,23 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn new_pairing_defers_connection_timing_until_pairing_completes() {
+        let mut gate = BleConnectionTimingGate::new();
+
+        assert!(!gate.on_security_established(true, false));
+        assert!(gate.on_security_established(true, true));
+        assert!(!gate.on_security_established(true, true));
+    }
+
+    #[test]
+    fn restored_connection_requests_timing_when_encryption_is_observed() {
+        let mut gate = BleConnectionTimingGate::new();
+
+        assert!(gate.on_security_established(false, false));
+        assert!(!gate.on_security_established(false, false));
+    }
+
     use crate::storage::{FixedName, StoredHostProfile, StoredSecurityLevel};
 
     fn peer(index: u8) -> BlePeerIdentity {
@@ -561,6 +659,7 @@ mod tests {
                 is_bonded: true,
                 security_level: StoredSecurityLevel::Encrypted,
             }),
+            mapping: crate::key_mapping::DestinationMappingSettings::DEFAULT,
         }
     }
 
@@ -836,6 +935,46 @@ mod tests {
         gate.activate(HostId(1));
         assert!(!gate.should_drop_input(HostId(1)));
         assert!(gate.should_drop_input(HostId(0)));
+    }
+
+    #[test]
+    fn notify_health_disconnects_after_consecutive_failures() {
+        let mut health = BleNotifyHealth::new();
+
+        assert_eq!(
+            health.record_failure(),
+            BleNotifyFailureAction::KeepConnection
+        );
+        assert_eq!(
+            health.record_failure(),
+            BleNotifyFailureAction::KeepConnection
+        );
+        assert_eq!(health.record_failure(), BleNotifyFailureAction::Disconnect);
+        assert_eq!(
+            health.consecutive_failures(),
+            BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD
+        );
+    }
+
+    #[test]
+    fn successful_notify_resets_failure_streak() {
+        let mut health = BleNotifyHealth::new();
+        assert_eq!(
+            health.record_failure(),
+            BleNotifyFailureAction::KeepConnection
+        );
+        assert_eq!(
+            health.record_failure(),
+            BleNotifyFailureAction::KeepConnection
+        );
+
+        health.record_success();
+
+        assert_eq!(health.consecutive_failures(), 0);
+        assert_eq!(
+            health.record_failure(),
+            BleNotifyFailureAction::KeepConnection
+        );
     }
 
     #[test]

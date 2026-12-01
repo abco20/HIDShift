@@ -1,8 +1,8 @@
 //! Platform-neutral view-model helpers shared by Web and desktop frontends.
 
 use hidshift::{
-    HostId, KeyUsage, KeyboardShortcut, ManagementCommand, ManagementOutputTarget,
-    ManagementOutputTargetStatus, ManagementStatus, ModifierState,
+    HostId, HostPlatform, KeyUsage, KeyboardShortcut, ManagementCommand, ManagementOutputTarget,
+    ManagementOutputTargetStatus, ManagementStatus, ModifierState, OutputTarget,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,12 +27,43 @@ impl DestinationRoute {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LocalComputerIdentity {
     pub ble_host: Option<HostId>,
     /// True only when the native frontend has identified the standard
     /// HIDShift Wired USB device on this computer.
     pub wired: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LocalComputerMetadata {
+    pub name: String,
+    pub platform: HostPlatform,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LocalComputer {
+    pub metadata: LocalComputerMetadata,
+    pub identity: LocalComputerIdentity,
+}
+
+impl LocalComputer {
+    /// Returns every firmware destination represented by this computer. The
+    /// fixed-size result keeps consumers independent of allocation and leaves
+    /// room for USB and Bluetooth to describe one logical computer.
+    pub const fn destination_targets(&self) -> [Option<OutputTarget>; 2] {
+        [
+            if self.identity.wired {
+                Some(OutputTarget::Wired)
+            } else {
+                None
+            },
+            match self.identity.ble_host {
+                Some(host) => Some(OutputTarget::Ble(host)),
+                None => None,
+            },
+        ]
+    }
 }
 
 /// Returns whether a physical output route belongs to the computer running
@@ -93,8 +124,7 @@ pub fn ready_destinations(
     status: ManagementStatus,
     output: Option<ManagementOutputTargetStatus>,
     names: &[String; 4],
-    local: Option<LocalComputerIdentity>,
-    local_name: &str,
+    local: Option<&LocalComputer>,
 ) -> Vec<DestinationView> {
     let active = output
         .and_then(|value| value.active)
@@ -103,8 +133,8 @@ pub fn ready_destinations(
         .map(|value| value.selected)
         .or_else(|| status.active_host.map(ManagementOutputTarget::Ble));
     let wired_ready = output.is_some_and(|value| value.wired_ready);
-    let local_ble = local.and_then(|value| value.ble_host);
-    let local_wired = local.is_some_and(|value| value.wired && wired_ready)
+    let local_ble = local.and_then(|value| value.identity.ble_host);
+    let local_wired = local.is_some_and(|value| value.identity.wired && wired_ready)
         && output.is_some_and(|value| {
             value.effective_presentation == hidshift::ManagementUsbPresentationKind::Fallback
         });
@@ -126,7 +156,9 @@ pub fn ready_destinations(
         };
         destinations.push(DestinationView {
             id: DestinationId::ThisComputer,
-            name: local_name.to_owned(),
+            name: local
+                .map(|computer| computer.metadata.name.clone())
+                .unwrap_or_default(),
             this_computer: true,
             wired: local_wired,
             ble_host: local_ble.filter(|_| local_ble_ready),
@@ -178,15 +210,14 @@ pub fn ready_routes(
     status: ManagementStatus,
     output: Option<ManagementOutputTargetStatus>,
     names: &[String; 4],
-    local: Option<LocalComputerIdentity>,
-    local_name: &str,
+    local: Option<&LocalComputer>,
 ) -> Vec<ReadyRouteView> {
     let selected = output
         .map(|value| value.selected)
         .or_else(|| status.active_host.map(ManagementOutputTarget::Ble));
     let mut routes = Vec::new();
 
-    for destination in ready_destinations(status, output, names, local, local_name) {
+    for destination in ready_destinations(status, output, names, local) {
         if destination.wired {
             let route = DestinationRoute::Wired;
             routes.push(ReadyRouteView {
@@ -479,6 +510,31 @@ mod tests {
         status
     }
 
+    fn local_computer(ble_host: Option<HostId>, wired: bool) -> LocalComputer {
+        LocalComputer {
+            metadata: LocalComputerMetadata {
+                name: "kota-pc".into(),
+                platform: HostPlatform::Linux,
+            },
+            identity: LocalComputerIdentity { ble_host, wired },
+        }
+    }
+
+    #[test]
+    fn local_computer_exposes_all_firmware_destinations() {
+        assert_eq!(
+            local_computer(Some(HostId(2)), true).destination_targets(),
+            [
+                Some(OutputTarget::Wired),
+                Some(OutputTarget::Ble(HostId(2)))
+            ]
+        );
+        assert_eq!(
+            local_computer(None, false).destination_targets(),
+            [None, None]
+        );
+    }
+
     #[test]
     fn browser_codes_map_to_layout_independent_hid_usages() {
         assert_eq!(code_to_usage("KeyA"), Some(0x04));
@@ -537,15 +593,12 @@ mod tests {
 
     #[test]
     fn local_wired_and_ble_routes_collapse_into_one_computer() {
+        let local = local_computer(Some(HostId(1)), true);
         let destinations = ready_destinations(
             connected_status(),
             Some(ready_output()),
             &["Desk".into(), "Laptop".into(), "".into(), "".into()],
-            Some(LocalComputerIdentity {
-                ble_host: Some(HostId(1)),
-                wired: true,
-            }),
-            "kota-pc",
+            Some(&local),
         );
 
         assert_eq!(destinations.len(), 2);
@@ -564,15 +617,12 @@ mod tests {
         let mut output = ready_output();
         output.selected = ManagementOutputTarget::Wired;
         output.active = Some(ManagementOutputTarget::Wired);
+        let local = local_computer(Some(HostId(1)), true);
         let routes = ready_routes(
             connected_status(),
             Some(output),
             &["Desk".into(), "Laptop".into(), "".into(), "".into()],
-            Some(LocalComputerIdentity {
-                ble_host: Some(HostId(1)),
-                wired: true,
-            }),
-            "kota-pc",
+            Some(&local),
         );
 
         assert_eq!(routes.len(), 3);
@@ -595,7 +645,6 @@ mod tests {
             Some(ready_output()),
             &["Desk".into(), "Laptop".into(), "".into(), "".into()],
             None,
-            "",
         );
 
         assert_eq!(destinations[0].id, DestinationId::Wired);
@@ -607,15 +656,12 @@ mod tests {
     fn local_wired_identity_is_ignored_when_firmware_is_not_ready() {
         let mut output = ready_output();
         output.wired_ready = false;
+        let local = local_computer(Some(HostId(1)), true);
         let destinations = ready_destinations(
             connected_status(),
             Some(output),
             &["Desk".into(), "Laptop".into(), "".into(), "".into()],
-            Some(LocalComputerIdentity {
-                ble_host: Some(HostId(1)),
-                wired: true,
-            }),
-            "desk-os",
+            Some(&local),
         );
 
         assert_eq!(destinations[0].id, DestinationId::ThisComputer);
@@ -630,15 +676,12 @@ mod tests {
     fn mirrored_wired_output_never_merges_with_this_computer() {
         let mut output = ready_output();
         output.effective_presentation = ManagementUsbPresentationKind::Mirror;
+        let local = local_computer(Some(HostId(1)), true);
         let destinations = ready_destinations(
             connected_status(),
             Some(output),
             &["Desk".into(), "Laptop".into(), "".into(), "".into()],
-            Some(LocalComputerIdentity {
-                ble_host: Some(HostId(1)),
-                wired: true,
-            }),
-            "desk-os",
+            Some(&local),
         );
 
         assert_eq!(destinations[0].id, DestinationId::ThisComputer);
@@ -661,15 +704,12 @@ mod tests {
     #[test]
     fn single_s3_can_still_identify_this_computer() {
         let status = connected_status();
+        let local = local_computer(Some(HostId(1)), false);
         let destinations = ready_destinations(
             status,
             None,
             &["Desk".into(), "Laptop".into(), "".into(), "".into()],
-            Some(LocalComputerIdentity {
-                ble_host: Some(HostId(1)),
-                wired: false,
-            }),
-            "desk-os",
+            Some(&local),
         );
 
         assert_eq!(destinations[0].id, DestinationId::ThisComputer);

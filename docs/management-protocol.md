@@ -76,12 +76,12 @@ keys are not used as persistent identifiers.
 
 ## Product domains and synchronization
 
-Input profiles are part of the normal core and retain settings for up to eight
-physical USB devices. Input setting targets are profile IDs, not BLE destination
-slots. Setting 16 stores a packed target-switch shortcut (low byte keyboard
-usage, high byte modifier mask) in the profile record without changing storage
-schema v1. The remaining `experimental-domain` types cover future destination and
-firmware-update synchronization work.
+Input profiles retain physical-layout and device-correction settings for up to
+eight USB devices. Destination settings are separate and target Wired USB or a
+BLE host slot; they hold the host layout, modifier policy, key/consumer remaps,
+and exact shortcut remaps. Mirror raw forwarding does not use these normalized
+input settings. The remaining `experimental-domain` types cover future
+destination synchronization and firmware-update work.
 
 The revision codec represents changes with a domain mask and wrapping revisions
 for summary, sessions, destinations, inputs, system, wired, and support. The Web

@@ -3,17 +3,17 @@ use std::rc::Rc;
 use hidshift::{
     HostId, ManagementCommand, ManagementDiagnostics, ManagementHistoryEvent, ManagementHostName,
     ManagementHostStatus, ManagementOutputTarget, ManagementOutputTargetStatus, ManagementStatus,
-    StorageHealth,
+    OutputTarget, StorageHealth,
 };
 use hidshift_manager_ui::{
-    DestinationRoute, LocalComputerIdentity, ready_destinations, ready_routes,
+    DestinationRoute, LocalComputer, ready_destinations, ready_routes,
     select_destination_command as select_route_command,
 };
 use leptos::prelude::*;
 use send_wrapper::SendWrapper;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-use crate::settings_ui::{InputSettings, SettingsPanel};
+use crate::settings_ui::{DestinationSettings, InputSettings, SettingsPanel};
 use crate::state::{AppState, Locale, Page, Theme};
 
 type CommandSender = SendWrapper<Rc<dyn Fn(ManagementCommand)>>;
@@ -286,6 +286,7 @@ fn destinations_page(state: AppState, send: CommandSender) -> impl IntoView {
             <div class="section-heading"><h2>{text(locale, "接続中", "Connected")}</h2></div>
             <div class="row-list">{destination_route_rows(state.clone(), send.clone(), locale)}</div>
         </section>
+        {destination_keyboard_settings(state.clone(), send.clone(), locale)}
         <section class="section">
             <div class="section-heading"><h2>{text(locale, "登録済み", "Registered")}</h2></div>
             <div class="row-list">{registered_destination_rows(state.clone(), send, locale)}</div>
@@ -297,14 +298,13 @@ fn destination_route_rows(state: AppState, send: CommandSender, locale: Locale) 
     let Some(status) = state.status.get() else {
         return view! { <div class="empty-row">{text(locale, "HIDShiftへ接続してください", "Connect to HIDShift")}</div> }.into_any();
     };
-    let (local, local_name) = local_computer(&state);
+    let local = local_computer(&state);
     let dual_s3 = state.output_status.get().is_some();
     let routes = ready_routes(
         status,
         state.output_status.get(),
         &state.names.get(),
-        local,
-        &local_name,
+        local.as_ref(),
     );
     if routes.is_empty() {
         return view! { <div class="empty-row">{text(locale, "接続中の経路はありません", "No connected routes")}</div> }.into_any();
@@ -361,18 +361,62 @@ fn destination_route_rows(state: AppState, send: CommandSender, locale: Locale) 
         .into_any()
 }
 
+fn destination_keyboard_settings(
+    state: AppState,
+    send: CommandSender,
+    locale: Locale,
+) -> impl IntoView {
+    let mut targets = Vec::new();
+    if state.output_status.get().is_some() {
+        targets.push((
+            text(locale, "有線USB", "Wired USB").to_string(),
+            OutputTarget::Wired,
+        ));
+    }
+    if let Some(status) = state.status.get() {
+        let names = state.names.get();
+        for (index, host) in status.hosts[..status.host_count.min(4) as usize]
+            .iter()
+            .enumerate()
+        {
+            if !host.known {
+                continue;
+            }
+            let name = if names[index].is_empty() {
+                format!("{} {}", text(locale, "接続先", "Destination"), index + 1)
+            } else {
+                names[index].clone()
+            };
+            targets.push((name, OutputTarget::Ble(HostId((index + 1) as u8))));
+        }
+    }
+    if targets.is_empty() {
+        return view! { <div></div> }.into_any();
+    }
+    view! {
+        <section class="section">
+            <div class="section-heading"><div><h2>{text(locale, "接続先ごとのキー設定", "Per-destination keyboard")}</h2><p>{text(locale, "OSと配列は別々に指定します。未指定なら標準HIDのまま送信します。", "Platform and layout are independent. Defaults preserve standard HID input.")}</p></div></div>
+            {targets.into_iter().map(|(name, target)| view! {
+                <div class="setting-group">
+                    <div class="setting-group-title"><h3>{name}</h3></div>
+                    <DestinationSettings settings=state.settings busy=state.busy send=send.clone() target=target/>
+                </div>
+            }).collect_view()}
+        </section>
+    }.into_any()
+}
+
 fn home_destination_rows(state: AppState, send: CommandSender, locale: Locale) -> impl IntoView {
     let Some(status) = state.status.get() else {
         return view! { <div class="empty-row">{text(locale, "HIDShiftへ接続してください", "Connect to HIDShift")}</div> }.into_any();
     };
-    let (local, local_name) = local_computer(&state);
+    let local = local_computer(&state);
     let dual_s3 = state.output_status.get().is_some();
     let destinations = ready_destinations(
         status,
         state.output_status.get(),
         &state.names.get(),
-        local,
-        &local_name,
+        local.as_ref(),
     );
     if destinations.is_empty() {
         return view! { <div class="empty-row">{text(locale, "接続中の接続先はありません", "No connected destinations")}</div> }.into_any();
@@ -421,16 +465,8 @@ fn home_destination_rows(state: AppState, send: CommandSender, locale: Locale) -
         .into_any()
 }
 
-fn local_computer(state: &AppState) -> (Option<LocalComputerIdentity>, String) {
-    let native = state.native.get();
-    let identity = native.as_ref().map(|snapshot| LocalComputerIdentity {
-        ble_host: snapshot.local_ble_host.map(HostId),
-        wired: snapshot.local_wired,
-    });
-    let name = native
-        .map(|snapshot| snapshot.computer_name)
-        .unwrap_or_default();
-    (identity, name)
+fn local_computer(state: &AppState) -> Option<LocalComputer> {
+    state.native.get().map(|snapshot| snapshot.computer)
 }
 
 fn this_computer_title(name: &str, locale: Locale) -> String {
@@ -769,12 +805,14 @@ fn current_target(
     locale: Locale,
 ) -> String {
     match output.and_then(|output| output.active) {
-        Some(ManagementOutputTarget::Wired) if native.is_some_and(|value| value.local_wired) => {
+        Some(ManagementOutputTarget::Wired)
+            if native.is_some_and(|value| value.computer.identity.wired) =>
+        {
             this_computer_name(native.expect("guarded"), locale)
         }
         Some(ManagementOutputTarget::Wired) => text(locale, "有線USB", "Wired USB").into(),
         Some(ManagementOutputTarget::Ble(host))
-            if native.and_then(|value| value.local_ble_host) == Some(host.0) =>
+            if native.and_then(|value| value.computer.identity.ble_host) == Some(host) =>
         {
             this_computer_name(native.expect("guarded"), locale)
         }
@@ -783,7 +821,7 @@ fn current_target(
         None => status
             .and_then(|status| status.active_host)
             .map(|host| {
-                if native.and_then(|value| value.local_ble_host) == Some(host.0) {
+                if native.and_then(|value| value.computer.identity.ble_host) == Some(host) {
                     this_computer_name(native.expect("guarded"), locale)
                 } else {
                     host_name(host, names, locale)
@@ -800,7 +838,7 @@ fn this_computer_name(
     format!(
         "{} · {}",
         text(locale, "このPC", "This computer"),
-        native.computer_name
+        native.computer.metadata.name
     )
 }
 

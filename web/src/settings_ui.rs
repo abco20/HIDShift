@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use hidshift::{
-    InputProfileId, ManagementCommand, SettingDescriptor, SettingId, SettingScope, SettingTarget,
-    SettingValueKind,
+    InputProfileId, ManagementCommand, OutputTarget, SettingDescriptor, SettingId, SettingScope,
+    SettingTarget, SettingValueKind,
 };
 use leptos::prelude::*;
 use send_wrapper::SendWrapper;
@@ -59,16 +59,57 @@ pub(crate) fn InputSettings(
     }
 }
 
+#[component]
+pub(crate) fn DestinationSettings(
+    settings: RwSignal<Vec<SettingView>>,
+    busy: RwSignal<bool>,
+    send: CommandSender,
+    target: OutputTarget,
+) -> impl IntoView {
+    let basic_send = send.clone();
+    view! {
+        <div class="settings-list input-settings">{move || settings.get().into_iter()
+            .filter(move |entry| entry.target == SettingTarget::Destination(target) && destination_setting_is_basic(entry.descriptor.id))
+            .map(|entry| view! { <SettingControl entry busy send=basic_send.clone()/> })
+            .collect_view()}</div>
+        <details class="setting-group">
+            <summary>"詳細なキー変換"</summary>
+            <div class="settings-list input-settings">{move || settings.get().into_iter()
+                .filter(move |entry| entry.target == SettingTarget::Destination(target) && !destination_setting_is_basic(entry.descriptor.id))
+                .map(|entry| view! { <SettingControl entry busy send=send.clone()/> })
+                .collect_view()}</div>
+        </details>
+    }
+}
+
+fn destination_setting_is_basic(id: SettingId) -> bool {
+    matches!(
+        id,
+        SettingId::DestinationPlatform
+            | SettingId::DestinationKeyboardLayout
+            | SettingId::DestinationModifierPreset
+    )
+}
+
 fn setting_matches_device(id: SettingId, flags: u8) -> bool {
     match id {
-        SettingId::KeyboardLayout | SettingId::RemapFromUsage | SettingId::RemapToUsage => {
-            flags & 0x02 != 0
-        }
+        SettingId::PhysicalKeyboardLayout
+        | SettingId::RemapFromUsage
+        | SettingId::RemapToUsage
+        | SettingId::Remap2FromUsage
+        | SettingId::Remap2ToUsage
+        | SettingId::Remap3FromUsage
+        | SettingId::Remap3ToUsage
+        | SettingId::Remap4FromUsage
+        | SettingId::Remap4ToUsage => flags & 0x02 != 0,
         SettingId::TargetSwitchShortcut => flags & 0x02 != 0,
         SettingId::MouseSensitivityPercent | SettingId::ScrollMultiplierPercent => {
             flags & 0x04 != 0
         }
-        SettingId::ConsumerFromUsage | SettingId::ConsumerToUsage => flags & 0x08 != 0,
+        SettingId::ConsumerFromUsage
+        | SettingId::ConsumerToUsage
+        | SettingId::Consumer2FromUsage
+        | SettingId::Consumer2ToUsage => flags & 0x08 != 0,
         _ => false,
     }
 }
@@ -79,7 +120,10 @@ mod device_filter_tests {
 
     #[test]
     fn input_cards_only_show_settings_for_their_report_kinds() {
-        assert!(setting_matches_device(SettingId::KeyboardLayout, 0x02));
+        assert!(setting_matches_device(
+            SettingId::PhysicalKeyboardLayout,
+            0x02
+        ));
         assert!(!setting_matches_device(
             SettingId::MouseSensitivityPercent,
             0x02
@@ -89,7 +133,10 @@ mod device_filter_tests {
             0x04
         ));
         assert!(setting_matches_device(SettingId::ConsumerFromUsage, 0x08));
-        assert!(!setting_matches_device(SettingId::KeyboardLayout, 0x08));
+        assert!(!setting_matches_device(
+            SettingId::PhysicalKeyboardLayout,
+            0x08
+        ));
     }
 }
 

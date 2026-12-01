@@ -7,6 +7,7 @@ use crate::interchip::{
     ActivateProfile, MirrorControlRequest, MirrorControlResponse, ProfileResult,
     ProfileResultStatus, RawEndpointReport,
 };
+use crate::key_mapping::DestinationMappingSettings;
 use crate::management::{
     ManagementDestination, ManagementDiagnostics, ManagementHistoryEvent, ManagementRequest,
 };
@@ -227,6 +228,9 @@ pub struct BridgeRuntime<const HOSTS: usize, const USB_INTERFACES: usize> {
     pairing_mode: Option<PairingModeState>,
     global_settings: GlobalSettings,
     input_profiles: InputProfileRegistry,
+    wired_mapping: DestinationMappingSettings,
+    mapping_keyboard_suppressed_devices: [Option<DeviceId>; USB_INTERFACES],
+    mapping_consumer_suppressed_devices: [Option<DeviceId>; USB_INTERFACES],
     now_ms: u64,
     diagnostics: ManagementDiagnostics,
     history: heapless::Deque<ManagementHistoryEvent, RUNTIME_HISTORY_CAPACITY>,
@@ -274,6 +278,9 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             pairing_mode: None,
             global_settings: GlobalSettings::DEFAULT,
             input_profiles: InputProfileRegistry::new(),
+            wired_mapping: DestinationMappingSettings::DEFAULT,
+            mapping_keyboard_suppressed_devices: [None; USB_INTERFACES],
+            mapping_consumer_suppressed_devices: [None; USB_INTERFACES],
             now_ms: 0,
             diagnostics: ManagementDiagnostics {
                 uptime_seconds: 0,
@@ -529,6 +536,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         let mut state = self.bridge.storage_state(self.storage_generation)?;
         state.global_settings = self.global_settings;
         state.input_profiles = self.input_profiles.clone();
+        state.wired_mapping = self.wired_mapping;
         Ok(state)
     }
 
@@ -556,6 +564,9 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         self.storage_generation = storage.generation;
         self.global_settings = storage.global_settings;
         self.input_profiles = storage.input_profiles.clone();
+        self.wired_mapping = storage.wired_mapping;
+        self.mapping_keyboard_suppressed_devices = [None; USB_INTERFACES];
+        self.mapping_consumer_suppressed_devices = [None; USB_INTERFACES];
         self.pairing_mode = None;
         push_command(
             commands,
@@ -1006,8 +1017,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     }
 
     /// Apply a standard input to the authoritative runtime state and return
-    /// the small Wired outbox. Shortcut edges and presentation transitions
-    /// need the normal runtime transaction and its side effects.
+    /// the small Wired outbox. Shortcut edges, mapping suppression, and
+    /// presentation transitions go through the normal runtime path.
     #[cfg(feature = "dual-s3-wired")]
     pub fn try_wired_fast_input(
         &mut self,
@@ -1017,6 +1028,13 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             return Ok(None);
         };
         if !self.wired_fast_input_ready() {
+            return Ok(None);
+        }
+        if (frame.keyboard.is_some()
+            && contains_device(&self.mapping_keyboard_suppressed_devices, frame.device_id))
+            || (frame.consumer.is_some()
+                && contains_device(&self.mapping_consumer_suppressed_devices, frame.device_id))
+        {
             return Ok(None);
         }
         let mut next_profile = self
@@ -1032,7 +1050,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
 
         let mut frame = frame.clone();
         if let Some(profile) = next_profile.as_mut() {
-            profile.apply_input(&mut frame);
+            profile.apply_input(&mut frame, &self.wired_mapping);
         }
         let mut actions = heapless::Vec::<BridgeAction, 3>::new();
         self.bridge
@@ -1082,7 +1100,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
 
         // One input frame can emit at most keyboard, mouse and consumer
         // notifications. Route those typed actions directly so the hot path
-        // never constructs the much larger storage-bearing RuntimeCommand.
+        // avoids building a general runtime command batch.
         let mut actions = heapless::Vec::<BridgeAction, 3>::new();
         self.bridge
             .handle_event_in_place(BridgeEvent::InputFrame(frame), &mut actions)?;
@@ -1256,6 +1274,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 .flatten()
                 .any(|interface| interface.device_id == device_id)
         {
+            remove_device(&mut self.mapping_keyboard_suppressed_devices, device_id);
+            remove_device(&mut self.mapping_consumer_suppressed_devices, device_id);
             let disconnected_profile = removed.and_then(|interface| interface.input_profile_id);
             if let Some(profile_id) = disconnected_profile
                 && !self
@@ -1882,6 +1902,78 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         Ok(())
     }
 
+    fn reset_all_input_devices<const COMMANDS: usize, const ACTIONS: usize>(
+        &mut self,
+        commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
+    ) -> Result<(), RuntimeError> {
+        for value in 1..=crate::input_profile::INPUT_PROFILE_CAPACITY as u8 {
+            if let Some(id) = InputProfileId::new(value)
+                && let Some(profile) = self.input_profiles.get_mut(id)
+            {
+                profile.reset_transform_state();
+            }
+        }
+        let mut devices = heapless::Vec::<DeviceId, USB_INTERFACES>::new();
+        for interface in self.usb_interfaces.iter().flatten() {
+            if !devices.contains(&interface.device_id) {
+                let _ = devices.push(interface.device_id);
+            }
+        }
+        for device_id in devices {
+            self.handle_bridge_event_append::<COMMANDS, ACTIONS>(
+                BridgeEvent::ResetInputDevice { device_id },
+                commands,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn suppress_mapping_for_connected_inputs(&mut self) {
+        self.mapping_keyboard_suppressed_devices = [None; USB_INTERFACES];
+        self.mapping_consumer_suppressed_devices = [None; USB_INTERFACES];
+        for interface in self.usb_interfaces.iter().flatten() {
+            if interface.flags & 0x02 != 0 {
+                insert_unique_device(
+                    &mut self.mapping_keyboard_suppressed_devices,
+                    interface.device_id,
+                );
+            }
+            if interface.flags & 0x08 != 0 {
+                insert_unique_device(
+                    &mut self.mapping_consumer_suppressed_devices,
+                    interface.device_id,
+                );
+            }
+        }
+    }
+
+    fn apply_mapping_change_suppression(&mut self, frame: &mut crate::input::StandardInputFrame) {
+        if contains_device(&self.mapping_keyboard_suppressed_devices, frame.device_id)
+            && let Some(keyboard) = frame.keyboard.as_mut()
+        {
+            if keyboard.modifiers.is_empty() && keyboard.keys_down().is_empty() {
+                remove_device(
+                    &mut self.mapping_keyboard_suppressed_devices,
+                    frame.device_id,
+                );
+            } else {
+                *keyboard = crate::input::KeyboardFrame::new(crate::input::ModifierState::empty());
+            }
+        }
+        if contains_device(&self.mapping_consumer_suppressed_devices, frame.device_id)
+            && let Some(consumer) = frame.consumer.as_mut()
+        {
+            if consumer.active.is_none() {
+                remove_device(
+                    &mut self.mapping_consumer_suppressed_devices,
+                    frame.device_id,
+                );
+            } else {
+                consumer.active = None;
+            }
+        }
+    }
+
     fn transform_input_frame(&mut self, frame: &mut crate::input::InputFrame) -> bool {
         let crate::input::InputFrame::Standard(frame) = frame else {
             return false;
@@ -1889,10 +1981,43 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         let Some(profile_id) = self.input_profile_for_device(frame.device_id) else {
             return false;
         };
+        self.apply_mapping_change_suppression(frame);
+        let destination = self.active_destination_mapping();
         if let Some(profile) = self.input_profiles.get_mut(profile_id) {
-            return profile.apply_input(frame);
+            return profile.apply_input(frame, &destination);
         }
         false
+    }
+
+    fn active_destination_mapping(&self) -> DestinationMappingSettings {
+        #[cfg(feature = "dual-s3-wired")]
+        let target = self.bridge.state().output_target.active;
+        #[cfg(not(feature = "dual-s3-wired"))]
+        let target = self
+            .bridge
+            .state()
+            .hosts
+            .active_target()
+            .map(OutputTarget::Ble);
+
+        target
+            .and_then(|target| self.destination_mapping(target))
+            .unwrap_or(DestinationMappingSettings::DEFAULT)
+    }
+
+    fn destination_mapping(&self, target: OutputTarget) -> Option<DestinationMappingSettings> {
+        match target {
+            #[cfg(feature = "dual-s3-wired")]
+            OutputTarget::Wired => Some(self.wired_mapping),
+            #[cfg(not(feature = "dual-s3-wired"))]
+            OutputTarget::Wired => None,
+            OutputTarget::Ble(host_id) => self
+                .bridge
+                .state()
+                .hosts
+                .host(host_id)
+                .map(|host| host.mapping),
+        }
     }
 
     pub(crate) fn input_frame_would_trigger_shortcut(
@@ -1905,6 +2030,25 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         self.input_profile_for_device(frame.device_id)
             .and_then(|id| self.input_profiles.get(id))
             .is_some_and(|profile| profile.target_switch_shortcut_would_trigger(frame))
+    }
+}
+
+fn contains_device<const N: usize>(devices: &[Option<DeviceId>; N], device_id: DeviceId) -> bool {
+    devices.contains(&Some(device_id))
+}
+
+fn insert_unique_device<const N: usize>(devices: &mut [Option<DeviceId>; N], device_id: DeviceId) {
+    if contains_device(devices, device_id) {
+        return;
+    }
+    if let Some(slot) = devices.iter_mut().find(|slot| slot.is_none()) {
+        *slot = Some(device_id);
+    }
+}
+
+fn remove_device<const N: usize>(devices: &mut [Option<DeviceId>; N], device_id: DeviceId) {
+    if let Some(slot) = devices.iter_mut().find(|slot| **slot == Some(device_id)) {
+        *slot = None;
     }
 }
 
@@ -4651,8 +4795,10 @@ mod tests {
         let second = attach_input_profile(&mut runtime, DeviceId(1), InterfaceId(2), 7, 0x02);
         assert_eq!(first, second);
         let settings = &mut runtime.input_profiles.get_mut(first).unwrap().settings;
-        settings.remap_from_usage = 4;
-        settings.remap_to_usage = 5;
+        settings.key_corrections[0] = crate::key_mapping::KeyRemap {
+            from: KeyUsage(4),
+            to: KeyUsage(5),
+        };
 
         let mut frame = keyboard_input(KeyUsage(4));
         frame.interface_id = InterfaceId(2);
@@ -4698,13 +4844,19 @@ mod tests {
         .unwrap();
         let profile = attach_input_profile(&mut fast, DeviceId(1), InterfaceId(1), 9, 0x02);
         let settings = &mut fast.input_profiles.get_mut(profile).unwrap().settings;
-        settings.remap_from_usage = 4;
-        settings.remap_to_usage = 5;
+        settings.key_corrections[0] = crate::key_mapping::KeyRemap {
+            from: KeyUsage(4),
+            to: KeyUsage(5),
+        };
         settings.target_switch_shortcut = crate::settings::KeyboardShortcut::new(
             crate::input::ModifierState::LEFT_CTRL,
             KeyUsage(0x0e),
         )
         .unwrap();
+        fast.wired_mapping.key_remaps[0] = crate::key_mapping::KeyRemap {
+            from: KeyUsage(5),
+            to: KeyUsage(6),
+        };
 
         let mut ordinary = fast.clone();
         let mut frame = keyboard_input(KeyUsage(4));
@@ -4712,7 +4864,7 @@ mod tests {
         frame.keyboard = Some(crate::input::KeyboardFrame::new(
             crate::input::ModifierState::empty(),
         ));
-        for standard in [pressed, frame] {
+        for (standard, expected_keys) in [(pressed, &[KeyUsage(6)][..]), (frame, &[][..])] {
             let input = crate::input::InputFrame::Standard(standard);
             let actual = fast.try_wired_fast_input(&input).unwrap().unwrap();
             let mut ble = heapless::Vec::<_, 3>::new();
@@ -4732,6 +4884,7 @@ mod tests {
                 );
             }
             assert_eq!(fast, ordinary);
+            assert_eq!(fast.bridge.state().input.keyboard.keys(), expected_keys);
         }
 
         let mut shortcut = keyboard_input(KeyUsage(0x0e));
@@ -4744,8 +4897,275 @@ mod tests {
             None
         );
         assert_eq!(fast, ordinary);
+
+        fast.handle_input::<16, 16, 2>(
+            management_request(
+                ManagementCommand::SetSetting {
+                    id: SettingId::DestinationKeyboardLayout,
+                    target: SettingTarget::Destination(OutputTarget::Wired),
+                    value: crate::key_mapping::HostKeyboardLayout::Us as i32,
+                },
+                10,
+            ),
+            &mut commands,
+        )
+        .unwrap();
+        assert_eq!(
+            fast.storage_state().unwrap().wired_mapping.keyboard_layout,
+            crate::key_mapping::HostKeyboardLayout::Us
+        );
+        let input = crate::input::InputFrame::Standard(keyboard_input(KeyUsage(4)));
+        assert_eq!(fast.try_wired_fast_input(&input).unwrap(), None);
+        fast.handle_realtime_input_frame_in_place(
+            input.clone(),
+            &mut heapless::Vec::<_, 3>::new(),
+            &mut heapless::Vec::<_, 3>::new(),
+        )
+        .unwrap();
+        assert!(fast.bridge.state().input.keyboard.keys().is_empty());
+
+        fast.unregister_usb_device::<16, 16>(InterfaceId(1), &mut commands)
+            .unwrap();
+        attach_input_profile(&mut fast, DeviceId(1), InterfaceId(1), 9, 0x02);
+        assert!(fast.try_wired_fast_input(&input).unwrap().is_some());
+        assert_eq!(fast.bridge.state().input.keyboard.keys(), &[KeyUsage(6)]);
+
         fast.presentation_transition_pending = true;
         assert!(!fast.wired_fast_input_ready());
+    }
+
+    #[test]
+    fn keyboard_mapping_combines_physical_layout_with_active_destination() {
+        let mut runtime = BridgeRuntime::<2, 2>::new(0);
+        let mut commands = heapless::Vec::<RuntimeCommand, 16>::new();
+        for event in [
+            BridgeEvent::HostConnected { host_id: HostId(1) },
+            BridgeEvent::HostSecurityChanged {
+                host_id: HostId(1),
+                encrypted: true,
+                bonded: true,
+                bond: None,
+            },
+            BridgeEvent::CccdChanged {
+                host_id: HostId(1),
+                report: ReportKind::Keyboard,
+                enabled: true,
+            },
+            BridgeEvent::SwitchTarget { target: HostId(1) },
+        ] {
+            runtime
+                .handle_event::<16, 16>(event, &mut commands)
+                .unwrap();
+        }
+        #[cfg(feature = "dual-s3-wired")]
+        runtime
+            .handle_event::<16, 16>(
+                BridgeEvent::SelectOutputTarget {
+                    target: OutputTarget::Ble(HostId(1)),
+                },
+                &mut commands,
+            )
+            .unwrap();
+        let profile = attach_input_profile(&mut runtime, DeviceId(1), InterfaceId(1), 7, 0x02);
+        runtime
+            .input_profiles
+            .get_mut(profile)
+            .unwrap()
+            .settings
+            .physical_layout = crate::key_mapping::PhysicalKeyboardLayout::JapaneseJis;
+        runtime
+            .bridge
+            .host_mapping_mut(HostId(1))
+            .unwrap()
+            .keyboard_layout = crate::key_mapping::HostKeyboardLayout::Us;
+
+        let mut input = crate::input::InputFrame::Standard(keyboard_input(KeyUsage(0x89)));
+        runtime.transform_input_frame(&mut input);
+        let crate::input::InputFrame::Standard(frame) = input else {
+            panic!()
+        };
+        assert_eq!(frame.keyboard.unwrap().keys_down(), &[KeyUsage(0x35)]);
+    }
+
+    #[test]
+    fn destination_setting_is_persisted_and_releases_current_input() {
+        let mut runtime = BridgeRuntime::<2, 2>::new(0);
+        let mut commands = heapless::Vec::<RuntimeCommand, 16>::new();
+        for event in [
+            BridgeEvent::HostConnected { host_id: HostId(1) },
+            BridgeEvent::HostSecurityChanged {
+                host_id: HostId(1),
+                encrypted: true,
+                bonded: true,
+                bond: None,
+            },
+            BridgeEvent::CccdChanged {
+                host_id: HostId(1),
+                report: ReportKind::Keyboard,
+                enabled: true,
+            },
+            BridgeEvent::SwitchTarget { target: HostId(1) },
+        ] {
+            runtime
+                .handle_event::<16, 16>(event, &mut commands)
+                .unwrap();
+        }
+        attach_input_profile(&mut runtime, DeviceId(1), InterfaceId(1), 8, 0x02);
+        runtime
+            .handle_input::<16, 16, 2>(
+                RuntimeInput::BridgeEvent(BridgeEvent::InputFrame(
+                    crate::input::InputFrame::Standard(keyboard_input(KeyUsage(4))),
+                )),
+                &mut commands,
+            )
+            .unwrap();
+
+        runtime
+            .handle_input::<16, 16, 2>(
+                management_request(
+                    ManagementCommand::SetSetting {
+                        id: SettingId::DestinationKeyboardLayout,
+                        target: SettingTarget::Destination(OutputTarget::Ble(HostId(1))),
+                        value: 1,
+                    },
+                    10,
+                ),
+                &mut commands,
+            )
+            .unwrap();
+
+        assert!(runtime.bridge.state().input.keyboard.keys().is_empty());
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            RuntimeCommand::PersistStorage {
+                priority: StoragePersistPriority::Critical
+            }
+        )));
+        let snapshot = runtime.storage_state().unwrap();
+        assert_eq!(
+            snapshot.hosts()[0].mapping.keyboard_layout,
+            crate::key_mapping::HostKeyboardLayout::Us
+        );
+
+        runtime
+            .handle_input::<16, 16, 2>(
+                RuntimeInput::BridgeEvent(BridgeEvent::InputFrame(
+                    crate::input::InputFrame::Standard(keyboard_input(KeyUsage(4))),
+                )),
+                &mut commands,
+            )
+            .unwrap();
+        assert!(runtime.bridge.state().input.keyboard.keys().is_empty());
+
+        let mut released = keyboard_input(KeyUsage(4));
+        released.keyboard = Some(KeyboardFrame::new(ModifierState::empty()));
+        runtime
+            .handle_input::<16, 16, 2>(
+                RuntimeInput::BridgeEvent(BridgeEvent::InputFrame(
+                    crate::input::InputFrame::Standard(released),
+                )),
+                &mut commands,
+            )
+            .unwrap();
+        runtime
+            .handle_input::<16, 16, 2>(
+                RuntimeInput::BridgeEvent(BridgeEvent::InputFrame(
+                    crate::input::InputFrame::Standard(keyboard_input(KeyUsage(4))),
+                )),
+                &mut commands,
+            )
+            .unwrap();
+        assert_eq!(runtime.bridge.state().input.keyboard.keys(), &[KeyUsage(4)]);
+    }
+
+    #[test]
+    fn unchanged_destination_metadata_does_not_write_flash() {
+        let mut runtime = BridgeRuntime::<2, 2>::new(0);
+        let mut commands = heapless::Vec::<RuntimeCommand, 8>::new();
+        runtime
+            .handle_event::<8, 8>(
+                BridgeEvent::HostConnected { host_id: HostId(1) },
+                &mut commands,
+            )
+            .unwrap();
+        commands.clear();
+
+        runtime
+            .handle_input::<8, 8, 2>(
+                management_request(
+                    ManagementCommand::SetSetting {
+                        id: SettingId::DestinationPlatform,
+                        target: SettingTarget::Destination(OutputTarget::Ble(HostId(1))),
+                        value: crate::key_mapping::HostPlatform::Generic as i32,
+                    },
+                    11,
+                ),
+                &mut commands,
+            )
+            .unwrap();
+
+        assert_eq!(management_response(&commands).result, ManagementResult::Ok);
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, RuntimeCommand::PersistStorage { .. }))
+        );
+    }
+
+    #[test]
+    fn destination_platform_metadata_does_not_interrupt_current_input() {
+        let mut runtime = BridgeRuntime::<2, 2>::new(0);
+        let mut commands = heapless::Vec::<RuntimeCommand, 16>::new();
+        for event in [
+            BridgeEvent::HostConnected { host_id: HostId(1) },
+            BridgeEvent::HostSecurityChanged {
+                host_id: HostId(1),
+                encrypted: true,
+                bonded: true,
+                bond: None,
+            },
+            BridgeEvent::CccdChanged {
+                host_id: HostId(1),
+                report: ReportKind::Keyboard,
+                enabled: true,
+            },
+            BridgeEvent::SwitchTarget { target: HostId(1) },
+        ] {
+            runtime
+                .handle_event::<16, 16>(event, &mut commands)
+                .unwrap();
+        }
+        attach_input_profile(&mut runtime, DeviceId(1), InterfaceId(1), 9, 0x02);
+        runtime
+            .handle_input::<16, 16, 2>(
+                RuntimeInput::BridgeEvent(BridgeEvent::InputFrame(
+                    crate::input::InputFrame::Standard(keyboard_input(KeyUsage(4))),
+                )),
+                &mut commands,
+            )
+            .unwrap();
+        commands.clear();
+
+        runtime
+            .handle_input::<16, 16, 2>(
+                management_request(
+                    ManagementCommand::SetSetting {
+                        id: SettingId::DestinationPlatform,
+                        target: SettingTarget::Destination(OutputTarget::Ble(HostId(1))),
+                        value: crate::key_mapping::HostPlatform::MacOs as i32,
+                    },
+                    12,
+                ),
+                &mut commands,
+            )
+            .unwrap();
+
+        assert_eq!(runtime.bridge.state().input.keyboard.keys(), &[KeyUsage(4)]);
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, RuntimeCommand::PersistStorage { .. }))
+        );
     }
 
     #[cfg(not(feature = "dual-s3-wired"))]
@@ -4868,7 +5288,7 @@ mod tests {
             .handle_input::<16, 16, 2>(
                 management_request(
                     ManagementCommand::SetSetting {
-                        id: SettingId::KeyboardLayout,
+                        id: SettingId::PhysicalKeyboardLayout,
                         target: SettingTarget::Input(profile),
                         value: 1,
                     },
@@ -5013,6 +5433,7 @@ mod tests {
                 keyboard_output_cccd_enabled: false,
                 name: FixedName::empty(),
                 bond: None,
+                mapping: DestinationMappingSettings::DEFAULT,
             })
             .unwrap();
         runtime

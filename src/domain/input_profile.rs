@@ -1,6 +1,7 @@
 use heapless::Vec;
 
-use crate::input::{ConsumerUsage, KeyUsage, KeyboardFrame, StandardInputFrame};
+use crate::input::{KeyboardFrame, StandardInputFrame};
+use crate::key_mapping::{DestinationMappingSettings, transform_for_destination};
 use crate::settings::InputSettings;
 
 pub const INPUT_PROFILE_CAPACITY: usize = 8;
@@ -130,33 +131,21 @@ impl InputProfile {
         }
     }
 
-    pub(crate) fn apply_input(&mut self, frame: &mut StandardInputFrame) -> bool {
+    pub(crate) fn apply_input(
+        &mut self,
+        frame: &mut StandardInputFrame,
+        destination: &DestinationMappingSettings,
+    ) -> bool {
         let shortcut = self.capture_target_switch_shortcut(frame);
         self.transform(frame);
+        if frame.keyboard.is_some() || frame.consumer.is_some() {
+            transform_for_destination(&self.settings.source_mapping(), destination, frame);
+        }
         shortcut
     }
 
-    /// Applies device-owned transforms before input aggregation.
+    /// Applies stateful device-owned pointer transforms before input aggregation.
     pub fn transform(&mut self, frame: &mut StandardInputFrame) {
-        if let Some(keyboard) = frame.keyboard.take() {
-            let mut transformed = KeyboardFrame::new(keyboard.modifiers);
-            for key in keyboard.keys_down() {
-                let layout_key = match (self.settings.keyboard_layout, key.0) {
-                    (1, 0x89) => 0x35,
-                    (2, 0x35) => 0x89,
-                    _ => key.0,
-                };
-                let mapped = if self.settings.remap_from_usage != 0
-                    && layout_key == self.settings.remap_from_usage
-                {
-                    self.settings.remap_to_usage
-                } else {
-                    layout_key
-                };
-                let _ = transformed.push_key(KeyUsage(mapped));
-            }
-            frame.keyboard = Some(transformed);
-        }
         if let Some(mouse) = frame.mouse.as_mut() {
             mouse.movement.x = scale_i16_with_remainder(
                 mouse.movement.x,
@@ -178,13 +167,6 @@ impl InputProfile {
                 self.settings.scroll_multiplier_percent,
                 &mut self.mouse_remainders.pan,
             );
-        }
-        if let Some(consumer) = frame.consumer.as_mut()
-            && let Some(active) = consumer.active
-            && self.settings.consumer_from_usage != 0
-            && active.0 == self.settings.consumer_from_usage
-        {
-            consumer.active = Some(ConsumerUsage(self.settings.consumer_to_usage));
         }
     }
 
@@ -377,7 +359,9 @@ impl InputProfileRegistry {
 mod tests {
     use super::*;
     use crate::ids::{DeviceId, InterfaceId};
+    use crate::input::KeyUsage;
     use crate::input::{ModifierState, MouseButtons, MouseFrame, MouseMovement};
+    use crate::key_mapping::PhysicalKeyboardLayout;
     use crate::settings::KeyboardShortcut;
 
     fn identity(value: u16) -> InputIdentity {
@@ -398,7 +382,8 @@ mod tests {
         let mut oldest = None;
         for value in 1..=8 {
             let id = registry.observe(identity(value), value as u64).unwrap();
-            registry.get_mut(id).unwrap().settings.keyboard_layout = 2;
+            registry.get_mut(id).unwrap().settings.physical_layout =
+                PhysicalKeyboardLayout::JapaneseJis;
             registry.disconnect(id, value as u64).unwrap();
             oldest.get_or_insert(id);
         }
@@ -426,12 +411,17 @@ mod tests {
     fn reconnect_restores_the_same_profile_and_settings() {
         let mut registry = InputProfileRegistry::new();
         let id = registry.observe(identity(1), 1).unwrap();
-        registry.get_mut(id).unwrap().settings.remap_from_usage = 4;
-        registry.get_mut(id).unwrap().settings.remap_to_usage = 5;
+        registry.get_mut(id).unwrap().settings.key_corrections[0] = crate::key_mapping::KeyRemap {
+            from: KeyUsage(4),
+            to: KeyUsage(5),
+        };
         registry.disconnect(id, 2).unwrap();
 
         assert_eq!(registry.observe(identity(1), 3), Ok(id));
-        assert_eq!(registry.get(id).unwrap().settings.remap_to_usage, 5);
+        assert_eq!(
+            registry.get(id).unwrap().settings.key_corrections[0].to,
+            KeyUsage(5)
+        );
     }
 
     #[test]
@@ -536,8 +526,10 @@ mod tests {
         let mut profile = InputProfile::restored(id, identity(1), 0, InputSettings::DEFAULT);
         profile.settings.target_switch_shortcut =
             KeyboardShortcut::new(ModifierState::empty(), KeyUsage(0x04)).unwrap();
-        profile.settings.remap_from_usage = 0x04;
-        profile.settings.remap_to_usage = 0x05;
+        profile.settings.key_corrections[0] = crate::key_mapping::KeyRemap {
+            from: KeyUsage(0x04),
+            to: KeyUsage(0x05),
+        };
         let mut frame = shortcut_frame(ModifierState::empty(), &[0x04]);
         assert!(profile.capture_target_switch_shortcut(&mut frame));
         profile.transform(&mut frame);

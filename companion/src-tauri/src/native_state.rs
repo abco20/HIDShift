@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use hidshift::{HostId, ManagementOutputTarget, ManagementStatus};
-use hidshift_manager_ui::DestinationRoute;
+use hidshift::{HostId, HostPlatform, ManagementOutputTarget, ManagementStatus, OutputTarget};
+use hidshift_manager_ui::{DestinationRoute, LocalComputer, LocalComputerMetadata};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
@@ -21,17 +21,67 @@ pub struct NativePreferences {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LocalComputerSnapshot {
+    pub name: String,
+    pub platform: u8,
+    pub ble_host: Option<u8>,
+    pub wired: bool,
+}
+
+impl From<&LocalComputer> for LocalComputerSnapshot {
+    fn from(computer: &LocalComputer) -> Self {
+        Self {
+            name: computer.metadata.name.clone(),
+            platform: computer.metadata.platform as u8,
+            ble_host: computer.identity.ble_host.map(|host| host.0),
+            wired: computer.identity.wired,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CompanionSnapshot {
     pub revision: u64,
     pub device_revision: u64,
     pub connection_kind: NativeConnectionKind,
     pub connection_label: String,
-    pub computer_name: String,
-    pub local_ble_host: Option<u8>,
-    pub local_wired: bool,
+    pub computer: LocalComputerSnapshot,
     pub notifications_enabled: bool,
     pub notification_prompt_seen: bool,
     pub autostart_enabled: bool,
+}
+
+/// Tracks which destination records already received metadata discovered by
+/// the native app. Each metadata kind owns its own slots so future fields can
+/// be added without coupling them to route discovery or snapshot transport.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ComputerMetadataRegistration {
+    platform_targets: [Option<(OutputTarget, HostPlatform)>; 2],
+}
+
+impl ComputerMetadataRegistration {
+    pub fn reset(&mut self) {
+        self.platform_targets = [None; 2];
+    }
+
+    pub fn pending_platform_targets(
+        &mut self,
+        computer: &LocalComputer,
+    ) -> [Option<OutputTarget>; 2] {
+        let mut pending = [None; 2];
+        let mut pending_index = 0;
+        for target in computer.destination_targets().into_iter().flatten() {
+            let registration = (target, computer.metadata.platform);
+            if !self.platform_targets.contains(&Some(registration)) {
+                if let Some(slot) = self.platform_targets.iter_mut().find(|slot| slot.is_none()) {
+                    *slot = Some(registration);
+                }
+                pending[pending_index] = Some(target);
+                pending_index += 1;
+            }
+        }
+        pending
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -173,12 +223,24 @@ fn local_route_for_target(
     }
 }
 
-pub fn os_computer_name() -> String {
-    hostname::get()
-        .ok()
-        .map(|value| value.to_string_lossy().trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "This computer".into())
+pub fn local_computer_metadata() -> LocalComputerMetadata {
+    LocalComputerMetadata {
+        name: hostname::get()
+            .ok()
+            .map(|value| value.to_string_lossy().trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "This computer".into()),
+        platform: host_platform_for_target_os(std::env::consts::OS),
+    }
+}
+
+pub const fn host_platform_for_target_os(target_os: &str) -> HostPlatform {
+    match target_os.as_bytes() {
+        b"windows" => HostPlatform::Windows,
+        b"macos" => HostPlatform::MacOs,
+        b"linux" => HostPlatform::Linux,
+        _ => HostPlatform::Generic,
+    }
 }
 
 pub fn firmware_host_name(name: &str) -> Option<hidshift::ManagementHostName> {
@@ -246,6 +308,7 @@ fn preference_path(app: &tauri::AppHandle) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hidshift_manager_ui::LocalComputerIdentity;
 
     #[test]
     fn local_route_prefers_wired_and_only_notifies_on_fallback() {
@@ -370,6 +433,58 @@ mod tests {
         assert_eq!(
             registration.next(true, true, Some(HostId(3))),
             Some(HostId(3))
+        );
+    }
+
+    #[test]
+    fn target_os_is_normalized_to_firmware_platform() {
+        assert_eq!(host_platform_for_target_os("macos"), HostPlatform::MacOs);
+        assert_eq!(
+            host_platform_for_target_os("windows"),
+            HostPlatform::Windows
+        );
+        assert_eq!(host_platform_for_target_os("linux"), HostPlatform::Linux);
+        assert_eq!(
+            host_platform_for_target_os("freebsd"),
+            HostPlatform::Generic
+        );
+    }
+
+    #[test]
+    fn computer_metadata_is_registered_once_for_each_physical_destination() {
+        let mut registration = ComputerMetadataRegistration::default();
+        let mut computer = LocalComputer {
+            metadata: LocalComputerMetadata {
+                name: "workstation".into(),
+                platform: HostPlatform::MacOs,
+            },
+            identity: LocalComputerIdentity {
+                ble_host: Some(HostId(2)),
+                wired: false,
+            },
+        };
+
+        assert_eq!(
+            registration.pending_platform_targets(&computer),
+            [Some(OutputTarget::Ble(HostId(2))), None]
+        );
+        assert_eq!(
+            registration.pending_platform_targets(&computer),
+            [None, None]
+        );
+
+        computer.identity.wired = true;
+        assert_eq!(
+            registration.pending_platform_targets(&computer),
+            [Some(OutputTarget::Wired), None]
+        );
+        registration.reset();
+        assert_eq!(
+            registration.pending_platform_targets(&computer),
+            [
+                Some(OutputTarget::Wired),
+                Some(OutputTarget::Ble(HostId(2)))
+            ]
         );
     }
 

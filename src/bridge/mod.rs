@@ -47,6 +47,16 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         &self.state
     }
 
+    pub(crate) fn host_mapping_mut(
+        &mut self,
+        host_id: HostId,
+    ) -> Option<&mut crate::key_mapping::DestinationMappingSettings> {
+        self.state
+            .hosts
+            .host_mut(host_id)
+            .map(|host| &mut host.mapping)
+    }
+
     /// Quiesce is the one path that intentionally changes only BLE session
     /// state. Normal runtime inputs must continue through `handle_event` so
     /// their actions cannot be discarded.
@@ -286,29 +296,30 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
                 .mouse_buttons
                 .intersection(mouse_state.buttons);
             let visible_buttons = mouse_state.buttons.without(mouse_suppression);
-            if let Some(target) = self.ready_active_target(ReportKind::Mouse) {
-                let released_buttons =
-                    self.state.input.mouse.buttons.bits() & !mouse_state.buttons.bits() != 0;
-                push_action(
-                    &mut next_out,
-                    BridgeAction::Notify {
-                        target,
-                        report: StandardHidReport::Mouse(MouseReport::from_frame(
-                            visible_buttons,
-                            mouse.movement,
-                        )),
-                        reason: if released_buttons
-                            || self.state.input.mouse.buttons != mouse_state.buttons
-                        {
-                            NotifyReason::InputEdge
-                        } else {
-                            NotifyReason::Input
+            let buttons_changed = self.state.input.mouse.buttons != mouse_state.buttons;
+            if buttons_changed || mouse.movement != MouseMovement::neutral() {
+                if let Some(target) = self.ready_active_target(ReportKind::Mouse) {
+                    let released_buttons =
+                        self.state.input.mouse.buttons.bits() & !mouse_state.buttons.bits() != 0;
+                    push_action(
+                        &mut next_out,
+                        BridgeAction::Notify {
+                            target,
+                            report: StandardHidReport::Mouse(MouseReport::from_frame(
+                                visible_buttons,
+                                mouse.movement,
+                            )),
+                            reason: if released_buttons || buttons_changed {
+                                NotifyReason::InputEdge
+                            } else {
+                                NotifyReason::Input
+                            },
                         },
-                    },
-                )?;
-            } else if mouse.movement != MouseMovement::neutral() {
-                next_stats.mouse_movements_dropped =
-                    next_stats.mouse_movements_dropped.saturating_add(1);
+                    )?;
+                } else if mouse.movement != MouseMovement::neutral() {
+                    next_stats.mouse_movements_dropped =
+                        next_stats.mouse_movements_dropped.saturating_add(1);
+                }
             }
             next_mouse = Some(mouse_state);
             next_mouse_suppression = Some(mouse_suppression);
@@ -1923,6 +1934,46 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_neutral_mouse_reports_do_not_notify() {
+        let mut bridge = ready_bridge_with(&[ReportKind::Keyboard, ReportKind::Mouse]);
+        let mut actions = heapless::Vec::<BridgeAction, 8>::new();
+
+        bridge
+            .handle_event(
+                BridgeEvent::InputFrame(InputFrame::Standard(mouse_frame(
+                    MouseButtons::empty(),
+                    MouseMovement::neutral(),
+                ))),
+                &mut actions,
+            )
+            .unwrap();
+        assert!(actions.is_empty());
+
+        bridge
+            .handle_event(
+                BridgeEvent::InputFrame(InputFrame::Standard(mouse_frame(
+                    mouse_buttons(&[MouseButton::Left]),
+                    MouseMovement::neutral(),
+                ))),
+                &mut actions,
+            )
+            .unwrap();
+        assert_eq!(actions.len(), 1);
+
+        actions.clear();
+        bridge
+            .handle_event(
+                BridgeEvent::InputFrame(InputFrame::Standard(mouse_frame(
+                    mouse_buttons(&[MouseButton::Left]),
+                    MouseMovement::neutral(),
+                ))),
+                &mut actions,
+            )
+            .unwrap();
+        assert!(actions.is_empty());
+    }
+
+    #[test]
     fn target_switch_releases_mouse_and_suppresses_held_buttons_for_new_host() {
         let mut bridge = ready_bridge_with(&[ReportKind::Keyboard, ReportKind::Mouse]);
         let mut actions = heapless::Vec::<BridgeAction, 8>::new();
@@ -2732,6 +2783,7 @@ mod tests {
                 keyboard_output_cccd_enabled: true,
                 name: crate::storage::FixedName::empty(),
                 bond: None,
+                mapping: crate::key_mapping::DestinationMappingSettings::DEFAULT,
             }]
         );
     }
@@ -2750,6 +2802,7 @@ mod tests {
                 keyboard_output_cccd_enabled: true,
                 name: crate::storage::FixedName::from_ascii("desktop").unwrap(),
                 bond: None,
+                mapping: crate::key_mapping::DestinationMappingSettings::DEFAULT,
             })
             .unwrap();
         let mut bridge = Bridge::<2>::new();
@@ -2774,6 +2827,7 @@ mod tests {
                 keyboard_output_cccd_enabled: true,
                 name: crate::storage::FixedName::from_ascii("desktop").unwrap(),
                 bond: None,
+                mapping: crate::key_mapping::DestinationMappingSettings::DEFAULT,
             }]
         );
     }

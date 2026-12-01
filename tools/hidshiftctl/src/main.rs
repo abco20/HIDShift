@@ -101,10 +101,12 @@ enum CliCommand {
     SettingGet {
         key: String,
         input: Option<u8>,
+        destination: Option<String>,
     },
     SettingSet {
         key: String,
         input: Option<u8>,
+        destination: Option<String>,
         value: i32,
     },
     Overview,
@@ -330,6 +332,8 @@ enum SettingsArgs {
         key: String,
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
         input: Option<u8>,
+        #[arg(long, conflicts_with = "input", value_name = "wired|1..4")]
+        destination: Option<String>,
     },
     /// 設定値を変更（例: on, slot-2, jis, 125%）
     Set {
@@ -337,6 +341,8 @@ enum SettingsArgs {
         value: String,
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
         input: Option<u8>,
+        #[arg(long, conflicts_with = "input", value_name = "wired|1..4")]
+        destination: Option<String>,
     },
 }
 
@@ -377,14 +383,23 @@ async fn run() -> Result<(), Box<dyn Error>> {
             print_setting_description(&key)?;
             Ok(())
         }
-        CliCommand::SettingGet { key, input } => {
-            let command = setting_command(&key, input, None)?;
+        CliCommand::SettingGet {
+            key,
+            input,
+            destination,
+        } => {
+            let command = setting_command(&key, input, destination.as_deref(), None)?;
             let response = request(&mut transport, command).await?;
             print_response(response);
             ensure_ok(response)
         }
-        CliCommand::SettingSet { key, input, value } => {
-            let command = setting_command(&key, input, Some(value))?;
+        CliCommand::SettingSet {
+            key,
+            input,
+            destination,
+            value,
+        } => {
+            let command = setting_command(&key, input, destination.as_deref(), Some(value))?;
             let response = request(&mut transport, command).await?;
             print_response(response);
             ensure_ok(response)
@@ -435,14 +450,30 @@ async fn run_json(arguments: Arguments) -> Result<(), Box<dyn Error>> {
                 "restart_required": descriptor.restart_required,
             })
         }
-        CliCommand::SettingGet { key, input } => {
-            let response = request(&mut transport, setting_command(&key, input, None)?).await?;
+        CliCommand::SettingGet {
+            key,
+            input,
+            destination,
+        } => {
+            let response = request(
+                &mut transport,
+                setting_command(&key, input, destination.as_deref(), None)?,
+            )
+            .await?;
             ensure_ok(response)?;
             response_json(response)
         }
-        CliCommand::SettingSet { key, input, value } => {
-            let response =
-                request(&mut transport, setting_command(&key, input, Some(value))?).await?;
+        CliCommand::SettingSet {
+            key,
+            input,
+            destination,
+            value,
+        } => {
+            let response = request(
+                &mut transport,
+                setting_command(&key, input, destination.as_deref(), Some(value))?,
+            )
+            .await?;
             ensure_ok(response)?;
             response_json(response)
         }
@@ -544,6 +575,36 @@ async fn connected_input_profiles(
     Ok(profiles)
 }
 
+async fn setting_destination_targets(
+    transport: &mut ManagementTransport,
+) -> Result<Vec<SettingTarget>, Box<dyn Error>> {
+    let schema = request(transport, ManagementCommand::GetSchema).await?;
+    ensure_ok(schema)?;
+    let ManagementResponsePayload::Schema(schema) = schema.payload else {
+        return Err("schema payload missing".into());
+    };
+    let status = request(transport, ManagementCommand::GetStatus).await?;
+    ensure_ok(status)?;
+    let ManagementResponsePayload::Status(status) = status.payload else {
+        return Err("status payload missing".into());
+    };
+    let mut targets = Vec::new();
+    if schema.capabilities & hidshift::MANAGEMENT_CAPABILITY_DUAL_S3_WIRED != 0 {
+        targets.push(SettingTarget::Destination(hidshift::OutputTarget::Wired));
+    }
+    for (index, host) in status.hosts[..status.host_count.min(4) as usize]
+        .iter()
+        .enumerate()
+    {
+        if host.known {
+            targets.push(SettingTarget::Destination(hidshift::OutputTarget::Ble(
+                hidshift::HostId((index + 1) as u8),
+            )));
+        }
+    }
+    Ok(targets)
+}
+
 async fn history_json(
     transport: &mut ManagementTransport,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
@@ -583,6 +644,7 @@ async fn settings_json(
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let mut settings = Vec::new();
     let input_profiles = connected_input_profiles(transport).await?;
+    let destination_targets = setting_destination_targets(transport).await?;
     for descriptor in SETTING_DESCRIPTORS {
         let targets: Vec<_> = match descriptor.scope {
             SettingScope::Global => vec![SettingTarget::Global],
@@ -591,6 +653,7 @@ async fn settings_json(
                 .copied()
                 .map(SettingTarget::Input)
                 .collect(),
+            SettingScope::Destination => destination_targets.clone(),
         };
         for target in targets {
             let response = request(
@@ -684,6 +747,8 @@ fn response_json(response: ManagementResponse) -> serde_json::Value {
             "target": match setting.target {
                 SettingTarget::Global => serde_json::json!({"kind": "system"}),
                 SettingTarget::Input(profile) => serde_json::json!({"kind": "input", "id": profile.get()}),
+                SettingTarget::Destination(hidshift::OutputTarget::Wired) => serde_json::json!({"kind": "destination", "route": "wired"}),
+                SettingTarget::Destination(hidshift::OutputTarget::Ble(host)) => serde_json::json!({"kind": "destination", "route": "ble", "id": host.0}),
             },
             "value": setting.value,
         }),
@@ -1266,6 +1331,7 @@ async fn print_settings(transport: &mut ManagementTransport) -> Result<(), Box<d
         schema_info.firmware_major, schema_info.firmware_minor, schema_info.firmware_patch
     );
     let input_profiles = connected_input_profiles(transport).await?;
+    let destination_targets = setting_destination_targets(transport).await?;
     for descriptor in SETTING_DESCRIPTORS {
         match descriptor.scope {
             SettingScope::Global => print_response(
@@ -1292,6 +1358,20 @@ async fn print_settings(transport: &mut ManagementTransport) -> Result<(), Box<d
                     );
                 }
             }
+            SettingScope::Destination => {
+                for target in destination_targets.iter().copied() {
+                    print_response(
+                        request(
+                            transport,
+                            ManagementCommand::GetSetting {
+                                id: descriptor.id,
+                                target,
+                            },
+                        )
+                        .await?,
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -1303,10 +1383,10 @@ fn print_setting_description(key: &str) -> Result<(), Box<dyn Error>> {
     println!("  {}", descriptor.description);
     println!(
         "  対象: {}",
-        if descriptor.scope == SettingScope::Global {
-            "本体全体"
-        } else {
-            "USB入力プロファイル（--inputが必要）"
+        match descriptor.scope {
+            SettingScope::Global => "本体全体",
+            SettingScope::Input => "USB入力プロファイル（--inputが必要）",
+            SettingScope::Destination => "接続先（--destination wired|1..4が必要）",
         }
     );
     if descriptor.choices.is_empty() {
@@ -1412,9 +1492,19 @@ fn choice_alias(id: hidshift::SettingId, input: &str) -> Option<i32> {
             | SettingId::ButtonVeryLongAction,
             "forget",
         ) => 3,
-        (SettingId::KeyboardLayout, "raw" | "none") => 0,
-        (SettingId::KeyboardLayout, "us") => 1,
-        (SettingId::KeyboardLayout, "jis" | "jp") => 2,
+        (SettingId::PhysicalKeyboardLayout, "raw" | "none" | "unspecified") => 0,
+        (SettingId::PhysicalKeyboardLayout, "us") => 1,
+        (SettingId::PhysicalKeyboardLayout, "jis" | "jp") => 2,
+        (SettingId::PhysicalKeyboardLayout, "iso") => 3,
+        (SettingId::DestinationPlatform, "generic") => 0,
+        (SettingId::DestinationPlatform, "windows") => 1,
+        (SettingId::DestinationPlatform, "macos" | "mac") => 2,
+        (SettingId::DestinationPlatform, "linux") => 3,
+        (SettingId::DestinationKeyboardLayout, "raw" | "none") => 0,
+        (SettingId::DestinationKeyboardLayout, "us") => 1,
+        (SettingId::DestinationKeyboardLayout, "jis" | "jp") => 2,
+        (SettingId::DestinationModifierPreset, "raw" | "none") => 0,
+        (SettingId::DestinationModifierPreset, "mac-physical") => 1,
         (SettingId::LogLevel, "error") => 0,
         (SettingId::LogLevel, "warn") => 1,
         (SettingId::LogLevel, "info") => 2,
@@ -1456,9 +1546,19 @@ fn choice_cli_name(id: hidshift::SettingId, value: i32) -> &'static str {
             | SettingId::ButtonVeryLongAction,
             3,
         ) => "forget",
-        (SettingId::KeyboardLayout, 0) => "raw",
-        (SettingId::KeyboardLayout, 1) => "us",
-        (SettingId::KeyboardLayout, 2) => "jis",
+        (SettingId::PhysicalKeyboardLayout, 0) => "unspecified",
+        (SettingId::PhysicalKeyboardLayout, 1) => "us",
+        (SettingId::PhysicalKeyboardLayout, 2) => "jis",
+        (SettingId::PhysicalKeyboardLayout, 3) => "iso",
+        (SettingId::DestinationPlatform, 0) => "generic",
+        (SettingId::DestinationPlatform, 1) => "windows",
+        (SettingId::DestinationPlatform, 2) => "macos",
+        (SettingId::DestinationPlatform, 3) => "linux",
+        (SettingId::DestinationKeyboardLayout, 0) => "raw",
+        (SettingId::DestinationKeyboardLayout, 1) => "us",
+        (SettingId::DestinationKeyboardLayout, 2) => "jis",
+        (SettingId::DestinationModifierPreset, 0) => "raw",
+        (SettingId::DestinationModifierPreset, 1) => "mac-physical",
         (SettingId::LogLevel, 0) => "error",
         (SettingId::LogLevel, 1) => "warn",
         (SettingId::LogLevel, 2) => "info",
@@ -1480,19 +1580,33 @@ fn unknown_setting_message(key: &str) -> String {
 fn setting_command(
     key: &str,
     input: Option<u8>,
+    destination: Option<&str>,
     value: Option<i32>,
 ) -> Result<ManagementCommand, Box<dyn Error>> {
     let descriptor = setting_by_key(key).ok_or("unknown setting key")?;
-    let target = match (descriptor.scope, input) {
-        (SettingScope::Global, None) => SettingTarget::Global,
-        (SettingScope::Input, Some(id @ 1..=8)) => {
+    let target = match (descriptor.scope, input, destination) {
+        (SettingScope::Global, None, None) => SettingTarget::Global,
+        (SettingScope::Input, Some(id @ 1..=8), None) => {
             SettingTarget::Input(hidshift::InputProfileId::new(id).ok_or("invalid input profile")?)
         }
-        (SettingScope::Global, Some(_)) => {
-            return Err("global setting does not take --input".into());
+        (SettingScope::Destination, None, Some("wired" | "usb")) => {
+            SettingTarget::Destination(hidshift::OutputTarget::Wired)
         }
-        (SettingScope::Input, None) => return Err("input setting requires --input".into()),
-        _ => return Err("input profile must be between 1 and 8".into()),
+        (SettingScope::Destination, None, Some(value)) => {
+            let id: u8 = value
+                .parse()
+                .map_err(|_| "destination must be wired or 1..4")?;
+            if !(1..=4).contains(&id) {
+                return Err("destination must be wired or 1..4".into());
+            }
+            SettingTarget::Destination(hidshift::OutputTarget::Ble(hidshift::HostId(id)))
+        }
+        (SettingScope::Global, _, _) => return Err("global setting does not take a target".into()),
+        (SettingScope::Input, None, None) => return Err("input setting requires --input".into()),
+        (SettingScope::Destination, None, None) => {
+            return Err("destination setting requires --destination".into());
+        }
+        _ => return Err("setting target does not match its scope".into()),
     };
     Ok(match value {
         Some(value) => ManagementCommand::SetSetting {
@@ -1511,6 +1625,10 @@ fn display_target(target: SettingTarget) -> String {
     match target {
         SettingTarget::Global => "global".into(),
         SettingTarget::Input(profile) => format!("input {}", profile.get()),
+        SettingTarget::Destination(hidshift::OutputTarget::Wired) => "destination wired".into(),
+        SettingTarget::Destination(hidshift::OutputTarget::Ble(host)) => {
+            format!("destination ble {}", host.0)
+        }
     }
 }
 
@@ -1665,13 +1783,27 @@ where
         CommandArgs::Settings { command } => match command {
             SettingsArgs::List => CliCommand::SettingsList,
             SettingsArgs::Describe { key } => CliCommand::SettingDescribe { key },
-            SettingsArgs::Get { key, input } => CliCommand::SettingGet { key, input },
-            SettingsArgs::Set { key, value, input } => {
+            SettingsArgs::Get {
+                key,
+                input,
+                destination,
+            } => CliCommand::SettingGet {
+                key,
+                input,
+                destination,
+            },
+            SettingsArgs::Set {
+                key,
+                value,
+                input,
+                destination,
+            } => {
                 let descriptor =
                     setting_by_key(&key).ok_or_else(|| unknown_setting_message(&key))?;
                 CliCommand::SettingSet {
                     key,
                     input,
+                    destination,
                     value: parse_cli_setting_value(descriptor, &value)?,
                 }
             }
@@ -1803,7 +1935,7 @@ mod tests {
                     "--hid",
                     "settings",
                     "set",
-                    "keyboard_layout",
+                    "physical_keyboard_layout",
                     "jis",
                     "--input",
                     "2",
@@ -1813,8 +1945,9 @@ mod tests {
             .unwrap()
             .command,
             CliCommand::SettingSet {
-                key: "keyboard_layout".into(),
+                key: "physical_keyboard_layout".into(),
                 input: Some(2),
+                destination: None,
                 value: 2,
             }
         );
@@ -1826,6 +1959,28 @@ mod tests {
             parse_cli_setting_value(setting_by_key("mouse_sensitivity_percent").unwrap(), "125%")
                 .unwrap(),
             125
+        );
+        assert_eq!(
+            parse_arguments(
+                [
+                    "--hid",
+                    "settings",
+                    "set",
+                    "destination_platform",
+                    "macos",
+                    "--destination",
+                    "2"
+                ]
+                .map(str::to_owned)
+            )
+            .unwrap()
+            .command,
+            CliCommand::SettingSet {
+                key: "destination_platform".into(),
+                input: None,
+                destination: Some("2".into()),
+                value: 2,
+            }
         );
     }
 
@@ -1841,12 +1996,14 @@ mod tests {
     #[test]
     fn setting_description_does_not_require_a_device_transport() {
         assert_eq!(
-            parse_arguments(["settings", "describe", "keyboard_layout"].map(str::to_owned))
-                .unwrap(),
+            parse_arguments(
+                ["settings", "describe", "physical_keyboard_layout"].map(str::to_owned),
+            )
+            .unwrap(),
             Arguments {
                 transport: Transport::Auto,
                 command: CliCommand::SettingDescribe {
-                    key: "keyboard_layout".into(),
+                    key: "physical_keyboard_layout".into(),
                 },
                 json: false,
             }

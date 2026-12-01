@@ -38,7 +38,8 @@ use hidshift::runtime::{
 use hidshift::storage::StoredAddressKind;
 use hidshift::storage::{FixedName, StorageState};
 use hidshift::{
-    BleBondRevocations, BleConnectionSlots, BleInputGate, BlePairingBackoff, BlePeerIdentity,
+    BleBondRevocations, BleConnectionSlots, BleConnectionTimingGate, BleInputGate,
+    BleNotifyFailureAction, BleNotifyHealth, BlePairingBackoff, BlePeerIdentity,
     resolve_ble_host_id,
 };
 use static_cell::StaticCell;
@@ -53,6 +54,8 @@ const BLE_CONTROLLER_ACTIVITIES_MAX: u8 = BLE_CONNECTIONS_MAX as u8 + 1;
 const BLE_L2CAP_CHANNELS_MAX: usize = BLE_CONNECTIONS_MAX * 2;
 const BLE_ATTRIBUTE_TABLE_SIZE: usize = 76;
 const BLE_NOTIFY_TIMEOUT_MS: u64 = 30;
+const BLE_CONNECTION_PARAMETER_REQUEST_TIMEOUT_MS: u64 = 100;
+const HCI_CONNECTION_TERMINATED_BY_LOCAL_HOST: u8 = 0x16;
 const MANAGEMENT_NOTIFY_TIMEOUT_MS: u64 = 1_000;
 const RUNTIME_BARRIER_TIMEOUT_MS: u64 = 2_000;
 const STORAGE_QUIESCE_OPERATION_TIMEOUT_MS: u64 = 10_000;
@@ -265,8 +268,6 @@ pub async fn ble_host_event_task(
             }
         };
         let controller: ExternalController<_, 20> = ExternalController::new(connector);
-        #[cfg(feature = "dual-s3-wired")]
-        BLE_CONTROLLER_READY.signal(());
 
         match select3(
             run_ble_host_events(
@@ -792,6 +793,12 @@ async fn accept_ble_connections<'values, 'server, C>(
 {
     let mut control = BleControlState::new(restored_state, pairable_host, pairing_backoff);
     configure_ble_accept_list(stack, restored_state).await;
+    // A completed synchronous HCI command proves that the controller runner
+    // has finished Reset/event-mask setup and RF initialization. Starting the
+    // second core any earlier can expose a pending level-6 radio interrupt to
+    // the ProCpu default handler.
+    #[cfg(feature = "dual-s3-wired")]
+    BLE_CONTROLLER_READY.signal(());
     #[cfg(feature = "hardware-e2e")]
     {
         let address = BdAddr::new(hidshift::e2e::E2E_PROBE_BLE_ADDRESS_RAW);
@@ -857,7 +864,6 @@ async fn accept_ble_connections<'values, 'server, C>(
                 configure_ble_connection(
                     0,
                     host_id,
-                    stack,
                     &conn,
                     sender,
                     control.pairing_allowed(host_id) && pairing_candidate,
@@ -964,17 +970,19 @@ async fn manage_ble_connections<'values, 'server, C>(
         let mut advertising = core::pin::pin!(advertising);
 
         loop {
-            match select3(
-                receive_ble_command(control_receiver, notify_receiver),
+            match select4(
+                control_receiver.receive(),
                 process_slot_events(&mut connection_slots, &slots, server, sender),
+                notify_receiver.receive(),
                 advertising.as_mut(),
             )
             .await
             {
-                // HID reports are realtime traffic. embassy-futures select3 is
-                // deliberately biased by argument order, so command reception
-                // must be first rather than behind GATT and advertising work.
-                Either3::Third(Ok(conn)) => {
+                // embassy-futures selection is biased by argument order.
+                // Critical control/release commands stay first, but GATT
+                // processing must precede ordinary HID notifications so a
+                // sustained mouse stream cannot starve ATT requests.
+                Either4::Fourth(Ok(conn)) => {
                     let admission = admit_ble_connection(
                         &conn,
                         restored_state,
@@ -1008,7 +1016,6 @@ async fn manage_ble_connections<'values, 'server, C>(
                             configure_ble_connection(
                                 assigned_slot.index(),
                                 host_id,
-                                stack,
                                 &conn,
                                 sender,
                                 control.pairing_allowed(host_id) && pairing_candidate,
@@ -1029,21 +1036,39 @@ async fn manage_ble_connections<'values, 'server, C>(
                     }
                     continue 'connections;
                 }
-                Either3::Third(Err(err)) => {
+                Either4::Fourth(Err(err)) => {
                     log::warn!("firmware: ble advertising failed: {:?}", err);
                     continue 'connections;
                 }
-                Either3::Second(slot_event) => {
+                Either4::Second(slot_event) => {
                     let (slot, progress) = slot_event;
                     match progress {
                         ConnectionProgress::Stay => {}
-                        ConnectionProgress::SecurityEstablished => {
-                            if let Some(entry) = slots.entry_for_slot(slot) {
+                        ConnectionProgress::SecurityEstablished { bond_ready } => {
+                            let pairing_candidate = connection_slots
+                                .get(slot)
+                                .is_some_and(|connection_slot| connection_slot.pairing_candidate);
+                            if (!pairing_candidate || bond_ready)
+                                && let Some(entry) = slots.entry_for_slot(slot)
+                            {
                                 control.clear_pairing_failure(entry.peer_identity);
                                 control.confirm_security(entry.host_id);
                             }
-                            if let Some(connection_slot) = connection_slots.get_mut(slot) {
-                                connection_slot.pairing_failure_recorded = false;
+                            let request_connection_timing = connection_slots
+                                .get_mut(slot)
+                                .is_some_and(|connection_slot| {
+                                    connection_slot.pairing_failure_recorded = false;
+                                    connection_slot
+                                        .connection_timing
+                                        .on_security_established(pairing_candidate, bond_ready)
+                                });
+                            if request_connection_timing
+                                && let Some(conn) = connection_slots
+                                    .get(slot)
+                                    .and_then(|connection_slot| connection_slot.conn.as_ref())
+                            {
+                                request_low_latency_ble_connection_parameters(slot, stack, conn)
+                                    .await;
                             }
                         }
                         ConnectionProgress::SecurityFailed => {
@@ -1083,7 +1108,7 @@ async fn manage_ble_connections<'values, 'server, C>(
                         }
                     }
                 }
-                Either3::First(command) => {
+                Either4::First(command) | Either4::Third(command) => {
                     #[cfg(feature = "hardware-e2e")]
                     if matches!(command, BleTaskCommand::Notify { .. }) {
                         crate::e2e_telemetry::record_ble_receive(Instant::now().as_micros());
@@ -1094,6 +1119,7 @@ async fn manage_ble_connections<'values, 'server, C>(
                         log::debug!("firmware: dropping stale notify after target release");
                         continue;
                     }
+                    let connected_count = slots.connected_count();
                     dispatch_ble_command_to_connected_slot(
                         stack,
                         server,
@@ -1103,7 +1129,7 @@ async fn manage_ble_connections<'values, 'server, C>(
                         sender,
                     )
                     .await;
-                    if restart_advertising {
+                    if restart_advertising || slots.connected_count() != connected_count {
                         continue 'connections;
                     }
                 }
@@ -1117,6 +1143,8 @@ struct BleConnectionTaskSlot<'values, 'server> {
     encryption_reported: bool,
     pairing_candidate: bool,
     pairing_failure_recorded: bool,
+    connection_timing: BleConnectionTimingGate,
+    notify_health: BleNotifyHealth,
 }
 
 impl<'values, 'server> BleConnectionTaskSlot<'values, 'server> {
@@ -1126,6 +1154,8 @@ impl<'values, 'server> BleConnectionTaskSlot<'values, 'server> {
             encryption_reported: false,
             pairing_candidate: false,
             pairing_failure_recorded: false,
+            connection_timing: BleConnectionTimingGate::new(),
+            notify_health: BleNotifyHealth::new(),
         }
     }
 }
@@ -1291,6 +1321,8 @@ fn assign_connection_to_slot<'values, 'server>(
         entry.encryption_reported = false;
         entry.pairing_candidate = pairing_candidate;
         entry.pairing_failure_recorded = false;
+        entry.connection_timing = BleConnectionTimingGate::new();
+        entry.notify_health = BleNotifyHealth::new();
     }
 }
 
@@ -1303,6 +1335,46 @@ fn clear_connection_slot<'values, 'server>(
         entry.encryption_reported = false;
         entry.pairing_candidate = false;
         entry.pairing_failure_recorded = false;
+        entry.connection_timing = BleConnectionTimingGate::new();
+        entry.notify_health = BleNotifyHealth::new();
+    }
+}
+
+async fn disconnect_connection_slot(
+    slots: &mut BleConnectionSlots<BLE_CONNECTIONS_MAX>,
+    connection_slots: &mut [BleConnectionTaskSlot<'_, '_>; BLE_CONNECTIONS_MAX],
+    slot_index: usize,
+    host_id: HostId,
+    sender: Sender<
+        'static,
+        CriticalSectionRawMutex,
+        RuntimeInputMessage,
+        RUNTIME_INPUT_QUEUE_CAPACITY,
+    >,
+) {
+    if let Some(conn) = connection_slots
+        .get(slot_index)
+        .and_then(|slot| slot.conn.as_ref())
+    {
+        conn.raw().disconnect();
+    }
+    let disconnected = match slots.set_disconnected(slot_index) {
+        Ok(disconnected) => disconnected.is_some(),
+        Err(err) => {
+            log::error!("firmware: ble slot state error {:?}", err);
+            false
+        }
+    };
+    clear_connection_slot(connection_slots, slot_index);
+    if disconnected {
+        let active =
+            report_ble_disconnected(host_id, HCI_CONNECTION_TERMINATED_BY_LOCAL_HOST, sender).await;
+        log::info!(
+            "firmware: locally disconnected BLE slot {} host={} active_ble={}",
+            slot_index,
+            host_id.0,
+            active
+        );
     }
 }
 
@@ -1329,29 +1401,42 @@ async fn dispatch_ble_command_to_connected_slot<C>(
         log_missing_ble_slot(host_id);
         return;
     };
-    let Some(conn) = connection_slots
+    if connection_slots
         .get(slot_index)
         .and_then(|slot| slot.conn.as_ref())
-    else {
+        .is_none()
+    {
         log_missing_ble_slot(host_id);
         return;
-    };
+    }
     match command {
         BleTaskCommand::RejectPairing { .. } => {
+            let Some(conn) = connection_slots
+                .get(slot_index)
+                .and_then(|slot| slot.conn.as_ref())
+            else {
+                return;
+            };
             if let Err(err) = conn.raw().set_bondable(false) {
                 log::warn!("firmware: ble set_bondable(false) failed: {:?}", err);
             }
         }
         BleTaskCommand::ClearBond { .. } => {
-            let _ = conn.raw().set_bondable(false);
-            conn.raw().disconnect();
-            sender.send(disconnected_message(host_id)).await;
-            mark_host_disconnected(host_id);
-            decrement_active_ble_connections();
-            let _ = slots.set_disconnected(slot_index);
-            clear_connection_slot(connection_slots, slot_index);
+            if let Some(conn) = connection_slots
+                .get(slot_index)
+                .and_then(|slot| slot.conn.as_ref())
+            {
+                let _ = conn.raw().set_bondable(false);
+            }
+            disconnect_connection_slot(slots, connection_slots, slot_index, host_id, sender).await;
         }
         BleTaskCommand::AllowPairing { .. } => {
+            let Some(conn) = connection_slots
+                .get(slot_index)
+                .and_then(|slot| slot.conn.as_ref())
+            else {
+                return;
+            };
             if let Err(err) = conn.raw().set_bondable(true) {
                 log::warn!("firmware: ble set_bondable(true) failed: {:?}", err);
             }
@@ -1365,27 +1450,61 @@ async fn dispatch_ble_command_to_connected_slot<C>(
                     ..
                 }
             );
-            match with_timeout(
-                Duration::from_millis(BLE_NOTIFY_TIMEOUT_MS),
-                dispatch_ble_command_to_slot(stack, server, conn, command),
-            )
-            .await
-            {
-                Ok(true) => {}
+            let notify_result = {
+                let Some(conn) = connection_slots
+                    .get(slot_index)
+                    .and_then(|slot| slot.conn.as_ref())
+                else {
+                    return;
+                };
+                with_timeout(
+                    Duration::from_millis(BLE_NOTIFY_TIMEOUT_MS),
+                    dispatch_ble_command_to_slot(stack, server, conn, command),
+                )
+                .await
+            };
+            let failed = match notify_result {
+                Ok(true) => false,
                 Ok(false) => {
                     let _ = sender.try_send(RuntimeInputMessage::DiagnosticsEvent(
                         RuntimeDiagnosticsEvent::BleNotifyFailed,
                     ));
+                    true
                 }
                 Err(_) => {
                     log::warn!("firmware: ble notify timeout host={}", host_id.0);
                     let _ = sender.try_send(RuntimeInputMessage::DiagnosticsEvent(
                         RuntimeDiagnosticsEvent::BleNotifyTimedOut { critical_release },
                     ));
+                    true
                 }
+            };
+            let Some(connection_slot) = connection_slots.get_mut(slot_index) else {
+                return;
+            };
+            if !failed {
+                connection_slot.notify_health.record_success();
+                return;
+            }
+            let action = connection_slot.notify_health.record_failure();
+            let consecutive_failures = connection_slot.notify_health.consecutive_failures();
+            if action == BleNotifyFailureAction::Disconnect {
+                log::warn!(
+                    "firmware: disconnecting unhealthy BLE link host={} consecutive_notify_failures={}",
+                    host_id.0,
+                    consecutive_failures
+                );
+                disconnect_connection_slot(slots, connection_slots, slot_index, host_id, sender)
+                    .await;
             }
         }
         BleTaskCommand::ManagementResponse { .. } => {
+            let Some(conn) = connection_slots
+                .get(slot_index)
+                .and_then(|slot| slot.conn.as_ref())
+            else {
+                return;
+            };
             if with_timeout(
                 Duration::from_millis(MANAGEMENT_NOTIFY_TIMEOUT_MS),
                 dispatch_ble_command_to_slot(stack, server, conn, command),
@@ -1403,6 +1522,12 @@ async fn dispatch_ble_command_to_connected_slot<C>(
             }
         }
         BleTaskCommand::ManagementEvent { .. } => {
+            let Some(conn) = connection_slots
+                .get(slot_index)
+                .and_then(|slot| slot.conn.as_ref())
+            else {
+                return;
+            };
             let _ = dispatch_ble_command_to_slot(stack, server, conn, command).await;
         }
     }
@@ -1463,10 +1588,9 @@ fn log_ble_command_without_connection(command: BleTaskCommand) {
     }
 }
 
-async fn configure_ble_connection<C, P>(
+async fn configure_ble_connection<P>(
     slot: usize,
     host_id: HostId,
-    stack: &Stack<'_, C, P>,
     conn: &GattConnection<'_, '_, P>,
     sender: Sender<
         'static,
@@ -1478,58 +1602,20 @@ async fn configure_ble_connection<C, P>(
     restored_bond: bool,
 ) where
     P: PacketPool,
-    C: Controller,
 {
-    let current_params = conn.raw().params();
+    // trouble-host snapshots the bondable flag when pairing starts. A central
+    // may initiate pairing immediately after connecting, so this must happen
+    // before connection-parameter negotiation or any other await point.
+    if let Err(err) = conn.raw().set_bondable(pairing_allowed) {
+        log::warn!("firmware: ble set_bondable failed: {:?}", err);
+    }
     #[cfg(feature = "hardware-e2e")]
     {
+        let current_params = conn.raw().params();
         crate::e2e_telemetry::record_ble_connected(
             current_params.conn_interval.as_micros() as u32,
             current_params.peripheral_latency,
             current_params.supervision_timeout.as_millis() as u32,
-        );
-    }
-    let timing = hidshift::low_latency_ble_connection_timing();
-    let current = hidshift::BleConnectionParameters {
-        interval_us: current_params.conn_interval.as_micros() as u32,
-        peripheral_latency: current_params.peripheral_latency,
-        supervision_timeout_ms: current_params.supervision_timeout.as_millis() as u32,
-    };
-    if hidshift::connection_timing_update_required(current, timing) {
-        let requested = RequestedConnParams {
-            min_connection_interval: Duration::from_micros(u64::from(timing.interval_min_us)),
-            max_connection_interval: Duration::from_micros(u64::from(timing.interval_max_us)),
-            max_latency: timing.peripheral_latency,
-            min_event_length: Duration::from_micros(0),
-            max_event_length: Duration::from_micros(0),
-            supervision_timeout: Duration::from_millis(u64::from(timing.supervision_timeout_ms)),
-        };
-        match conn
-            .raw()
-            .update_connection_params_l2cap(stack, &requested)
-            .await
-        {
-            Ok(()) => log::info!(
-                "firmware: ble slot {} requested interval={}..{}us latency={} timeout={}ms",
-                slot,
-                timing.interval_min_us,
-                timing.interval_max_us,
-                timing.peripheral_latency,
-                timing.supervision_timeout_ms
-            ),
-            Err(err) => log::warn!(
-                "firmware: ble slot {} connection parameter request failed: {:?}",
-                slot,
-                err
-            ),
-        }
-    } else {
-        log::info!(
-            "firmware: ble slot {} keeping responsive interval={}us latency={} timeout={}ms",
-            slot,
-            current.interval_us,
-            current.peripheral_latency,
-            current.supervision_timeout_ms
         );
     }
     // Do not initiate a PHY LLCP from the ESP32-S3 peripheral. The controller
@@ -1556,9 +1642,6 @@ async fn configure_ble_connection<C, P>(
         slot,
         conn.raw().peer_address().into_inner()
     );
-    if let Err(err) = conn.raw().set_bondable(pairing_allowed) {
-        log::warn!("firmware: ble set_bondable failed: {:?}", err);
-    }
     match conn.raw().security_level() {
         Ok(level) => log::debug!(
             "firmware: ble slot {} security before request={:?}",
@@ -1580,6 +1663,67 @@ async fn configure_ble_connection<C, P>(
         log::warn!("firmware: ble request_security failed: {:?}", err);
     } else {
         log::debug!("firmware: ble slot {} security requested", slot);
+    }
+}
+
+async fn request_low_latency_ble_connection_parameters<C, P>(
+    slot: usize,
+    stack: &Stack<'_, C, P>,
+    conn: &GattConnection<'_, '_, P>,
+) where
+    P: PacketPool,
+    C: Controller,
+{
+    let current_params = conn.raw().params();
+    let timing = hidshift::low_latency_ble_connection_timing();
+    let current = hidshift::BleConnectionParameters {
+        interval_us: current_params.conn_interval.as_micros() as u32,
+        peripheral_latency: current_params.peripheral_latency,
+        supervision_timeout_ms: current_params.supervision_timeout.as_millis() as u32,
+    };
+    if !hidshift::connection_timing_update_required(current, timing) {
+        log::info!(
+            "firmware: ble slot {} keeping responsive interval={}us latency={} timeout={}ms",
+            slot,
+            current.interval_us,
+            current.peripheral_latency,
+            current.supervision_timeout_ms
+        );
+        return;
+    }
+
+    let requested = RequestedConnParams {
+        min_connection_interval: Duration::from_micros(u64::from(timing.interval_min_us)),
+        max_connection_interval: Duration::from_micros(u64::from(timing.interval_max_us)),
+        max_latency: timing.peripheral_latency,
+        min_event_length: Duration::from_micros(0),
+        max_event_length: Duration::from_micros(0),
+        supervision_timeout: Duration::from_millis(u64::from(timing.supervision_timeout_ms)),
+    };
+    match with_timeout(
+        Duration::from_millis(BLE_CONNECTION_PARAMETER_REQUEST_TIMEOUT_MS),
+        conn.raw().update_connection_params_l2cap(stack, &requested),
+    )
+    .await
+    {
+        Ok(Ok(())) => log::info!(
+            "firmware: ble slot {} requested interval={}..{}us latency={} timeout={}ms",
+            slot,
+            timing.interval_min_us,
+            timing.interval_max_us,
+            timing.peripheral_latency,
+            timing.supervision_timeout_ms
+        ),
+        Ok(Err(err)) => log::warn!(
+            "firmware: ble slot {} connection parameter request failed: {:?}",
+            slot,
+            err
+        ),
+        Err(_) => log::warn!(
+            "firmware: ble slot {} connection parameter request timed out after {}ms",
+            slot,
+            BLE_CONNECTION_PARAMETER_REQUEST_TIMEOUT_MS
+        ),
     }
 }
 
@@ -1717,7 +1861,7 @@ fn record_pairing_failure_for_slot(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ConnectionProgress {
     Stay,
-    SecurityEstablished,
+    SecurityEstablished { bond_ready: bool },
     SecurityFailed,
     Disconnected { reason: u8 },
 }
@@ -1741,28 +1885,15 @@ where
     let event = conn.next().await;
     match event {
         GattConnectionEvent::Disconnected { reason } => {
-            #[cfg(feature = "hardware-e2e")]
-            crate::e2e_telemetry::record_ble_disconnected();
-            let active = decrement_active_ble_connections();
+            let reason = u8::from(reason);
+            let active = report_ble_disconnected(host_id, reason, sender).await;
             log::info!(
-                "firmware: ble slot {} disconnected: {:?} active_ble={}",
+                "firmware: ble slot {} disconnected reason=0x{:02x} active_ble={}",
                 slot,
                 reason,
                 active
             );
-            sender.send(disconnected_message(host_id)).await;
-            sender
-                .send(RuntimeInputMessage::DiagnosticsEvent(
-                    RuntimeDiagnosticsEvent::BleDisconnected {
-                        host_id,
-                        reason: u8::from(reason),
-                    },
-                ))
-                .await;
-            mark_host_disconnected(host_id);
-            ConnectionProgress::Disconnected {
-                reason: u8::from(reason),
-            }
+            ConnectionProgress::Disconnected { reason }
         }
         GattConnectionEvent::Gatt { event } => {
             // ATT has a short response deadline. Never wait for the shared runtime
@@ -1846,8 +1977,11 @@ where
             if let Some(message) = runtime_message {
                 sender.send(message).await;
             }
-            report_encryption_if_ready(slot, conn, sender, host_id, encryption_reported).await;
-            ConnectionProgress::Stay
+            if report_encryption_if_ready(slot, conn, sender, host_id, encryption_reported).await {
+                ConnectionProgress::SecurityEstablished { bond_ready: false }
+            } else {
+                ConnectionProgress::Stay
+            }
         }
         GattConnectionEvent::PairingComplete {
             security_level,
@@ -1882,7 +2016,7 @@ where
                 bonded
             );
             if security_level.encrypted() {
-                ConnectionProgress::SecurityEstablished
+                ConnectionProgress::SecurityEstablished { bond_ready: bonded }
             } else {
                 ConnectionProgress::Stay
             }
@@ -1950,11 +2084,12 @@ async fn report_encryption_if_ready<P>(
     >,
     host_id: HostId,
     encryption_reported: &mut bool,
-) where
+) -> bool
+where
     P: PacketPool,
 {
     if *encryption_reported {
-        return;
+        return false;
     }
     match conn.raw().security_level() {
         Ok(level) if level.encrypted() => {
@@ -1967,14 +2102,16 @@ async fn report_encryption_if_ready<P>(
             sender
                 .send(security_changed_message(host_id, true, false, None))
                 .await;
+            true
         }
-        Ok(_) => {}
+        Ok(_) => false,
         Err(err) => {
             log::debug!(
                 "firmware: ble slot {} security level read failed during event: {:?}",
                 slot,
                 err
             );
+            false
         }
     }
 }
@@ -2117,6 +2254,29 @@ fn decrement_active_ble_connections() -> usize {
             Err(next) => current = next,
         }
     }
+}
+
+async fn report_ble_disconnected(
+    host_id: HostId,
+    reason: u8,
+    sender: Sender<
+        'static,
+        CriticalSectionRawMutex,
+        RuntimeInputMessage,
+        RUNTIME_INPUT_QUEUE_CAPACITY,
+    >,
+) -> usize {
+    #[cfg(feature = "hardware-e2e")]
+    crate::e2e_telemetry::record_ble_disconnected();
+    let active = decrement_active_ble_connections();
+    mark_host_disconnected(host_id);
+    sender.send(disconnected_message(host_id)).await;
+    sender
+        .send(RuntimeInputMessage::DiagnosticsEvent(
+            RuntimeDiagnosticsEvent::BleDisconnected { host_id, reason },
+        ))
+        .await;
+    active
 }
 
 fn host_mask(host_id: HostId) -> usize {
