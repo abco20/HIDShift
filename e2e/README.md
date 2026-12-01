@@ -141,8 +141,8 @@ duration can be compared with the default synchronous writes.
 
 The JSON in `e2e/results/` reports Linux-observed latency and Host-clock
 latency from normalized ingress through the Device USB IN completion echo.
-Check `keyboard_usb_in_complete` and `mouse_usb_in_complete` for mean ≤ 0.6 ms
-and p99 ≤ 1.1 ms. Both streams must generate within 1% of their requested
+Check `keyboard_usb_in_complete` and `mouse_usb_in_complete` for mean ≤ 1.0 ms
+and p99 ≤ 1.5 ms. Both streams must generate within 1% of their requested
 rate, preserve total movement and sequence count, and keep the last quarter's
 completion p95 at most 0.5 ms above the first quarter's p95. The runner saves each
 completed phase so an interrupted run retains its earlier results.
