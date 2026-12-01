@@ -1,7 +1,7 @@
 use hidshift::{
     HostId, ManagementCommand, ManagementOutputTargetStatus, ManagementResponse,
-    ManagementResponsePayload, ManagementResult, ManagementStatus, ManagementUsbDevice,
-    OutputTarget, SettingTarget,
+    ManagementResponsePayload, ManagementResult, ManagementSettingsBatch, ManagementStatus,
+    ManagementUsbDevice, OutputTarget, SettingTarget,
 };
 
 /// Successful reads for the current physical connection. The actor owns
@@ -13,6 +13,24 @@ pub(super) struct ManagementCache {
 
 impl ManagementCache {
     pub(super) fn get(&self, command: ManagementCommand) -> Option<ManagementResponse> {
+        if let ManagementCommand::GetSettingsBatch {
+            target,
+            start_index,
+        } = command
+        {
+            let page = ManagementSettingsBatch::from_values(target, start_index, |id| {
+                let response = self.get(ManagementCommand::GetSetting { id, target })?;
+                match response.payload {
+                    ManagementResponsePayload::Setting(setting) => Some(setting.value),
+                    _ => None,
+                }
+            })?;
+            return Some(ManagementResponse {
+                request_id: 0,
+                result: ManagementResult::Ok,
+                payload: ManagementResponsePayload::SettingsBatch(page),
+            });
+        }
         self.entries
             .iter()
             .find(|(key, _)| *key == command)
@@ -34,13 +52,15 @@ impl ManagementCache {
                 && response.result == ManagementResult::NotFound
             {
                 self.insert(command, response);
+            } else if let GetSettingsBatch { target, .. } = command {
+                self.entries.retain(|(key, _)| {
+                    !matches!(key, GetSetting { target: cached, .. } if *cached == target)
+                });
             } else {
                 self.entries.retain(|(key, _)| *key != command);
             }
             return;
         }
-        // Population of setting reads is keyed by (id, target). A future
-        // batch response can populate the same entries through this path.
         let key = match response.payload {
             ManagementResponsePayload::Status(status) => {
                 self.observe_status(status);
@@ -59,6 +79,21 @@ impl ManagementCache {
                 id: setting.id,
                 target: setting.target,
             },
+            ManagementResponsePayload::SettingsBatch(page) => {
+                for setting in page.settings() {
+                    self.insert(
+                        GetSetting {
+                            id: setting.id,
+                            target: setting.target,
+                        },
+                        ManagementResponse {
+                            payload: ManagementResponsePayload::Setting(setting),
+                            ..response
+                        },
+                    );
+                }
+                return;
+            }
             ManagementResponsePayload::Schema(_) => GetSchema,
             ManagementResponsePayload::UsbDevice(device)
                 if matches!(command, GetUsbDevice { .. }) =>
@@ -195,6 +230,70 @@ mod tests {
                 })
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cached_batches_follow_writes_and_profile_invalidation() {
+        let mut cache = ManagementCache::default();
+        let profile = hidshift::InputProfileId::new(1).unwrap();
+        let target = SettingTarget::Input(profile);
+        let read = ManagementCommand::GetSettingsBatch {
+            target,
+            start_index: 0,
+        };
+        let id = SettingId::RemapFromUsage;
+        let single = ManagementCommand::GetSetting { id, target };
+        let mut status = ManagementStatus::empty(4);
+        status.usb.device_count = 1;
+        cache.observe(
+            ManagementCommand::GetStatus,
+            response(ManagementResponsePayload::Status(status)),
+        );
+
+        let page = ManagementSettingsBatch::from_values(target, 0, |_| Some(0)).unwrap();
+        let initial = response(ManagementResponsePayload::SettingsBatch(page));
+        cache.observe(read, initial);
+        assert_eq!(cache.get(read), Some(initial));
+        assert!(cache.get(single).is_some());
+        assert!(
+            cache
+                .get(ManagementCommand::GetSettingsBatch {
+                    target,
+                    start_index: page.next_index().unwrap()
+                })
+                .is_none()
+        );
+
+        let updated = response(ManagementResponsePayload::Setting(ManagementSetting {
+            id,
+            target,
+            value: 42,
+        }));
+        cache.observe(
+            ManagementCommand::SetSetting {
+                id,
+                target,
+                value: 42,
+            },
+            updated,
+        );
+        assert_eq!(cache.get(single), Some(updated));
+        let ManagementResponsePayload::SettingsBatch(page) = cache.get(read).unwrap().payload
+        else {
+            panic!("expected cached settings batch");
+        };
+        assert_eq!(
+            page.settings().find(|entry| entry.id == id).unwrap().value,
+            42
+        );
+
+        status.usb.device_count = 0;
+        cache.observe(
+            ManagementCommand::GetStatus,
+            response(ManagementResponsePayload::Status(status)),
+        );
+        assert!(cache.get(read).is_none());
+        assert!(cache.get(single).is_none());
     }
 
     #[test]

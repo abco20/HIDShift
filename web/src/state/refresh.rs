@@ -474,10 +474,7 @@ impl AppState {
         let ManagementResponsePayload::Schema(schema) = payload else {
             return Err(missing_payload("schema"));
         };
-        if schema.version != hidshift::SETTINGS_SCHEMA_VERSION
-            || schema.setting_count as usize != hidshift::SETTING_COUNT
-            || schema.hash != hidshift::SETTINGS_SCHEMA_HASH
-        {
+        if !schema.matches_settings_schema() {
             return Err(BrowserClientError::Protocol(
                 "firmware and Web UI schemas do not match".into(),
             ));

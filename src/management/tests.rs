@@ -54,6 +54,10 @@ fn every_request_round_trips_in_one_att_packet() {
             id: SettingId::AutoReconnect,
             target: SettingTarget::Global,
         },
+        ManagementCommand::GetSettingsBatch {
+            target: SettingTarget::Input(InputProfileId::new(2).unwrap()),
+            start_index: 10,
+        },
         ManagementCommand::SetSetting {
             id: SettingId::MouseSensitivityPercent,
             target: SettingTarget::Input(InputProfileId::new(2).unwrap()),
@@ -73,6 +77,96 @@ fn every_request_round_trips_in_one_att_packet() {
     }
     assert_eq!(MANAGEMENT_REQUEST_LEN, 20);
     assert_eq!(MANAGEMENT_RESPONSE_LEN, 20);
+}
+
+#[test]
+fn settings_batch_wire_layout_and_invalid_arguments() {
+    let target = SettingTarget::Destination(OutputTarget::Ble(HostId(4)));
+    let request = ManagementRequest {
+        request_id: 42,
+        command: ManagementCommand::GetSettingsBatch {
+            target,
+            start_index: 0,
+        },
+    };
+    let mut request_bytes = request.encode();
+    assert_eq!(request_bytes[..7], [1, 42, 0x17, 3, 2, 4, 0]);
+    request_bytes[5] = 5;
+    assert_eq!(
+        ManagementRequest::decode(&request_bytes),
+        Err(ManagementProtocolError::InvalidArgument)
+    );
+
+    let batch = ManagementSettingsBatch::from_values(target, 0, |id| {
+        Some(match id {
+            SettingId::DestinationPlatform => 3,
+            SettingId::DestinationKeyboardLayout => 2,
+            SettingId::DestinationModifierPreset => 1,
+            SettingId::DestinationRemapFromUsage => 0xab,
+            SettingId::DestinationRemapToUsage => 0xcd,
+            SettingId::DestinationConsumerFromUsage => 0xbeef,
+            _ => 0,
+        })
+    })
+    .unwrap();
+    assert_eq!(batch.next_index(), Some(10));
+    let response = ManagementResponse {
+        request_id: 42,
+        result: ManagementResult::Ok,
+        payload: ManagementResponsePayload::SettingsBatch(batch),
+    };
+    let mut bytes = response.encode();
+    assert_eq!(
+        bytes[..12],
+        [1, 42, 0, 12, 15, 0x24, 0, 0x7b, 0xb5, 0xf9, 0xdd, 0x17]
+    );
+    assert_eq!(ManagementResponse::decode(&bytes), Ok(response));
+    bytes[6] = 19;
+    assert_eq!(
+        ManagementResponse::decode(&bytes),
+        Err(ManagementProtocolError::InvalidArgument)
+    );
+    bytes[6] = 0;
+    bytes[5] = 0x25;
+    assert_eq!(
+        ManagementResponse::decode(&bytes),
+        Err(ManagementProtocolError::InvalidArgument)
+    );
+}
+
+#[test]
+fn settings_batch_preserves_all_value_bits_without_growing_messages() {
+    use crate::settings::SETTING_DESCRIPTORS;
+
+    for target in [
+        SettingTarget::Global,
+        SettingTarget::Input(InputProfileId::new(8).unwrap()),
+        SettingTarget::Destination(OutputTarget::Wired),
+    ] {
+        let max_value = |id: SettingId| (1 << id.batch_bits()) - 1;
+        let mut next_index = Some(0);
+        let mut settings = Vec::new();
+        while let Some(start_index) = next_index {
+            let page =
+                ManagementSettingsBatch::from_values(target, start_index, |id| Some(max_value(id)))
+                    .unwrap();
+            settings.extend(page.settings().map(|item| (item.id, item.value)));
+            next_index = page.next_index();
+        }
+        let expected: Vec<_> = SETTING_DESCRIPTORS
+            .iter()
+            .filter(|descriptor| descriptor.scope == target.scope())
+            .map(|descriptor| {
+                let max = max_value(descriptor.id);
+                assert!((0..=max).contains(&descriptor.min));
+                assert!((0..=max).contains(&descriptor.max));
+                (descriptor.id, max)
+            })
+            .collect();
+        assert_eq!(settings, expected);
+    }
+    assert!(core::mem::size_of::<ManagementCommand>() <= 16);
+    assert!(core::mem::size_of::<ManagementResponse>() <= 32);
 }
 
 #[test]

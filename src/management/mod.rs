@@ -1,9 +1,11 @@
 mod codec;
 pub mod frame;
 mod session;
+mod settings_batch;
 mod types;
 
 pub use session::{ManagementClientSession, ManagementDestination, ManagementEvent};
+pub use settings_batch::ManagementSettingsBatch;
 pub use types::{
     MANAGEMENT_USB_NAME_CHUNK_LEN, ManagementCommand, ManagementDiagnostics,
     ManagementHistoryEvent, ManagementHostInfo, ManagementHostName, ManagementHostStatus,

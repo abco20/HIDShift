@@ -1,8 +1,9 @@
 use std::error::Error;
 
 use hidshift::{
-    ManagementCommand, ManagementResponsePayload, SETTING_DESCRIPTORS, SettingScope, SettingTarget,
-    setting_by_key,
+    HostId, MANAGEMENT_CAPABILITY_DUAL_S3_WIRED, ManagementCommand, ManagementResponsePayload,
+    ManagementSchema, ManagementSetting, OutputTarget, SETTING_DESCRIPTORS, SettingScope,
+    SettingTarget, setting_by_key,
 };
 
 use crate::transport::{ManagementTransport, ensure_ok, request};
@@ -195,15 +196,24 @@ pub(super) fn setting_command(
     })
 }
 
-pub(super) async fn connected_input_profiles(
+pub(super) async fn list_settings(
     transport: &mut ManagementTransport,
-) -> Result<Vec<hidshift::InputProfileId>, Box<dyn Error>> {
+) -> Result<(ManagementSchema, Vec<ManagementSetting>), Box<dyn Error>> {
+    let response = request(transport, ManagementCommand::GetSchema).await?;
+    ensure_ok(response)?;
+    let ManagementResponsePayload::Schema(schema) = response.payload else {
+        return Err("schema payload missing".into());
+    };
+    if !schema.matches_settings_schema() {
+        return Err("firmware settings schema does not match this CLI".into());
+    }
+
     let response = request(transport, ManagementCommand::GetStatus).await?;
     ensure_ok(response)?;
     let ManagementResponsePayload::Status(status) = response.payload else {
         return Err("status payload missing".into());
     };
-    let mut profiles = Vec::new();
+    let mut targets = vec![SettingTarget::Global];
     for index in 0..status.usb.device_count {
         let response = request(
             transport,
@@ -214,43 +224,50 @@ pub(super) async fn connected_input_profiles(
         )
         .await?;
         ensure_ok(response)?;
-        if let ManagementResponsePayload::UsbDevice(device) = response.payload
-            && !profiles.contains(&device.input_profile_id)
-        {
-            profiles.push(device.input_profile_id);
+        let ManagementResponsePayload::UsbDevice(device) = response.payload else {
+            return Err("USB device payload missing".into());
+        };
+        let target = SettingTarget::Input(device.input_profile_id);
+        if !targets.contains(&target) {
+            targets.push(target);
         }
     }
-    Ok(profiles)
-}
-
-pub(super) async fn setting_destination_targets(
-    transport: &mut ManagementTransport,
-) -> Result<Vec<SettingTarget>, Box<dyn Error>> {
-    let schema = request(transport, ManagementCommand::GetSchema).await?;
-    ensure_ok(schema)?;
-    let ManagementResponsePayload::Schema(schema) = schema.payload else {
-        return Err("schema payload missing".into());
-    };
-    let status = request(transport, ManagementCommand::GetStatus).await?;
-    ensure_ok(status)?;
-    let ManagementResponsePayload::Status(status) = status.payload else {
-        return Err("status payload missing".into());
-    };
-    let mut targets = Vec::new();
-    if schema.capabilities & hidshift::MANAGEMENT_CAPABILITY_DUAL_S3_WIRED != 0 {
-        targets.push(SettingTarget::Destination(hidshift::OutputTarget::Wired));
+    if schema.capabilities & MANAGEMENT_CAPABILITY_DUAL_S3_WIRED != 0 {
+        targets.push(SettingTarget::Destination(OutputTarget::Wired));
     }
     for (index, host) in status.hosts[..status.host_count.min(4) as usize]
         .iter()
         .enumerate()
     {
         if host.known {
-            targets.push(SettingTarget::Destination(hidshift::OutputTarget::Ble(
-                hidshift::HostId((index + 1) as u8),
-            )));
+            targets.push(SettingTarget::Destination(OutputTarget::Ble(HostId(
+                (index + 1) as u8,
+            ))));
         }
     }
-    Ok(targets)
+    let mut settings = Vec::new();
+    for target in targets {
+        let mut next_index = Some(0);
+        while let Some(start_index) = next_index {
+            let response = request(
+                transport,
+                ManagementCommand::GetSettingsBatch {
+                    target,
+                    start_index,
+                },
+            )
+            .await?;
+            ensure_ok(response)?;
+            let ManagementResponsePayload::SettingsBatch(page) = response.payload else {
+                return Err("settings batch payload missing".into());
+            };
+            settings.extend(page.settings());
+            next_index = page.next_index();
+        }
+    }
+    // Preserve the descriptor-major ordering of the CLI listing.
+    settings.sort_by_key(|setting| setting.id as u16);
+    Ok((schema, settings))
 }
 
 #[cfg(test)]

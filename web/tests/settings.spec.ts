@@ -2,13 +2,22 @@ import { expect, test } from "@playwright/test";
 
 test.use({ locale: "en-US" });
 
-test("settings load only for expanded profiles and paired edits can be undone", async ({ page }) => {
+test("settings load in batches for visible targets and paired edits can be undone", async ({ page }) => {
   await page.addInitScript(() => {
     const requests: number[][] = [];
     const values = new Map([
       ["1:1:9", 4],
       ["1:1:10", 5],
     ]);
+    // Schema order and packed widths, indexed by the target scope.
+    const batchFields = [
+      [[1, 8], [2, 1], [3, 1], [4, 16], [5, 8], [6, 8], [7, 8], [15, 8]],
+      [[8, 2], [9, 8], [10, 8], [11, 16], [12, 16], [13, 16], [14, 16], [16, 16],
+        [28, 8], [29, 8], [30, 8], [31, 8], [32, 8], [33, 8], [34, 16], [35, 16]],
+      [[17, 2], [18, 2], [19, 1], [20, 8], [21, 8], [22, 16], [23, 16],
+        [24, 16], [25, 16], [26, 16], [27, 16], [36, 8], [37, 8], [38, 8],
+        [39, 8], [40, 8], [41, 8], [42, 16], [43, 16]],
+    ];
     let deferred: (() => void) | undefined;
     let deferNextWrite = false;
     let rejectId: number | undefined;
@@ -45,9 +54,22 @@ test("settings load only for expanded profiles and paired edits can be undone", 
             response.set([3, 15, id, id + 1, 2, 1, 0, 1, 0, 4, 0, 4, id + 1], 3);
             response.set(new TextEncoder().encode(id === 0 ? "Keys" : "Pad2"), 16);
             break;
-          case 0x0b: // Management schema v1, 43 settings, hash 0xa724700e.
-            response.set([6, 8, 1, 0, 43, 16, 4, 0x0e, 0x70, 0x24, 0xa7], 3);
+          case 0x0b: // Management schema v1, 43 settings, hash 0x2ebdbfe9.
+            response.set([6, 8, 1, 0, 43, 16, 4, 0xe9, 0xbf, 0xbd, 0x2e], 3);
             break;
+          case 0x17: {
+            const [scope, target, start] = bytes.slice(4, 7);
+            response.set([12, 15, (scope << 4) | target, start], 3);
+            let bit = 0;
+            for (const [id, width] of batchFields[scope].slice(start)) {
+              if (bit + width > 104) break;
+              const value = values.get(`${scope}:${target}:${id}`) ?? 0;
+              for (let shift = 0; shift < width; shift++, bit++) {
+                response[7 + (bit >> 3)] |= ((value >> shift) & 1) << (bit % 8);
+              }
+            }
+            break;
+          }
           case 0x0c:
           case 0x0d: {
             const key = `${scope}:${target}:${id}`;
@@ -87,7 +109,7 @@ test("settings load only for expanded profiles and paired edits can be undone", 
   const callFirmware = (operation: "deferWrite" | "resolveWrite" | "rejectWrite", id?: number) =>
     page.evaluate(([name, value]) => (window as any).firmware[name](value), [operation, id] as const);
   const requests = () => page.evaluate(() => (window as any).firmware.requests as number[][]);
-  const settingReads = async () => (await requests()).filter((request) => request[2] === 0x0c);
+  const settingReads = async () => (await requests()).filter((request) => request[2] === 0x17);
   const navigate = (name: string) =>
     page.locator(".nav-button:visible").getByText(name, { exact: true }).click();
 
@@ -107,8 +129,7 @@ test("settings load only for expanded profiles and paired edits can be undone", 
   await expect(target).toHaveValue("5");
   await expect(group.getByRole("button", { name: "Delete" })).toHaveCount(1);
   const firstReads = await settingReads();
-  expect(firstReads.map((request) => request[4])).toEqual([8, 9, 10, 16, 28, 29, 30, 31, 32, 33]);
-  expect(firstReads.every((request) => request[6] === 1 && request[7] === 1)).toBe(true);
+  expect(firstReads.map((request) => request.slice(4, 7))).toEqual([[1, 1, 0], [1, 1, 8]]);
 
   await callFirmware("rejectWrite", 9);
   await callFirmware("deferWrite");
@@ -160,11 +181,17 @@ test("settings load only for expanded profiles and paired edits can be undone", 
   await expect(destinations.getByRole("combobox", { name: "Operating system" })).toBeVisible();
   await expect(destinations.getByRole("button", { name: "Delete" })).toHaveCount(0);
   const destinationReads = (await settingReads()).slice(firstReads.length);
-  expect(destinationReads).toHaveLength(19);
-  expect(destinationReads.every((request) => request[6] === 2 && request[7] === 1)).toBe(true);
+  expect(destinationReads.map((request) => request.slice(4, 7))).toEqual([[2, 1, 0], [2, 1, 10]]);
 
   await navigate("Home");
   await navigate("Destinations");
   await expect(destinations.getByRole("combobox", { name: "Operating system" })).toBeVisible();
   expect(await settingReads()).toEqual([...firstReads, ...destinationReads]);
+
+  await navigate("Settings");
+  await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Startup destination" })).toBeEnabled();
+  const globalReads = (await settingReads()).slice(firstReads.length + destinationReads.length);
+  expect(globalReads.map((request) => request.slice(4, 7))).toEqual([[0, 0, 0]]);
+  expect((await requests()).filter((request) => request[2] === 0x0c)).toHaveLength(0);
 });

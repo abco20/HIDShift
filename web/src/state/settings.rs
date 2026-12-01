@@ -115,28 +115,27 @@ impl AppState {
             return;
         }
         if self.page.get_untracked() == Page::Settings {
-            self.load_setting_target(SettingTarget::Global, 0, fresh);
+            self.load_setting_target(SettingTarget::Global, fresh);
             return;
         }
         for target in self.expanded.get_untracked() {
             if !self.visible_target(target) {
                 continue;
             }
-            let flags = if let SettingTarget::Input(profile) = target {
-                let devices = self.usb_devices.get_untracked();
-                devices
-                    .iter()
-                    .filter(|device| device.input_profile_id == profile)
-                    .fold(0, |flags, device| flags | device.flags)
-            } else {
-                0
-            };
-            self.load_setting_target(target, flags, fresh);
+            self.load_setting_target(target, fresh);
         }
     }
 
-    fn load_setting_target(&self, target: SettingTarget, flags: u8, fresh: bool) {
-        if (!fresh && untrack(|| self.setting_section(target, flags)) == SectionState::Loaded)
+    fn load_setting_target(&self, target: SettingTarget, fresh: bool) {
+        let loaded = || {
+            self.settings.with_untracked(|values| {
+                hidshift::SETTING_DESCRIPTORS
+                    .iter()
+                    .filter(|descriptor| descriptor.scope == target.scope())
+                    .all(|descriptor| find_setting(values, descriptor.id, target).is_some())
+            })
+        };
+        if (!fresh && loaded())
             || self
                 .setting_jobs
                 .with_untracked(|jobs| jobs.contains(&target))
@@ -149,9 +148,7 @@ impl AppState {
         let state = self.clone();
         let connection = self.client.connection_id();
         spawn_local(async move {
-            let result = state
-                .fetch_setting_target(connection, target, flags, fresh)
-                .await;
+            let result = state.fetch_setting_target(connection, target, fresh).await;
             if state.client.connection_id() == connection {
                 state
                     .setting_jobs
@@ -164,31 +161,22 @@ impl AppState {
         });
     }
 
-    // This is the per-target read boundary for the firmware batch-get command.
     async fn fetch_setting_target(
         &self,
         connection: u64,
         target: SettingTarget,
-        flags: u8,
         fresh: bool,
     ) -> Result<(), BrowserClientError> {
-        for descriptor in descriptors(target, flags) {
-            if !self.visible_target(target) {
-                break;
-            }
-            let id = descriptor.id;
-            if !fresh
-                && self
-                    .settings
-                    .with_untracked(|settings| find_setting(settings, id, target).is_some())
-            {
-                continue;
-            }
+        let mut next_index = Some(0);
+        while let Some(start_index) = next_index {
             let Some(response) = self
                 .client
                 .request_if(
                     connection,
-                    ManagementCommand::GetSetting { id, target },
+                    ManagementCommand::GetSettingsBatch {
+                        target,
+                        start_index,
+                    },
                     fresh,
                     || self.visible_target(target),
                 )
@@ -200,8 +188,22 @@ impl AppState {
                 break;
             }
             ensure_ok(response)?;
-            let value = setting_value(response.payload, id, target)?;
-            self.store_setting(SettingEdit { id, target, value });
+            let ManagementResponsePayload::SettingsBatch(page) = response.payload else {
+                return Err(missing_payload("settings batch"));
+            };
+            self.settings.update(|settings| {
+                for value in page.settings() {
+                    upsert_setting(
+                        settings,
+                        SettingEdit {
+                            id: value.id,
+                            target,
+                            value: value.value,
+                        },
+                    );
+                }
+            });
+            next_index = page.next_index();
         }
         Ok(())
     }
@@ -231,16 +233,8 @@ impl AppState {
         {
             return;
         }
-        self.settings.update(|settings| {
-            if let Some(entry) = settings
-                .iter_mut()
-                .find(|entry| edit.matches(entry.id, entry.target))
-            {
-                entry.value = edit.value;
-            } else {
-                settings.push(edit);
-            }
-        });
+        self.settings
+            .update(|settings| upsert_setting(settings, edit));
     }
 
     pub fn edit_settings(&self, edits: &[SettingEdit]) {
@@ -407,6 +401,17 @@ fn find_setting(settings: &[SettingEdit], id: SettingId, target: SettingTarget) 
         .iter()
         .find(|entry| entry.matches(id, target))
         .map(|entry| entry.value)
+}
+
+fn upsert_setting(settings: &mut Vec<SettingEdit>, edit: SettingEdit) {
+    if let Some(entry) = settings
+        .iter_mut()
+        .find(|entry| edit.matches(entry.id, entry.target))
+    {
+        entry.value = edit.value;
+    } else {
+        settings.push(edit);
+    }
 }
 
 fn setting_value(

@@ -1,8 +1,10 @@
-use super::{MANAGEMENT_HOST_NAME_LEN, ManagementClientSession};
+use super::{MANAGEMENT_HOST_NAME_LEN, ManagementClientSession, ManagementSettingsBatch};
 use crate::ids::HostId;
 use crate::input_profile::InputProfileId;
 use crate::output_target::{OutputTarget, OutputTargetAvailability, UsbPresentation};
-use crate::settings::{SettingId, SettingTarget};
+use crate::settings::{
+    SETTING_COUNT, SETTINGS_SCHEMA_HASH, SETTINGS_SCHEMA_VERSION, SettingId, SettingTarget,
+};
 use crate::storage::StorageHealth;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +39,10 @@ pub enum ManagementCommand {
     GetSetting {
         id: SettingId,
         target: SettingTarget,
+    },
+    GetSettingsBatch {
+        target: SettingTarget,
+        start_index: u8,
     },
     SetSetting {
         id: SettingId,
@@ -95,6 +101,7 @@ pub enum ManagementResponsePayload {
     History(ManagementHistoryEvent),
     Schema(ManagementSchema),
     Setting(ManagementSetting),
+    SettingsBatch(ManagementSettingsBatch),
     HostTiming(ManagementHostTiming),
     ClientSession(ManagementClientSession),
     OutputTargetStatus(ManagementOutputTargetStatus),
@@ -256,6 +263,14 @@ pub struct ManagementSchema {
     pub firmware_minor: u8,
     pub firmware_patch: u8,
     pub capabilities: u8,
+}
+
+impl ManagementSchema {
+    pub const fn matches_settings_schema(self) -> bool {
+        self.version == SETTINGS_SCHEMA_VERSION
+            && self.setting_count as usize == SETTING_COUNT
+            && self.hash == SETTINGS_SCHEMA_HASH
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

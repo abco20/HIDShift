@@ -307,6 +307,7 @@ mod tests {
                 usize::MAX,
             ),
             ("RuntimeInputMessage", size_of::<RuntimeInputMessage>(), 320),
+            ("ControlMessage", size_of::<crate::ControlMessage>(), 280),
             ("RealtimeInput", size_of::<RealtimeInput>(), 128),
             ("RuntimeCommand", size_of::<RuntimeCommand>(), 320),
             ("StorageTaskCommand", size_of::<StorageTaskCommand>(), 8),

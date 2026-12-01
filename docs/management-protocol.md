@@ -29,13 +29,13 @@ hardware E2E, and Device update requests.
 
 Clients subscribe before writing. Byte 0 is version 1, byte 1 is the client
 request ID, byte 2 is opcode/result, and subsequent bytes contain a length and
-typed payload. `src/management.rs` is the authoritative codec and rejects
+typed payload. `src/management/codec.rs` is the authoritative codec and rejects
 unknown versions, opcodes, types, lengths, setting IDs, and scopes.
 
 Supported command families are status, select, pairing start/cancel, forget,
 host info/name/timing, USB device chunks, diagnostics, history, schema, and
-setting get/set. Response payloads are explicitly tagged and never inferred
-from an opcode. Result codes distinguish invalid host, missing host, existing
+single and batch setting reads and setting writes. Response payloads carry
+explicit tags. Result codes distinguish invalid host, missing host, existing
 bond, invalid name, invalid setting, missing indexed item, and internal errors.
 USB device payloads include the input profile ID used as the target for
 input-scoped settings. Only connected USB devices are enumerated; profiles are
@@ -73,6 +73,15 @@ is active.
 compiled descriptors and verify the firmware schema version/count/hash before
 showing values. Wire IDs are stable numeric values; display labels and command
 keys are not used as persistent identifiers.
+
+For `GET_SETTINGS_BATCH` (opcode `0x17`), the three request payload bytes are
+scope, target ID, and zero-based index within that scope. The response has tag
+`0x0c` and a 15-byte payload with scope in the high nibble and target ID in the
+low nibble of byte 5, the echoed index in byte 6, and 13 packed value bytes. Use the
+matching schema's order and bit widths to read unsigned values least-significant
+bit first. A page contains every consecutive value that fits. Use the index of
+the first value that did not fit as the next cursor, and stop at the end of the
+scope.
 
 ## Input profiles and destination settings
 

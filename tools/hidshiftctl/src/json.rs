@@ -2,14 +2,12 @@ use std::error::Error;
 
 use hidshift::{
     HostId, ManagementCommand, ManagementOutputTarget, ManagementResponse,
-    ManagementResponsePayload, ManagementResult, MirrorCandidateId, SETTING_DESCRIPTORS,
-    SettingScope, SettingTarget, setting_by_key,
+    ManagementResponsePayload, ManagementResult, ManagementSetting, MirrorCandidateId,
+    SettingTarget, setting_by_key,
 };
 
 use crate::cli::{Arguments, CliCommand};
-use crate::settings::{
-    connected_input_profiles, setting_command, setting_destination_targets, unknown_setting_message,
-};
+use crate::settings::{list_settings, setting_command, unknown_setting_message};
 use crate::transport::{ManagementTransport, ensure_ok, request};
 
 pub(super) async fn run_json(arguments: Arguments) -> Result<(), Box<dyn Error>> {
@@ -177,33 +175,8 @@ async fn mirror_json(
 async fn settings_json(
     transport: &mut ManagementTransport,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
-    let mut settings = Vec::new();
-    let input_profiles = connected_input_profiles(transport).await?;
-    let destination_targets = setting_destination_targets(transport).await?;
-    for descriptor in SETTING_DESCRIPTORS {
-        let targets: Vec<_> = match descriptor.scope {
-            SettingScope::Global => vec![SettingTarget::Global],
-            SettingScope::Input => input_profiles
-                .iter()
-                .copied()
-                .map(SettingTarget::Input)
-                .collect(),
-            SettingScope::Destination => destination_targets.clone(),
-        };
-        for target in targets {
-            let response = request(
-                transport,
-                ManagementCommand::GetSetting {
-                    id: descriptor.id,
-                    target,
-                },
-            )
-            .await?;
-            ensure_ok(response)?;
-            settings.push(response_json(response));
-        }
-    }
-    Ok(serde_json::Value::Array(settings))
+    let (_, settings) = list_settings(transport).await?;
+    Ok(settings.into_iter().map(setting_json).collect())
 }
 
 fn response_json(response: ManagementResponse) -> serde_json::Value {
@@ -276,17 +249,10 @@ fn response_json(response: ManagementResponse) -> serde_json::Value {
             "settings_schema_hash": schema.hash,
             "capabilities": schema.capabilities,
         }),
-        ManagementResponsePayload::Setting(setting) => serde_json::json!({
-            "id": setting.id as u16,
-            "key": hidshift::setting_descriptor(setting.id).key,
-            "target": match setting.target {
-                SettingTarget::Global => serde_json::json!({"kind": "system"}),
-                SettingTarget::Input(profile) => serde_json::json!({"kind": "input", "id": profile.get()}),
-                SettingTarget::Destination(hidshift::OutputTarget::Wired) => serde_json::json!({"kind": "destination", "route": "wired"}),
-                SettingTarget::Destination(hidshift::OutputTarget::Ble(host)) => serde_json::json!({"kind": "destination", "route": "ble", "id": host.0}),
-            },
-            "value": setting.value,
-        }),
+        ManagementResponsePayload::Setting(setting) => setting_json(setting),
+        ManagementResponsePayload::SettingsBatch(page) => {
+            page.settings().map(setting_json).collect()
+        }
         ManagementResponsePayload::HostTiming(value) => serde_json::json!({
             "id": value.host_id.0,
             "last_connected_seconds": value.last_connected_seconds,
@@ -315,6 +281,20 @@ fn response_json(response: ManagementResponse) -> serde_json::Value {
             "active": value.active(),
         }),
     }
+}
+
+fn setting_json(setting: ManagementSetting) -> serde_json::Value {
+    serde_json::json!({
+        "id": setting.id as u16,
+        "key": hidshift::setting_descriptor(setting.id).key,
+        "target": match setting.target {
+            SettingTarget::Global => serde_json::json!({"kind": "system"}),
+            SettingTarget::Input(profile) => serde_json::json!({"kind": "input", "id": profile.get()}),
+            SettingTarget::Destination(hidshift::OutputTarget::Wired) => serde_json::json!({"kind": "destination", "route": "wired"}),
+            SettingTarget::Destination(hidshift::OutputTarget::Ble(host)) => serde_json::json!({"kind": "destination", "route": "ble", "id": host.0}),
+        },
+        "value": setting.value,
+    })
 }
 
 fn output_target_json(target: ManagementOutputTarget) -> serde_json::Value {

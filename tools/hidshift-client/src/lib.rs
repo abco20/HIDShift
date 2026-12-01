@@ -10,7 +10,7 @@ use hidshift::{
     MANAGEMENT_HID_RESPONSE_PACKET_LEN, MANAGEMENT_HID_RESPONSE_REPORT_ID, MANAGEMENT_REQUEST_LEN,
     MANAGEMENT_RESPONSE_LEN, ManagementCommand, ManagementEvent, ManagementOutputTarget,
     ManagementOutputTargetStatus, ManagementProtocolError, ManagementRequest, ManagementResponse,
-    ManagementStatus,
+    ManagementResponsePayload, ManagementResult, ManagementStatus,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -184,6 +184,20 @@ impl PendingRequest {
                 expected: self.request.request_id,
                 actual: response.request_id,
             });
+        }
+        if let ManagementCommand::GetSettingsBatch {
+            target,
+            start_index,
+        } = self.request.command
+            && response.result == ManagementResult::Ok
+            && !matches!(response.payload,
+                ManagementResponsePayload::SettingsBatch(page)
+                    if page.target() == target && page.start_index() == start_index
+            )
+        {
+            return Err(ClientError::Protocol(
+                ManagementProtocolError::InvalidArgument,
+            ));
         }
         Ok(response)
     }
@@ -401,7 +415,7 @@ mod tests {
     #[cfg(feature = "debug-serial")]
     use super::debug_serial::*;
     use super::*;
-    use hidshift::{HostId, ManagementResponsePayload, ManagementResult, ManagementStatus};
+    use hidshift::{ManagementSettingsBatch, SettingTarget};
 
     fn response(request_id: u8) -> [u8; MANAGEMENT_RESPONSE_LEN] {
         ManagementResponse {
@@ -467,6 +481,43 @@ mod tests {
         );
         assert!(client.is_pending());
         assert!(client.accept(&response(7)).is_ok());
+    }
+
+    #[test]
+    fn settings_batches_must_match_the_pending_target_and_cursor() {
+        let mut client = ManagementClient::new(7);
+        let target = SettingTarget::Global;
+        client
+            .begin(ManagementCommand::GetSettingsBatch {
+                target,
+                start_index: 0,
+            })
+            .unwrap();
+        for (page_target, start_index) in [
+            (SettingTarget::Destination(hidshift::OutputTarget::Wired), 0),
+            (target, 1),
+        ] {
+            let page = ManagementSettingsBatch::from_values(page_target, start_index, |_| Some(0))
+                .unwrap();
+            let response = ManagementResponse {
+                request_id: 7,
+                result: ManagementResult::Ok,
+                payload: ManagementResponsePayload::SettingsBatch(page),
+            };
+            assert_eq!(
+                client.accept(&response.encode()),
+                Err(ClientError::Protocol(
+                    ManagementProtocolError::InvalidArgument
+                ))
+            );
+            assert!(client.is_pending());
+        }
+        let response = ManagementResponse {
+            request_id: 7,
+            result: ManagementResult::InvalidSetting,
+            payload: ManagementResponsePayload::None,
+        };
+        assert_eq!(client.accept(&response.encode()), Ok(response));
     }
 
     #[test]

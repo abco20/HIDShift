@@ -353,6 +353,87 @@ fn management_generated_settings_validate_persist_and_restore() {
 }
 
 #[test]
+fn settings_batches_match_individual_reads_in_at_most_two_pages() {
+    let mut runtime = BridgeRuntime::<4, 1>::new(0);
+    let mut commands = heapless::Vec::<RuntimeCommand, 12>::new();
+    let profile = runtime
+        .input_profiles
+        .observe(InputIdentity::from_port_path(1, 2, &[1]), 0)
+        .unwrap();
+    runtime
+        .handle_event::<12, 12>(
+            BridgeEvent::HostConnected { host_id: HostId(2) },
+            &mut commands,
+        )
+        .unwrap();
+    // Flash can contain legacy values outside the writable settings range.
+    runtime.global_settings.log_level = 4;
+    runtime.wired_mapping.consumer_remaps[0].from.0 = u16::MAX;
+    let mut request = |command| {
+        runtime
+            .handle_input::<12, 12, 2>(management_request(command, 42), &mut commands)
+            .unwrap();
+        assert_eq!(commands.len(), 1);
+        let response = management_response(&commands);
+        ManagementResponse::decode(&response.encode()).unwrap()
+    };
+    for (target, page_count) in [
+        (SettingTarget::Global, 1),
+        (SettingTarget::Input(profile), 2),
+        (SettingTarget::Destination(OutputTarget::Wired), 2),
+        (SettingTarget::Destination(OutputTarget::Ble(HostId(2))), 2),
+    ] {
+        let mut descriptors = crate::SETTING_DESCRIPTORS
+            .iter()
+            .filter(|descriptor| descriptor.scope == target.scope());
+        let mut next_index = Some(0);
+        for _ in 0..page_count {
+            let start_index = next_index.unwrap();
+            let response = request(ManagementCommand::GetSettingsBatch {
+                target,
+                start_index,
+            });
+            assert_eq!(response.result, ManagementResult::Ok);
+            let ManagementResponsePayload::SettingsBatch(batch) = response.payload else {
+                panic!("expected settings batch");
+            };
+            assert_eq!(batch.target(), target);
+            assert_eq!(batch.start_index(), start_index);
+            for setting in batch.settings() {
+                assert_eq!(setting.id, descriptors.next().unwrap().id);
+                assert_eq!(
+                    request(ManagementCommand::GetSetting {
+                        id: setting.id,
+                        target
+                    })
+                    .payload,
+                    ManagementResponsePayload::Setting(setting)
+                );
+            }
+            next_index = batch.next_index();
+        }
+        assert_eq!(next_index, None);
+        assert_eq!(descriptors.next(), None);
+    }
+    for (target, start_index) in [
+        (SettingTarget::Global, 8),
+        (
+            SettingTarget::Input(crate::InputProfileId::new(8).unwrap()),
+            0,
+        ),
+        (SettingTarget::Destination(OutputTarget::Ble(HostId(1))), 0),
+        (SettingTarget::Destination(OutputTarget::Ble(HostId(0))), 0),
+    ] {
+        let response = request(ManagementCommand::GetSettingsBatch {
+            target,
+            start_index,
+        });
+        assert_eq!(response.result, ManagementResult::InvalidSetting);
+        assert_eq!(response.payload, ManagementResponsePayload::None);
+    }
+}
+
+#[test]
 fn management_reports_usb_product_name_diagnostics_and_history() {
     let mut runtime = BridgeRuntime::<4, 2>::new(0);
     let mut commands = heapless::Vec::<RuntimeCommand, 12>::new();

@@ -57,7 +57,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn input_queries_request_only_applicable_settings() {
+    fn input_controls_match_device_capabilities() {
         assert!(setting_matches_device(PhysicalKeyboardLayout, 0x02));
         assert!(!setting_matches_device(MouseSensitivityPercent, 0x02));
         assert!(setting_matches_device(MouseSensitivityPercent, 0x04));

@@ -120,7 +120,8 @@ pub use management::{
     ManagementHostStatus, ManagementHostTiming, ManagementMirrorCandidate, ManagementOutputTarget,
     ManagementOutputTargetStatus, ManagementProtocolError, ManagementRequest, ManagementResponse,
     ManagementResponsePayload, ManagementResult, ManagementSchema, ManagementSetting,
-    ManagementStatus, ManagementUsbDevice, ManagementUsbPresentationKind, ManagementUsbStatus,
+    ManagementSettingsBatch, ManagementStatus, ManagementUsbDevice, ManagementUsbPresentationKind,
+    ManagementUsbStatus,
 };
 pub use mirror::{
     CapturedMirrorProfile, MirrorCandidateError, MirrorCandidateMetadata, MirrorCandidateRegistry,

@@ -1,3 +1,4 @@
+use super::settings_batch::SETTINGS_BATCH_PAYLOAD_LEN;
 use super::{
     MANAGEMENT_HOST_NAME_LEN, MANAGEMENT_PROTOCOL_VERSION, MANAGEMENT_REQUEST_LEN,
     MANAGEMENT_RESPONSE_LEN, ManagementClientSession, ManagementCommand, ManagementDiagnostics,
@@ -5,7 +6,8 @@ use super::{
     ManagementHostTiming, ManagementMirrorCandidate, ManagementOutputTarget,
     ManagementOutputTargetStatus, ManagementProtocolError, ManagementRequest, ManagementResponse,
     ManagementResponsePayload, ManagementResult, ManagementSchema, ManagementSetting,
-    ManagementStatus, ManagementUsbDevice, ManagementUsbPresentationKind, ManagementUsbStatus,
+    ManagementSettingsBatch, ManagementStatus, ManagementUsbDevice, ManagementUsbPresentationKind,
+    ManagementUsbStatus,
 };
 use crate::ids::HostId;
 use crate::input_profile::InputProfileId;
@@ -35,6 +37,7 @@ const OP_SET_MIRROR_TARGET: u8 = 0x13;
 const OP_CLEAR_MIRROR_TARGET: u8 = 0x14;
 const OP_SET_WIRED_HOST_LINK: u8 = 0x15;
 const OP_ENTER_DEVICE_UPDATE_MODE: u8 = 0x16;
+const OP_GET_SETTINGS_BATCH: u8 = 0x17;
 
 const PAYLOAD_NONE: u8 = 0;
 const PAYLOAD_STATUS: u8 = 1;
@@ -48,6 +51,7 @@ const PAYLOAD_HOST_TIMING: u8 = 8;
 const PAYLOAD_CLIENT_SESSION: u8 = 11;
 const PAYLOAD_OUTPUT_TARGET_STATUS: u8 = 9;
 const PAYLOAD_MIRROR_CANDIDATE: u8 = 10;
+const PAYLOAD_SETTINGS_BATCH: u8 = 12;
 const STATUS_PAYLOAD_LEN: u8 = 11;
 const HOST_INFO_PAYLOAD_LEN: u8 = 15;
 const USB_DEVICE_PAYLOAD_LEN: u8 = 15;
@@ -116,6 +120,12 @@ impl ManagementRequest {
                     .ok_or(ManagementProtocolError::InvalidArgument)?,
                 target: decode_setting_target(*scope, *target)?,
             },
+            (OP_GET_SETTINGS_BATCH, [scope, target, start_index]) => {
+                ManagementCommand::GetSettingsBatch {
+                    target: decode_setting_target(*scope, *target)?,
+                    start_index: *start_index,
+                }
+            }
             (OP_SET_SETTING, [id_low, id_high, scope, target, value @ ..]) if value.len() == 4 => {
                 ManagementCommand::SetSetting {
                     id: SettingId::from_u16(u16::from_le_bytes([*id_low, *id_high]))
@@ -150,6 +160,7 @@ impl ManagementRequest {
                 | OP_GET_HISTORY
                 | OP_GET_SCHEMA
                 | OP_GET_SETTING
+                | OP_GET_SETTINGS_BATCH
                 | OP_SET_SETTING
                 | OP_GET_HOST_TIMING
                 | OP_GET_CLIENT_SESSION,
@@ -246,6 +257,15 @@ impl ManagementRequest {
                 bytes[3] = 4;
                 bytes[4..6].copy_from_slice(&(id as u16).to_le_bytes());
                 encode_setting_target(&mut bytes[6..8], target);
+            }
+            ManagementCommand::GetSettingsBatch {
+                target,
+                start_index,
+            } => {
+                bytes[2] = OP_GET_SETTINGS_BATCH;
+                bytes[3] = 3;
+                encode_setting_target(&mut bytes[4..6], target);
+                bytes[6] = start_index;
             }
             ManagementCommand::SetSetting { id, target, value } => {
                 bytes[2] = OP_SET_SETTING;
@@ -358,6 +378,15 @@ impl ManagementResponse {
                 bytes[5..7].copy_from_slice(&(setting.id as u16).to_le_bytes());
                 encode_setting_target(&mut bytes[7..9], setting.target);
                 bytes[9..13].copy_from_slice(&setting.value.to_le_bytes());
+            }
+            ManagementResponsePayload::SettingsBatch(batch) => {
+                bytes[3] = PAYLOAD_SETTINGS_BATCH;
+                bytes[4] = SETTINGS_BATCH_PAYLOAD_LEN;
+                let mut target = [0; 2];
+                encode_setting_target(&mut target, batch.target());
+                bytes[5] = (target[0] << 4) | target[1];
+                bytes[6] = batch.start_index();
+                bytes[7..].copy_from_slice(&batch.values);
             }
             ManagementResponsePayload::HostTiming(timing) => {
                 bytes[3] = PAYLOAD_HOST_TIMING;
@@ -516,6 +545,19 @@ impl ManagementResponse {
                     target: decode_setting_target(bytes[7], bytes[8])?,
                     value: i32::from_le_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]),
                 })
+            }
+            (PAYLOAD_SETTINGS_BATCH, SETTINGS_BATCH_PAYLOAD_LEN) => {
+                let target = decode_setting_target(bytes[5] >> 4, bytes[5] & 0x0f)?;
+                ManagementResponsePayload::SettingsBatch(
+                    ManagementSettingsBatch::from_bytes(
+                        target,
+                        bytes[6],
+                        bytes[7..]
+                            .try_into()
+                            .map_err(|_| ManagementProtocolError::InvalidLength)?,
+                    )
+                    .ok_or(ManagementProtocolError::InvalidArgument)?,
+                )
             }
             (PAYLOAD_HOST_TIMING, HOST_TIMING_PAYLOAD_LEN) => {
                 ManagementResponsePayload::HostTiming(ManagementHostTiming {

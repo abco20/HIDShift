@@ -7,7 +7,7 @@ use crate::management::{
     ManagementCommand, ManagementDestination, ManagementHostInfo, ManagementHostName,
     ManagementHostStatus, ManagementHostTiming, ManagementRequest, ManagementResponse,
     ManagementResponsePayload, ManagementResult, ManagementSchema, ManagementSetting,
-    ManagementStatus, ManagementUsbDevice, ManagementUsbStatus,
+    ManagementSettingsBatch, ManagementStatus, ManagementUsbDevice, ManagementUsbStatus,
 };
 use crate::management::{
     ManagementMirrorCandidate, ManagementOutputTarget, ManagementOutputTargetStatus,
@@ -16,8 +16,8 @@ use crate::management::{
 use crate::output_target::OutputTarget;
 use crate::output_target::{MirrorCandidateId, StoredMirrorTarget};
 use crate::settings::{
-    SETTING_COUNT, SETTINGS_SCHEMA_HASH, SETTINGS_SCHEMA_VERSION, SettingId, SettingScope,
-    SettingTarget, destination_setting_value, setting_descriptor, validate_setting_value,
+    SETTING_COUNT, SETTINGS_SCHEMA_HASH, SETTINGS_SCHEMA_VERSION, SettingId, SettingTarget,
+    destination_setting_value, validate_setting_value,
 };
 use crate::storage::{FixedName, StoragePersistPriority};
 
@@ -35,12 +35,12 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
         commands.clear();
-        let result = self.execute_management_command::<COMMANDS, ACTIONS>(
+        let (result, payload) = self.execute_management_command::<COMMANDS, ACTIONS>(
+            destination,
             request.command,
             now_ms,
             commands,
         )?;
-        let payload = self.management_response_payload(destination, request.command, result);
         push_command(
             commands,
             RuntimeCommand::ManagementResponse {
@@ -56,10 +56,11 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
 
     fn execute_management_command<const COMMANDS: usize, const ACTIONS: usize>(
         &mut self,
+        destination: ManagementDestination,
         command: ManagementCommand,
         now_ms: u64,
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
-    ) -> Result<ManagementResult, RuntimeError> {
+    ) -> Result<(ManagementResult, ManagementResponsePayload), RuntimeError> {
         let result = if management_command_requires_storage(&command)
             && !self.storage_health.allows_persistent_mutation()
         {
@@ -182,6 +183,25 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                         ManagementResult::InvalidSetting
                     }
                 }
+                ManagementCommand::GetSettingsBatch {
+                    target,
+                    start_index,
+                } => {
+                    return Ok(
+                        match ManagementSettingsBatch::from_values(target, start_index, |id| {
+                            self.setting_value(id, target)
+                        }) {
+                            Some(batch) => (
+                                ManagementResult::Ok,
+                                ManagementResponsePayload::SettingsBatch(batch),
+                            ),
+                            None => (
+                                ManagementResult::InvalidSetting,
+                                ManagementResponsePayload::None,
+                            ),
+                        },
+                    );
+                }
                 ManagementCommand::SetSetting { id, target, value } => {
                     let changed = self.setting_value(id, target) != Some(value);
                     if self.set_setting(id, target, value) {
@@ -286,7 +306,10 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 }
             }
         };
-        Ok(result)
+        Ok((
+            result,
+            self.management_response_payload(destination, command, result),
+        ))
     }
 
     fn management_response_payload(
@@ -555,16 +578,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     }
 
     pub(super) fn setting_value(&self, id: SettingId, target: SettingTarget) -> Option<i32> {
-        let descriptor = setting_descriptor(id);
-        if descriptor.scope
-            != match target {
-                SettingTarget::Global => SettingScope::Global,
-                SettingTarget::Input(_) => SettingScope::Input,
-                SettingTarget::Destination(_) => SettingScope::Destination,
-            }
-        {
-            return None;
-        }
         Some(match (id, target) {
             (SettingId::BootTarget, SettingTarget::Global) => {
                 self.global_settings.boot_target as i32

@@ -3,13 +3,11 @@ use std::io::{self, Write};
 
 use hidshift::{
     HostId, ManagementCommand, ManagementHostStatus, ManagementOutputTarget, ManagementResponse,
-    ManagementResponsePayload, ManagementResult, MirrorCandidateId, SETTING_DESCRIPTORS,
+    ManagementResponsePayload, ManagementResult, ManagementSetting, MirrorCandidateId,
     SettingScope, SettingTarget, setting_by_key,
 };
 
-use crate::settings::{
-    choice_cli_name, connected_input_profiles, setting_destination_targets, unknown_setting_message,
-};
+use crate::settings::{choice_cli_name, list_settings, unknown_setting_message};
 use crate::transport::{ManagementTransport, ensure_ok, request};
 
 pub(super) fn write_stdout_line(arguments: std::fmt::Arguments<'_>) {
@@ -137,16 +135,8 @@ pub(super) fn print_response(response: ManagementResponse) {
             schema.usb_capacity,
             schema.hash
         ),
-        ManagementResponsePayload::Setting(setting) => {
-            let descriptor = hidshift::setting_descriptor(setting.id);
-            println!(
-                "{:<20} {}  ({}, {})",
-                descriptor.label,
-                display_setting_value(descriptor, setting.value),
-                descriptor.key,
-                display_target(setting.target)
-            );
-        }
+        ManagementResponsePayload::Setting(setting) => print_setting(setting),
+        ManagementResponsePayload::SettingsBatch(page) => page.settings().for_each(print_setting),
         ManagementResponsePayload::HostTiming(timing) => println!(
             "slot {}: last connected +{}s, last disconnected +{}s, reason=0x{:02x}",
             timing.host_id.0,
@@ -338,66 +328,24 @@ pub(super) async fn print_history(
 pub(super) async fn print_settings(
     transport: &mut ManagementTransport,
 ) -> Result<(), Box<dyn Error>> {
-    let schema = request(transport, ManagementCommand::GetSchema).await?;
-    ensure_ok(schema)?;
-    let ManagementResponsePayload::Schema(schema_info) = schema.payload else {
-        return Err("schema payload missing".into());
-    };
-    if schema_info.version != hidshift::SETTINGS_SCHEMA_VERSION
-        || schema_info.setting_count as usize != hidshift::SETTING_COUNT
-        || schema_info.hash != hidshift::SETTINGS_SCHEMA_HASH
-    {
-        return Err("firmware settings schema does not match this CLI".into());
-    }
+    let (schema, settings) = list_settings(transport).await?;
     println!(
         "HIDShift settings (firmware {}.{}.{})",
-        schema_info.firmware_major, schema_info.firmware_minor, schema_info.firmware_patch
+        schema.firmware_major, schema.firmware_minor, schema.firmware_patch
     );
-    let input_profiles = connected_input_profiles(transport).await?;
-    let destination_targets = setting_destination_targets(transport).await?;
-    for descriptor in SETTING_DESCRIPTORS {
-        match descriptor.scope {
-            SettingScope::Global => print_response(
-                request(
-                    transport,
-                    ManagementCommand::GetSetting {
-                        id: descriptor.id,
-                        target: SettingTarget::Global,
-                    },
-                )
-                .await?,
-            ),
-            SettingScope::Input => {
-                for profile in input_profiles.iter().copied() {
-                    print_response(
-                        request(
-                            transport,
-                            ManagementCommand::GetSetting {
-                                id: descriptor.id,
-                                target: SettingTarget::Input(profile),
-                            },
-                        )
-                        .await?,
-                    );
-                }
-            }
-            SettingScope::Destination => {
-                for target in destination_targets.iter().copied() {
-                    print_response(
-                        request(
-                            transport,
-                            ManagementCommand::GetSetting {
-                                id: descriptor.id,
-                                target,
-                            },
-                        )
-                        .await?,
-                    );
-                }
-            }
-        }
-    }
+    settings.into_iter().for_each(print_setting);
     Ok(())
+}
+
+fn print_setting(setting: ManagementSetting) {
+    let descriptor = hidshift::setting_descriptor(setting.id);
+    println!(
+        "{:<20} {}  ({}, {})",
+        descriptor.label,
+        display_setting_value(descriptor, setting.value),
+        descriptor.key,
+        display_target(setting.target)
+    );
 }
 
 pub(super) fn print_setting_description(key: &str) -> Result<(), Box<dyn Error>> {
