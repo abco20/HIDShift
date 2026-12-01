@@ -215,7 +215,9 @@ impl AppState {
                 disconnect_state.connection.set(String::new());
                 disconnect_state.message.set(reason);
                 disconnect_state.is_error.set(true);
-                disconnect_state.busy.set(false);
+                // Leave `busy` to the running task: detaching fails its pending
+                // request at once, and `finish` clears `busy`. Clearing it here
+                // let a reconnect start while the old task was still sending.
             });
             let transport = if bluetooth {
                 BrowserTransport::connect_bluetooth(on_bytes, on_disconnect, on_event).await

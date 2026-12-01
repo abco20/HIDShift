@@ -61,6 +61,13 @@ impl Connection {
 
 type Reply = oneshot::Sender<Result<ManagementResponse, String>>;
 
+/// Fails every queued request; callers hold their replies until answered.
+fn reject_requests(queued: &mut VecDeque<(ManagementCommand, Reply)>, error: &str) {
+    for (_, reply) in queued.drain(..) {
+        let _ = reply.send(Err(error.into()));
+    }
+}
+
 pub struct CompanionActor {
     app: tauri::AppHandle,
     notifier: DesktopNotifier,
@@ -606,7 +613,10 @@ impl CompanionActor {
             }
 
             let Some(Connection::Bluetooth(connection)) = self.connection.as_ref() else {
+                // Reject everything: a request left queued here blocks
+                // `promote_usb`, so the actor could never reconnect.
                 let _ = reply.send(Err("disconnected".into()));
+                reject_requests(&mut self.queued, "disconnected");
                 return;
             };
             match self.client.begin(command) {
@@ -834,9 +844,7 @@ impl CompanionActor {
         if let Some(reply) = self.current_reply.take() {
             let _ = reply.send(Err("disconnected".into()));
         }
-        while let Some((_, reply)) = self.queued.pop_front() {
-            let _ = reply.send(Err("disconnected".into()));
-        }
+        reject_requests(&mut self.queued, "disconnected");
         self.reconnect_requested |= was_connected;
         self.status = None;
         self.output_status = None;
@@ -903,6 +911,27 @@ mod tests {
             payload: ManagementResponsePayload::Status(ManagementStatus::empty(4)),
         }
         .encode()
+    }
+
+    #[test]
+    fn rejecting_pending_requests_answers_every_queued_reply() {
+        // Internal commands queued while disconnected used to stay behind
+        // after the first one was rejected, which blocked USB reconnection
+        // and left later UI requests waiting forever.
+        let mut queued = VecDeque::new();
+        let mut receivers = Vec::new();
+        for command in [ManagementCommand::GetStatus, ManagementCommand::GetSchema] {
+            let (reply, receiver) = oneshot::channel();
+            queued.push_back((command, reply));
+            receivers.push(receiver);
+        }
+
+        reject_requests(&mut queued, "disconnected");
+
+        assert!(queued.is_empty());
+        for mut receiver in receivers {
+            assert_eq!(receiver.try_recv().unwrap(), Err("disconnected".into()));
+        }
     }
 
     #[test]
