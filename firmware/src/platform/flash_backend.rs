@@ -1,6 +1,9 @@
 use esp_bootloader_esp_idf::partitions::{
     DataPartitionSubType, PARTITION_TABLE_MAX_LEN, PartitionType, read_partition_table,
 };
+use esp_hal::peripherals::CPU_CTRL;
+use esp_hal::system::{Cpu, CpuControl};
+use esp_hal::xtensa_lx::interrupt;
 use esp_storage::FlashStorage;
 use hidshift::storage::{
     NorFlashStorageBackend, STORAGE_PARTITION_REQUIRED_LEN, StorageFlashLayout, StorageHealth,
@@ -26,7 +29,7 @@ impl FirmwareStorageBackend {
 
     pub fn factory_reset(&mut self) -> Result<(), StorageError> {
         match self {
-            Self::Flash(backend) => backend.erase_all(),
+            Self::Flash(backend) => with_flash_access(|| backend.erase_all()),
             Self::Volatile(backend) => {
                 backend.clear();
                 Ok(())
@@ -50,11 +53,28 @@ impl StorageSlotBackend for FirmwareStorageBackend {
         image: [u8; STORAGE_IMAGE_LEN],
     ) -> Result<(), StorageError> {
         match self {
-            Self::Flash(backend) => backend.write_slot(index, image),
+            Self::Flash(backend) => with_flash_access(|| backend.write_slot(index, image)),
             Self::Volatile(backend) => backend.write_slot(index, image),
             Self::Unavailable(_) => Err(StorageError::Unavailable),
         }
     }
+}
+
+fn with_flash_access<T>(operation: impl FnOnce() -> T) -> T {
+    critical_section::with(|_| {
+        // Acquire the shared lock before parking AppCpu so it cannot hold the lock
+        // while parked. Mask all local interrupt sources, including those above
+        // the critical section's interrupt level, while the ROM can disable cache.
+        interrupt::free(|| {
+            // SAFETY: This runs on ProCpu once AppCpu has acknowledged the runtime
+            // barrier. Startup is the only other user of the CPU control registers.
+            let mut cpu_control = CpuControl::new(unsafe { CPU_CTRL::steal() });
+            unsafe { cpu_control.park_core(Cpu::AppCpu) };
+            let result = operation();
+            cpu_control.unpark_core(Cpu::AppCpu);
+            result
+        })
+    })
 }
 
 pub fn new_storage_backend(flash: esp_hal::peripherals::FLASH<'static>) -> FirmwareStorageBackend {
@@ -62,7 +82,8 @@ pub fn new_storage_backend(flash: esp_hal::peripherals::FLASH<'static>) -> Firmw
         log::info!("firmware: Mirror E2E uses volatile Host settings storage");
         return FirmwareStorageBackend::Volatile(InMemoryStorageBackend::new());
     }
-    match new_flash_storage_backend(flash) {
+    // BLE startup waits for the restore, and AppCpu starts after BLE is ready.
+    match interrupt::free(|| new_flash_storage_backend(flash)) {
         Ok(backend) => {
             log::info!(
                 "firmware: storage backend flash partition={}",
@@ -83,7 +104,9 @@ pub fn new_storage_backend(flash: esp_hal::peripherals::FLASH<'static>) -> Firmw
 fn new_flash_storage_backend(
     flash: esp_hal::peripherals::FLASH<'static>,
 ) -> Result<NorFlashStorageBackend<FlashStorage<'static>>, FirmwareStorageInitError> {
-    let mut flash = FlashStorage::new(flash).multicore_auto_park();
+    // SAFETY: Boot reads happen before AppCpu starts. All later flash accesses,
+    // including write verification reads, run while with_flash_access parks AppCpu.
+    let mut flash = unsafe { FlashStorage::new(flash).multicore_ignore() };
     let mut partition_table = [0u8; PARTITION_TABLE_MAX_LEN];
     let table = read_partition_table(&mut flash, &mut partition_table)
         .map_err(|_| FirmwareStorageInitError::PartitionTable)?;

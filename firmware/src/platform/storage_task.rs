@@ -171,7 +171,6 @@ pub async fn storage_command_task(
                 // barrier snapshot already includes any queued publication.
                 critical_section::with(|cs| *PERSIST_SLOT.borrow_ref_mut(cs) = None);
                 persistence.stage_quiesce_snapshot(state, Instant::now().as_millis());
-                disable_ble_interrupts_for_flash_write();
                 let persisted = persist_due_storage_snapshot(&mut persistence, &mut backend);
                 let next_health = persistence.effective_health(backend_health);
                 let health_change = if next_health != reported_storage_health {
@@ -206,7 +205,6 @@ async fn reset_storage(
 ) {
     log::warn!("firmware: factory reset requested; quiescing BLE");
     let _ = quiesce_ble_for_flash_write(ble_quiesce_request, ble_quiesce_ready).await;
-    disable_ble_interrupts_for_flash_write();
     let result = backend.factory_reset();
     match result {
         Ok(()) => {
@@ -288,18 +286,6 @@ async fn complete_quiesced_persist(
                     .await
             }
         }
-    }
-}
-
-fn disable_ble_interrupts_for_flash_write() {
-    log::info!("firmware: storage_command disabling cache-unsafe interrupts for flash write");
-    // The flash backend parks AppCpu, which owns USB and UART1. The BLE
-    // controller re-enables its interrupts after `ble_quiesce_done`.
-    // SAFETY: The BLE task has yielded controller ownership before the write.
-    unsafe {
-        let bt = esp_hal::peripherals::BT::steal();
-        bt.disable_rwble_interrupt_on_all_cores();
-        bt.disable_bb_interrupt_on_all_cores();
     }
 }
 

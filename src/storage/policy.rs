@@ -132,24 +132,34 @@ impl StoragePersistence {
     }
 
     pub fn stage(&mut self, state: StorageState, priority: StoragePersistPriority, now_ms: u64) {
-        let is_new_snapshot = self
-            .pending_state
-            .as_ref()
-            .is_none_or(|pending| pending.generation != state.generation);
-        if is_new_snapshot {
+        if self.retry_suspended
+            && self
+                .pending_state
+                .as_ref()
+                .is_none_or(|pending| pending.generation != state.generation)
+        {
             self.consecutive_failures = 0;
             self.retry_suspended = false;
         }
-        let merged_priority = self
-            .pending_priority
-            .map(|current| current.max(priority))
-            .unwrap_or(priority);
-        let new_deadline = now_ms.saturating_add(self.delay_for(merged_priority));
-
+        let previous_priority = self.pending_priority;
+        let merged_priority = previous_priority.map_or(priority, |current| current.max(priority));
         self.pending_state = Some(state);
         self.pending_priority = Some(merged_priority);
+        // A newer snapshot coalesces into the retry already scheduled for the flash.
+        if self.consecutive_failures != 0 {
+            if priority == StoragePersistPriority::Critical && previous_priority != Some(priority) {
+                // An overdue noncritical retry must still give this bond its BLE grace period.
+                self.deadline_ms = self.deadline_ms.map(|deadline| deadline.max(now_ms));
+            }
+            return;
+        }
+
+        let new_deadline = now_ms.saturating_add(self.delay_for(merged_priority));
         self.deadline_ms = Some(match self.deadline_ms {
-            Some(current_deadline) if merged_priority != priority => {
+            Some(current_deadline)
+                if previous_priority == Some(StoragePersistPriority::Critical)
+                    || merged_priority != priority =>
+            {
                 current_deadline.min(new_deadline)
             }
             _ => new_deadline,
@@ -165,7 +175,11 @@ impl StoragePersistence {
             self.pending_state = Some(state);
             return;
         }
-        self.stage(state, StoragePersistPriority::Critical, now_ms);
+        self.pending_state = Some(state);
+        self.pending_priority = Some(StoragePersistPriority::Critical);
+        if self.consecutive_failures == 0 {
+            self.deadline_ms = Some(now_ms);
+        }
     }
 
     pub fn is_pending(&self) -> bool {
@@ -465,6 +479,100 @@ mod tests {
             persistence.effective_health(StorageHealth::Persistent),
             StorageHealth::Persistent
         );
+    }
+
+    #[test]
+    fn critical_restage_keeps_the_first_force_quiesce_deadline() {
+        let mut persistence = StoragePersistence::new(100, 1_000);
+        let policy = StorageTaskPolicy {
+            active_ble_retry_ms: 1_000,
+            critical_force_quiesce_ms: 5_000,
+        };
+        persistence.stage(StorageState::new(1), StoragePersistPriority::Critical, 0);
+        persistence.stage(
+            StorageState::new(2),
+            StoragePersistPriority::Critical,
+            4_999,
+        );
+
+        assert_eq!(
+            policy.evaluate(&persistence, 5_000, 1),
+            StorageTaskAction::QuiesceAndPersist { forced: true }
+        );
+    }
+
+    #[test]
+    fn first_critical_snapshot_gets_a_full_ble_grace_period() {
+        let mut persistence = StoragePersistence::new(100, 1_000);
+        let policy = StorageTaskPolicy {
+            active_ble_retry_ms: 1_000,
+            critical_force_quiesce_ms: 5_000,
+        };
+        persistence.stage(StorageState::new(1), StoragePersistPriority::Lazy, 0);
+        persistence.stage(
+            StorageState::new(2),
+            StoragePersistPriority::Critical,
+            6_000,
+        );
+
+        assert_eq!(
+            policy.evaluate(&persistence, 6_000, 1),
+            StorageTaskAction::DeferForActiveBle { delay_ms: 1_000 }
+        );
+        assert_eq!(
+            policy.evaluate(&persistence, 11_000, 1),
+            StorageTaskAction::QuiesceAndPersist { forced: true }
+        );
+    }
+
+    #[test]
+    fn overdue_noncritical_retry_does_not_force_a_new_critical_snapshot_immediately() {
+        let mut backend = AlwaysFailBackend::new();
+        let mut persistence = StoragePersistence::new(100, 1_000);
+        let policy = StorageTaskPolicy {
+            active_ble_retry_ms: 1_000,
+            critical_force_quiesce_ms: 5_000,
+        };
+        persistence.stage(StorageState::new(1), StoragePersistPriority::Normal, 0);
+        assert_eq!(
+            persistence.persist_due(&mut backend, 100),
+            Err(StorageError::FlashWrite)
+        );
+        persistence.stage(
+            StorageState::new(2),
+            StoragePersistPriority::Critical,
+            7_000,
+        );
+
+        assert_eq!(
+            policy.evaluate(&persistence, 7_000, 1),
+            StorageTaskAction::DeferForActiveBle { delay_ms: 1_000 }
+        );
+        assert_eq!(persistence.consecutive_failures(), 1);
+    }
+
+    #[test]
+    fn newer_pairing_snapshots_keep_flash_failure_backoff() {
+        let mut backend = AlwaysFailBackend::new();
+        let mut persistence = StoragePersistence::new(100, 1_000);
+        persistence.stage(StorageState::new(1), StoragePersistPriority::Critical, 0);
+        assert_eq!(
+            persistence.persist_due(&mut backend, 0),
+            Err(StorageError::FlashWrite)
+        );
+
+        persistence.stage(StorageState::new(2), StoragePersistPriority::Normal, 100);
+        persistence.stage(StorageState::new(2), StoragePersistPriority::Critical, 200);
+        assert_eq!(persistence.persist_due(&mut backend, 999), Ok(None));
+        assert_eq!(persistence.consecutive_failures(), 1);
+
+        persistence.stage_quiesce_snapshot(StorageState::new(3), 1_000);
+        assert_eq!(
+            persistence.persist_due(&mut backend, 1_000),
+            Err(StorageError::FlashWrite)
+        );
+        assert_eq!(persistence.consecutive_failures(), 2);
+        assert_eq!(persistence.remaining_ms(1_000), Some(2_000));
     }
 
     #[test]

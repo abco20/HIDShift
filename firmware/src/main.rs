@@ -415,6 +415,7 @@ async fn watchdog_task(mut watchdog: Wdt<esp_hal::peripherals::TIMG0<'static>>) 
     const WATCHDOG_TIMEOUT_SECONDS: u64 = 5;
     const HEARTBEAT_SAMPLE_SECONDS: u64 = 1;
     const ALLOWED_MISSED_INTERVALS: u8 = 2;
+    const MAX_QUIESCED_INTERVALS: u8 = 31;
 
     watchdog.set_timeout(
         MwdtStage::Stage0,
@@ -439,9 +440,10 @@ async fn watchdog_task(mut watchdog: Wdt<esp_hal::peripherals::TIMG0<'static>>) 
 
     loop {
         embassy_time::Timer::after_secs(HEARTBEAT_SAMPLE_SECONDS).await;
+        // Resume publishes runtime progress before clearing the quiesce flag.
+        let quiesced = RUNTIME_QUIESCED.load(Ordering::Acquire);
         let heartbeat = RUNTIME_HEARTBEAT.load(Ordering::Relaxed);
         let ble_executor_heartbeat = BLE_EXECUTOR_HEARTBEAT.load(Ordering::Relaxed);
-        let quiesced = RUNTIME_QUIESCED.load(Ordering::Acquire);
         if quiesced {
             quiesced_intervals = quiesced_intervals.saturating_add(1);
         } else {
@@ -449,7 +451,7 @@ async fn watchdog_task(mut watchdog: Wdt<esp_hal::peripherals::TIMG0<'static>>) 
         }
         let task_heartbeats_healthy = heartbeat_group
             .should_feed_watchdog([heartbeat, ble_executor_heartbeat], [!quiesced, true]);
-        let healthy = task_heartbeats_healthy && (!quiesced || quiesced_intervals <= 31);
+        let healthy = task_heartbeats_healthy && quiesced_intervals <= MAX_QUIESCED_INTERVALS;
         if healthy {
             watchdog.feed();
             minimum_heap_free = minimum_heap_free.min(esp_alloc::HEAP.free());
@@ -464,9 +466,10 @@ async fn watchdog_task(mut watchdog: Wdt<esp_hal::peripherals::TIMG0<'static>>) 
             }
         } else {
             log::error!(
-                "firmware: task heartbeat stalled runtime={} ble_executor={}; watchdog reset pending",
+                "firmware: task heartbeat stalled runtime={} ble_executor={} quiesced_intervals={}; watchdog reset pending",
                 heartbeat,
-                ble_executor_heartbeat
+                ble_executor_heartbeat,
+                quiesced_intervals
             );
             core::future::pending::<()>().await;
         }
