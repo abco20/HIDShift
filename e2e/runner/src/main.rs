@@ -32,6 +32,8 @@ use metrics::{
 const DUT_BAUD_RATE: u32 = 115_200;
 const PROBE_BAUD_RATE: u32 = 115_200;
 const DUT_CHIP: &str = "esp32s3";
+/// Matches the production flash tasks in `mise.toml`; QIO does not boot on the DUT.
+const DUT_FLASH_SETTINGS: [&str; 4] = ["--flash-mode", "dio", "--flash-freq", "80mhz"];
 const DUT_MAC: &str = "68:ee:8f:63:94:a0";
 const S3_PROBE_MAC: &str = "e0:72:a1:e8:b0:98";
 
@@ -584,6 +586,7 @@ fn build_and_flash(repo: &Path, dut: &Path, probe: &Path, probe_chip: ProbeChip)
         Command::new("espflash")
             .args(["flash", "--chip", DUT_CHIP, "--port"])
             .arg(dut)
+            .args(DUT_FLASH_SETTINGS)
             .args([
                 "--partition-table",
                 "partitions/bridge.csv",
@@ -2195,6 +2198,19 @@ fn drain_for(receiver: &Receiver<SerialLine>, duration: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dut_flash_settings_match_production_flash_tasks() {
+        let tasks = include_str!("../../../mise.toml");
+        let settings = DUT_FLASH_SETTINGS.join(" ");
+        for task in ["[tasks.\"firmware:flash\"]", "[tasks.\"firmware:flash-dual\"]"] {
+            let body = tasks
+                .split_once(task)
+                .and_then(|(_, rest)| rest.split("[tasks.").next())
+                .unwrap();
+            assert!(body.contains(&settings), "{task} does not use {settings}");
+        }
+    }
 
     struct PairingRetryHarness {
         responses: Mutex<std::collections::VecDeque<ManagementResponse>>,
