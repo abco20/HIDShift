@@ -5,7 +5,7 @@ use futures_channel::oneshot;
 use futures_util::future::{Either, select};
 use gloo_timers::future::TimeoutFuture;
 use hidshift::{ManagementCommand, ManagementResponse};
-use hidshift_client::ManagementClient;
+use hidshift_client::{ManagementClient, PendingRequest};
 
 use crate::transport::BrowserTransport;
 
@@ -78,38 +78,67 @@ impl BrowserClient {
         command: ManagementCommand,
         timeout_ms: u32,
     ) -> Result<ManagementResponse, BrowserClientError> {
-        if self.response_sender.borrow().is_some() {
-            return Err(BrowserClientError::Busy);
-        }
+        let (mut exchange, request) = self.begin_exchange(command)?;
         let transport = self
             .transport
             .borrow()
             .clone()
             .ok_or(BrowserClientError::Disconnected)?;
-        let pending = self
+        // The Companion IPC write only returns after the response, so the
+        // timeout has to cover the write as well as the notification wait.
+        let response = async {
+            transport
+                .write(request)
+                .await
+                .map_err(BrowserClientError::Transport)?;
+            (&mut exchange.receiver)
+                .await
+                .map_err(|_| BrowserClientError::Disconnected)?
+        };
+        match select(Box::pin(response), TimeoutFuture::new(timeout_ms)).await {
+            Either::Left((result, _)) => result,
+            Either::Right(((), _)) => Err(BrowserClientError::Timeout),
+        }
+    }
+
+    fn begin_exchange(
+        &self,
+        command: ManagementCommand,
+    ) -> Result<(PendingExchange<'_>, PendingRequest), BrowserClientError> {
+        if self.response_sender.borrow().is_some() {
+            return Err(BrowserClientError::Busy);
+        }
+        let request = self
             .protocol
             .borrow_mut()
             .begin(command)
             .map_err(|error| BrowserClientError::Protocol(format!("{error:?}")))?;
         let (sender, receiver) = oneshot::channel();
         *self.response_sender.borrow_mut() = Some(sender);
+        Ok((
+            PendingExchange {
+                client: self,
+                receiver,
+            },
+            request,
+        ))
+    }
+}
 
-        if let Err(error) = transport.write(pending).await {
-            self.protocol.borrow_mut().cancel();
-            self.response_sender.borrow_mut().take();
-            return Err(BrowserClientError::Transport(error));
-        }
+/// The single in-flight request slot.
+///
+/// Dropping it after an error, a timeout, or cancellation of the caller's
+/// future releases the slot, so later requests are not rejected as `Busy`.
+struct PendingExchange<'a> {
+    client: &'a BrowserClient,
+    receiver: oneshot::Receiver<Result<ManagementResponse, BrowserClientError>>,
+}
 
-        let receiver = Box::pin(receiver);
-        let timeout = Box::pin(TimeoutFuture::new(timeout_ms));
-        match select(receiver, timeout).await {
-            Either::Left((Ok(response), _)) => response,
-            Either::Left((Err(_), _)) => Err(BrowserClientError::Disconnected),
-            Either::Right(((), _)) => {
-                self.protocol.borrow_mut().cancel();
-                self.response_sender.borrow_mut().take();
-                Err(BrowserClientError::Timeout)
-            }
+impl Drop for PendingExchange<'_> {
+    fn drop(&mut self) {
+        // `receive` and `detach` take the sender once the exchange is settled.
+        if self.client.response_sender.borrow_mut().take().is_some() {
+            self.client.protocol.borrow_mut().cancel();
         }
     }
 }
@@ -123,6 +152,38 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn abandoned_request_releases_the_slot_for_the_next_request() {
+        // A Companion request whose IPC never returns used to keep the slot
+        // forever, so every later request failed as Busy.
+        let client = BrowserClient::new();
+        let (exchange, _request) = client.begin_exchange(ManagementCommand::GetStatus).unwrap();
+        assert!(matches!(
+            client.begin_exchange(ManagementCommand::GetStatus),
+            Err(BrowserClientError::Busy)
+        ));
+
+        drop(exchange);
+
+        assert!(!client.protocol.borrow().is_pending());
+        assert!(client.begin_exchange(ManagementCommand::GetStatus).is_ok());
+    }
+
+    #[test]
+    fn completed_request_releases_the_slot() {
+        let client = BrowserClient::new();
+        let (mut exchange, request) = client.begin_exchange(ManagementCommand::GetStatus).unwrap();
+        client.receive(&response(request.request().request_id));
+        assert!(matches!(
+            (&mut exchange.receiver).now_or_never(),
+            Some(Ok(Ok(_)))
+        ));
+
+        drop(exchange);
+
+        assert!(client.begin_exchange(ManagementCommand::GetStatus).is_ok());
+    }
 
     fn response(request_id: u8) -> [u8; MANAGEMENT_RESPONSE_LEN] {
         ManagementResponse {

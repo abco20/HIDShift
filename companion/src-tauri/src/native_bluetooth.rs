@@ -1,4 +1,6 @@
+use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use btleplug::api::{
     Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
@@ -14,6 +16,34 @@ use uuid::Uuid;
 
 pub type NotificationStream = Pin<Box<dyn Stream<Item = btleplug::api::ValueNotification> + Send>>;
 
+/// The process-wide btleplug [`Manager`], created on first use.
+///
+/// On Linux every `Manager::new()` opens a system D-Bus connection whose
+/// driver task outlives the manager, so creating one per reconnect or probe
+/// leaks connections until the per-user D-Bus limit rejects every Bluetooth
+/// client, including `bluetoothctl`. Clones share the same manager.
+#[derive(Clone, Default)]
+pub struct BluetoothManager(Arc<tokio::sync::OnceCell<Manager>>);
+
+impl BluetoothManager {
+    pub async fn get(&self) -> Result<Manager, String> {
+        get_or_create(&self.0, || async {
+            Manager::new().await.map_err(|error| error.to_string())
+        })
+        .await
+    }
+}
+
+/// Returns the shared value, creating it on first success; failures are retried.
+async fn get_or_create<T, F, Fut>(cell: &tokio::sync::OnceCell<T>, create: F) -> Result<T, String>
+where
+    T: Clone,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    cell.get_or_try_init(create).await.cloned()
+}
+
 pub struct NativeBluetooth {
     pub peripheral: Peripheral,
     pub request: Characteristic,
@@ -22,9 +52,10 @@ pub struct NativeBluetooth {
 }
 
 impl NativeBluetooth {
-    pub async fn connect() -> Result<Self, String> {
-        let manager = Manager::new().await.map_err(|error| error.to_string())?;
+    pub async fn connect(manager: &BluetoothManager) -> Result<Self, String> {
         let adapter = manager
+            .get()
+            .await?
             .adapters()
             .await
             .map_err(|error| error.to_string())?
@@ -99,8 +130,8 @@ impl NativeBluetooth {
         })
     }
 
-    pub async fn probe_local_host() -> Result<Option<HostId>, String> {
-        let mut connection = Self::connect().await?;
+    pub async fn probe_local_host(manager: BluetoothManager) -> Result<Option<HostId>, String> {
+        let mut connection = Self::connect(&manager).await?;
         let mut notifications = connection
             .notifications
             .take()
@@ -166,4 +197,40 @@ fn characteristic(peripheral: &Peripheral, uuid: &str) -> Result<Characteristic,
         .into_iter()
         .find(|item| item.uuid == uuid)
         .ok_or_else(|| format!("missing characteristic {uuid}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use std::cell::Cell;
+
+    #[test]
+    fn shared_value_is_created_once_and_reused() {
+        let cell = tokio::sync::OnceCell::new();
+        let created = Cell::new(0);
+        for _ in 0..3 {
+            let value = get_or_create(&cell, || async {
+                created.set(created.get() + 1);
+                Ok(7)
+            })
+            .now_or_never()
+            .unwrap();
+            assert_eq!(value, Ok(7));
+        }
+        assert_eq!(created.get(), 1);
+    }
+
+    #[test]
+    fn failed_creation_is_retried() {
+        let cell = tokio::sync::OnceCell::new();
+        let first = get_or_create(&cell, || async { Err::<u8, _>("no D-Bus".to_string()) })
+            .now_or_never()
+            .unwrap();
+        assert_eq!(first, Err("no D-Bus".into()));
+        let second = get_or_create(&cell, || async { Ok(3) })
+            .now_or_never()
+            .unwrap();
+        assert_eq!(second, Ok(3));
+    }
 }
