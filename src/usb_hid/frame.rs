@@ -252,9 +252,10 @@ mod tests {
                     Keyboard6KroReport::from_visible_state(
                         &bridge
                             .state()
+                            .data_plane
                             .input
                             .keyboard
-                            .visible_against(&bridge.state().suppression.keyboard)
+                            .visible_against(&bridge.state().data_plane.suppression.keyboard)
                     )
                     .report
                 ),

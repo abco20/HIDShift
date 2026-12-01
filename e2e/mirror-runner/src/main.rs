@@ -833,10 +833,10 @@ fn repository_root() -> Result<&'static Path, Box<dyn Error>> {
 fn build_e2e_host(root: &Path, linux_controller_address: &str) -> Result<(), Box<dyn Error>> {
     let build_script = format!(
         "source '{}' && \
-         export HIDSHIFT_E2E_LINUX_ADDRESS='{}' && \
+         export HIDSHIFT_E2E_WIRED=1 HIDSHIFT_E2E_LINUX_ADDRESS='{}' && \
          cargo +esp build --locked -Zbuild-std=core,alloc --release \
            --manifest-path firmware/Cargo.toml --bin firmware \
-           --features hardware-e2e,dual-s3-wired \
+           --features hardware-e2e \
            --target xtensa-esp32s3-none-elf",
         root.join(".mise/esp/export-esp.sh").display(),
         linux_controller_address
@@ -1666,7 +1666,7 @@ fn pair_linux_ble_peer(
     address: &str,
     host_slot: u8,
 ) -> Result<(), Box<dyn Error>> {
-    // hardware-e2e intentionally uses volatile Host state, so flashing always
+    // The Mirror test image uses volatile Host state, so flashing always
     // requires a fresh pairing. Remove a stale BlueZ bond before opening the
     // firmware pairing window; otherwise each side can retain different keys.
     let _ = Command::new("bluetoothctl")

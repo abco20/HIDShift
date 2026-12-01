@@ -2,19 +2,33 @@
  * Match the post-LTO instruction and literal sections together. Inlined code
  * rides with its caller. Match function names instead of compiler hashes.
  */
-*(.text.*usb_interface_reader_task*4poll* .literal.*usb_interface_reader_task*4poll*)
-*(.text.*mirror_uart_task*4poll* .literal.*mirror_uart_task*4poll*)
-*(.text.*injection_task*4poll* .literal.*injection_task*4poll*)
-*(.text.*try_wired_fast_input* .literal.*try_wired_fast_input*)
-*(.text.*usb_interrupt_handler* .literal.*usb_interrupt_handler*)
+/* Firmware input stages and their async poll functions. Keep task startup,
+ * USB enumeration, GATT control and UART profile transfer in flash. */
+*(.text.*usb_host6reader*___usb_interface_reader_task*4poll* .literal.*usb_host6reader*___usb_interface_reader_task*4poll*)
+*(.text.*usb_host6reader*usb_interrupt_handler* .literal.*usb_host6reader*usb_interrupt_handler*)
+*(.text.*usb_host6reader*UsbInputDecoder*6decode* .literal.*usb_host6reader*UsbInputDecoder*6decode*)
+*(.text.*mirror_uart6tx_hot*___mirror_uart_task*4poll* .literal.*mirror_uart6tx_hot*___mirror_uart_task*4poll*)
+*(.text.*mirror_uart6tx_hot*write_frame* .literal.*mirror_uart6tx_hot*write_frame*)
+*(.text.*mirror_uart6tx_hot*queue_* .literal.*mirror_uart6tx_hot*queue_*)
+*(.text.*HostLink*10next_frame* .literal.*HostLink*10next_frame*)
+*(.text.*HostLink*18queue_next_command* .literal.*HostLink*18queue_next_command*)
+*(.text.*ble_hid6notify*poll_hid_notify* .literal.*ble_hid6notify*poll_hid_notify*)
+*(.text.*runtime5owner*RuntimeOwner*16process_realtime* .literal.*runtime5owner*RuntimeOwner*16process_realtime*)
+*(.text.*runtime_task*process_realtime* .literal.*runtime_task*process_realtime*)
+*(.text.*runtime_task*___run_task*4poll* .literal.*runtime_task*___run_task*4poll*)
+*(.text.*runtime_sink*ChannelTaskSink*8dispatch* .literal.*runtime_sink*ChannelTaskSink*8dispatch*)
+*(.text.*hidshift9dataplane*prepare_* .literal.*hidshift9dataplane*prepare_*)
+*(.text.*hidshift9dataplane*commit_input* .literal.*hidshift9dataplane*commit_input*)
+
+*(.text.*usb_hid5frame*decode_standard_input_frame* .literal.*usb_hid5frame*decode_standard_input_frame*)
+*(.text.*usb_hid5frame*events_to_standard_input_frame* .literal.*usb_hid5frame*events_to_standard_input_frame*)
+*(.text.*prepare_data_plane* .literal.*prepare_data_plane*)
+*(.text.*commit_data_plane* .literal.*commit_data_plane*)
+*(.text.*aggregator*prepare_frame* .literal.*aggregator*prepare_frame*)
 *(.text.*on_host_interrupt* .literal.*on_host_interrupt*)
 *(.text.*esp_rtos*handle_interrupt* .literal.*esp_rtos*handle_interrupt*)
 *(.text.*__pender* .literal.*__pender*)
 
-*(.text.*decode_standard_input_frame* .literal.*decode_standard_input_frame*)
-*(.text.*events_to_standard_input_frame* .literal.*events_to_standard_input_frame*)
-*(.text.*handle_standard_input_frame* .literal.*handle_standard_input_frame*)
-*(.text.*aggregator*prepare_frame* .literal.*aggregator*prepare_frame*)
 *(.text.*input_profile*apply_input* .literal.*input_profile*apply_input*)
 *(.text.*input_profile*transform* .literal.*input_profile*transform*)
 *(.text.*key_mapping*transform_for_destination* .literal.*key_mapping*transform_for_destination*)
@@ -24,7 +38,6 @@
 *(.text.*crc16_ccitt_false* .literal.*crc16_ccitt_false*)
 *(.text.*hidshift4cobs* .literal.*hidshift4cobs*)
 *(.text.*RecordIter*4next* .literal.*RecordIter*4next*)
-*(.text.*mirror_uart_task12queue_record* .literal.*mirror_uart_task12queue_record*)
 *(.text.*HostLink*report_to_runtime* .literal.*HostLink*report_to_runtime*)
 
 *(.text.*hidshift_device*3run* .literal.*hidshift_device*3run*)
@@ -50,17 +63,17 @@
 *(.text.*embassy_time*Timer*4poll* .literal.*embassy_time*Timer*4poll*)
 *(.text.*embassy_time*Timer*5after* .literal.*embassy_time*Timer*5after*)
 *(.text.*embassy_time*Instant*7elapsed* .literal.*embassy_time*Instant*7elapsed*)
-*(.text.*MutexGuard*RuntimeOwner* .literal.*MutexGuard*RuntimeOwner*)
 *(.text.*channel*WiredInput* .literal.*channel*WiredInput*)
-*(.text.*channel*RuntimeInputMessage*3len* .literal.*channel*RuntimeInputMessage*3len*)
+*(.text.*send_in_device_session*WiredInput* .literal.*send_in_device_session*WiredInput*)
+*(.text.*mirror_uart*device_link_session* .literal.*mirror_uart*device_link_session*)
+*(.text.*channel*runtime_task5Input* .literal.*channel*runtime_task5Input*)
 *(.text.*capture_target_switch_shortcut* .literal.*capture_target_switch_shortcut*)
-*(.text.*PhysicalKeyboardState*apply_snapshot* .literal.*PhysicalKeyboardState*apply_snapshot*)
+*(.text.*PhysicalKeyboardState*apply_state* .literal.*PhysicalKeyboardState*apply_state*)
 *(.text.*PhysicalKeyboardState*visible_against* .literal.*PhysicalKeyboardState*visible_against*)
 *(.text.*KeyboardSuppression*suppress_visible_after* .literal.*KeyboardSuppression*suppress_visible_after*)
 *(.text.*Keyboard6KroReport*from_physical_state* .literal.*Keyboard6KroReport*from_physical_state*)
 *(.text.*aggregator*commit_frame* .literal.*aggregator*commit_frame*)
 *(.text.*aggregator*rebuild_aggregate* .literal.*aggregator*rebuild_aggregate*)
-*(.text.*ready_active_target* .literal.*ready_active_target*)
 
 *(.text.*DynamicUsb*4poll* .literal.*DynamicUsb*4poll*)
 *(.text.*DynamicUsb*enqueue_standard_report* .literal.*DynamicUsb*enqueue_standard_report*)
@@ -73,11 +86,6 @@
 *(.text.*DeviceLink*queue_records* .literal.*DeviceLink*queue_records*)
 *(.text.*DeviceLink*queue_dirty_usb_state* .literal.*DeviceLink*queue_dirty_usb_state*)
 
-*(.text.*start_wired_packet* .literal.*start_wired_packet*)
-*(.text.*wired_e2e15start_injection* .literal.*wired_e2e15start_injection*)
-*(.text.*wired_e2e5begin* .literal.*wired_e2e5begin*)
-*(.text.*e2e_telemetry*record_ingress* .literal.*e2e_telemetry*record_ingress*)
-*(.text.*E2ePacket*input_frames* .literal.*E2ePacket*input_frames*)
 
 /* Link ACK and RX interrupt glue shared by both boards. */
 *(.text.*ReliableSender*5queue* .literal.*ReliableSender*5queue*)
@@ -100,3 +108,7 @@
 *(.text._embassy_time_schedule_wake .literal._embassy_time_schedule_wake)
 *(.text.*TimgInstance*function_clock_frequency* .literal.*TimgInstance*function_clock_frequency*)
 *(.text.*esp_hal*timer*systimer*Alarm*set_enable* .literal.*esp_hal*timer*systimer*Alarm*set_enable*)
+
+/* Hardware E2E uses the same realtime ingress. */
+*(.text.*telemetry5wired*injection_task*4poll* .literal.*telemetry5wired*injection_task*4poll*)
+*(.text.*telemetry6stamps*record_ingress* .literal.*telemetry6stamps*record_ingress*)

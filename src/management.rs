@@ -3,7 +3,6 @@ pub mod frame;
 use crate::ids::HostId;
 use crate::input_profile::InputProfileId;
 use crate::output_target::OutputTarget;
-#[cfg(feature = "dual-s3-wired")]
 use crate::output_target::{OutputTargetAvailability, UsbPresentation};
 use crate::settings::{SettingId, SettingTarget};
 use crate::storage::StorageHealth;
@@ -46,19 +45,12 @@ const OP_GET_SETTING: u8 = 0x0c;
 const OP_SET_SETTING: u8 = 0x0d;
 const OP_GET_HOST_TIMING: u8 = 0x0e;
 const OP_GET_CLIENT_SESSION: u8 = 0x12;
-#[cfg(feature = "dual-s3-wired")]
 const OP_SELECT_OUTPUT_TARGET: u8 = 0x0f;
-#[cfg(feature = "dual-s3-wired")]
 const OP_GET_OUTPUT_TARGET_STATUS: u8 = 0x10;
-#[cfg(feature = "dual-s3-wired")]
 const OP_GET_MIRROR_CANDIDATE: u8 = 0x11;
-#[cfg(feature = "dual-s3-wired")]
 const OP_SET_MIRROR_TARGET: u8 = 0x13;
-#[cfg(feature = "dual-s3-wired")]
 const OP_CLEAR_MIRROR_TARGET: u8 = 0x14;
-#[cfg(feature = "dual-s3-wired")]
 const OP_SET_WIRED_HOST_LINK: u8 = 0x15;
-#[cfg(feature = "dual-s3-wired")]
 const OP_ENTER_DEVICE_UPDATE_MODE: u8 = 0x16;
 
 const PAYLOAD_NONE: u8 = 0;
@@ -71,9 +63,7 @@ const PAYLOAD_SCHEMA: u8 = 6;
 const PAYLOAD_SETTING: u8 = 7;
 const PAYLOAD_HOST_TIMING: u8 = 8;
 const PAYLOAD_CLIENT_SESSION: u8 = 11;
-#[cfg(feature = "dual-s3-wired")]
 const PAYLOAD_OUTPUT_TARGET_STATUS: u8 = 9;
-#[cfg(feature = "dual-s3-wired")]
 const PAYLOAD_MIRROR_CANDIDATE: u8 = 10;
 const STATUS_PAYLOAD_LEN: u8 = 11;
 const HOST_INFO_PAYLOAD_LEN: u8 = 15;
@@ -115,9 +105,7 @@ impl ManagementEvent {
         }
     }
 }
-#[cfg(feature = "dual-s3-wired")]
 const OUTPUT_TARGET_STATUS_PAYLOAD_LEN: u8 = 14;
-#[cfg(feature = "dual-s3-wired")]
 const MIRROR_CANDIDATE_PAYLOAD_LEN: u8 = 15;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,28 +141,21 @@ impl ManagementRequest {
             (OP_GET_DIAGNOSTICS, []) => ManagementCommand::GetDiagnostics,
             (OP_GET_HOST_TIMING, [host]) => ManagementCommand::GetHostTiming(HostId(*host)),
             (OP_GET_CLIENT_SESSION, []) => ManagementCommand::GetClientSession,
-            #[cfg(feature = "dual-s3-wired")]
             (OP_SELECT_OUTPUT_TARGET, [kind, id]) => {
                 ManagementCommand::SelectOutputTarget(ManagementOutputTarget::decode(*kind, *id)?)
             }
-            #[cfg(feature = "dual-s3-wired")]
             (OP_GET_OUTPUT_TARGET_STATUS, []) => ManagementCommand::GetOutputTargetStatus,
-            #[cfg(feature = "dual-s3-wired")]
             (OP_GET_MIRROR_CANDIDATE, [candidate]) => ManagementCommand::GetMirrorCandidate(
                 crate::output_target::MirrorCandidateId(*candidate),
             ),
-            #[cfg(feature = "dual-s3-wired")]
             (OP_SET_MIRROR_TARGET, [candidate]) => ManagementCommand::SetMirrorTarget(
                 crate::output_target::MirrorCandidateId(*candidate),
             ),
-            #[cfg(feature = "dual-s3-wired")]
             (OP_CLEAR_MIRROR_TARGET, []) => ManagementCommand::ClearMirrorTarget,
-            #[cfg(feature = "dual-s3-wired")]
             (OP_ENTER_DEVICE_UPDATE_MODE, _) => ManagementCommand::EnterDeviceUpdateMode(
                 crate::interchip::DeviceUpdateMode::decode(payload)
                     .map_err(|_| ManagementProtocolError::InvalidArgument)?,
             ),
-            #[cfg(feature = "dual-s3-wired")]
             (OP_SET_WIRED_HOST_LINK, [host]) => ManagementCommand::SetWiredHostLink {
                 ble_host: match *host {
                     0 => None,
@@ -230,7 +211,6 @@ impl ManagementRequest {
             ) => {
                 return Err(ManagementProtocolError::InvalidArgument);
             }
-            #[cfg(feature = "dual-s3-wired")]
             (
                 OP_SELECT_OUTPUT_TARGET
                 | OP_GET_OUTPUT_TARGET_STATUS
@@ -280,7 +260,6 @@ impl ManagementRequest {
                 encode_host_command(&mut bytes, OP_GET_HOST_TIMING, host_id)
             }
             ManagementCommand::GetClientSession => bytes[2] = OP_GET_CLIENT_SESSION,
-            #[cfg(feature = "dual-s3-wired")]
             ManagementCommand::SelectOutputTarget(target) => {
                 bytes[2] = OP_SELECT_OUTPUT_TARGET;
                 bytes[3] = 2;
@@ -288,29 +267,23 @@ impl ManagementRequest {
                 bytes[4] = kind;
                 bytes[5] = id;
             }
-            #[cfg(feature = "dual-s3-wired")]
             ManagementCommand::GetOutputTargetStatus => bytes[2] = OP_GET_OUTPUT_TARGET_STATUS,
-            #[cfg(feature = "dual-s3-wired")]
             ManagementCommand::GetMirrorCandidate(candidate) => {
                 bytes[2] = OP_GET_MIRROR_CANDIDATE;
                 bytes[3] = 1;
                 bytes[4] = candidate.0;
             }
-            #[cfg(feature = "dual-s3-wired")]
             ManagementCommand::SetMirrorTarget(candidate) => {
                 bytes[2] = OP_SET_MIRROR_TARGET;
                 bytes[3] = 1;
                 bytes[4] = candidate.0;
             }
-            #[cfg(feature = "dual-s3-wired")]
             ManagementCommand::ClearMirrorTarget => bytes[2] = OP_CLEAR_MIRROR_TARGET,
-            #[cfg(feature = "dual-s3-wired")]
             ManagementCommand::SetWiredHostLink { ble_host } => {
                 bytes[2] = OP_SET_WIRED_HOST_LINK;
                 bytes[3] = 1;
                 bytes[4] = ble_host.map_or(0, |host| host.0);
             }
-            #[cfg(feature = "dual-s3-wired")]
             ManagementCommand::EnterDeviceUpdateMode(mode) => {
                 bytes[2] = OP_ENTER_DEVICE_UPDATE_MODE;
                 bytes[3] = 1;
@@ -385,32 +358,23 @@ pub enum ManagementCommand {
         target: SettingTarget,
         value: i32,
     },
-    #[cfg(feature = "dual-s3-wired")]
     SelectOutputTarget(ManagementOutputTarget),
-    #[cfg(feature = "dual-s3-wired")]
     GetOutputTargetStatus,
-    #[cfg(feature = "dual-s3-wired")]
     GetMirrorCandidate(crate::output_target::MirrorCandidateId),
-    #[cfg(feature = "dual-s3-wired")]
     SetMirrorTarget(crate::output_target::MirrorCandidateId),
-    #[cfg(feature = "dual-s3-wired")]
     ClearMirrorTarget,
-    #[cfg(feature = "dual-s3-wired")]
     SetWiredHostLink {
         ble_host: Option<HostId>,
     },
-    #[cfg(feature = "dual-s3-wired")]
     EnterDeviceUpdateMode(crate::interchip::DeviceUpdateMode),
 }
 
-#[cfg(feature = "dual-s3-wired")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManagementOutputTarget {
     Wired,
     Ble(HostId),
 }
 
-#[cfg(feature = "dual-s3-wired")]
 impl ManagementOutputTarget {
     const fn encode(self) -> (u8, u8) {
         match self {
@@ -435,7 +399,6 @@ impl ManagementOutputTarget {
     }
 }
 
-#[cfg(feature = "dual-s3-wired")]
 impl From<OutputTarget> for ManagementOutputTarget {
     fn from(value: OutputTarget) -> Self {
         match value {
@@ -559,7 +522,6 @@ impl ManagementResponse {
                 bytes[4] = CLIENT_SESSION_PAYLOAD_LEN;
                 bytes[5] = option_host_id(session.host_id);
             }
-            #[cfg(feature = "dual-s3-wired")]
             ManagementResponsePayload::OutputTargetStatus(status) => {
                 bytes[3] = PAYLOAD_OUTPUT_TARGET_STATUS;
                 bytes[4] = OUTPUT_TARGET_STATUS_PAYLOAD_LEN;
@@ -580,7 +542,6 @@ impl ManagementResponse {
                 bytes[13] = u8::from(status.mirror_configured);
                 bytes[14..18].copy_from_slice(&status.operation_id.to_le_bytes());
             }
-            #[cfg(feature = "dual-s3-wired")]
             ManagementResponsePayload::MirrorCandidate(candidate) => {
                 bytes[3] = PAYLOAD_MIRROR_CANDIDATE;
                 bytes[4] = MIRROR_CANDIDATE_PAYLOAD_LEN;
@@ -723,7 +684,6 @@ impl ManagementResponse {
                     host_id: decode_optional_host(bytes[5]),
                 })
             }
-            #[cfg(feature = "dual-s3-wired")]
             (PAYLOAD_OUTPUT_TARGET_STATUS, OUTPUT_TARGET_STATUS_PAYLOAD_LEN) => {
                 let selected = ManagementOutputTarget::decode(bytes[5], bytes[6])?;
                 let active = if bytes[7] == 0xff {
@@ -745,7 +705,6 @@ impl ManagementResponse {
                     operation_id: u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]),
                 })
             }
-            #[cfg(feature = "dual-s3-wired")]
             (PAYLOAD_MIRROR_CANDIDATE, MIRROR_CANDIDATE_PAYLOAD_LEN) => {
                 ManagementResponsePayload::MirrorCandidate(ManagementMirrorCandidate {
                     candidate: crate::output_target::MirrorCandidateId(bytes[5]),
@@ -781,9 +740,7 @@ pub enum ManagementResponsePayload {
     Setting(ManagementSetting),
     HostTiming(ManagementHostTiming),
     ClientSession(ManagementClientSession),
-    #[cfg(feature = "dual-s3-wired")]
     OutputTargetStatus(ManagementOutputTargetStatus),
-    #[cfg(feature = "dual-s3-wired")]
     MirrorCandidate(ManagementMirrorCandidate),
 }
 
@@ -841,7 +798,6 @@ impl ManagementStatus {
     }
 }
 
-#[cfg(feature = "dual-s3-wired")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ManagementOutputTargetStatus {
     pub selected: ManagementOutputTarget,
@@ -854,7 +810,6 @@ pub struct ManagementOutputTargetStatus {
     pub operation_id: u32,
 }
 
-#[cfg(feature = "dual-s3-wired")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ManagementMirrorCandidate {
     pub candidate: crate::output_target::MirrorCandidateId,
@@ -867,7 +822,6 @@ pub struct ManagementMirrorCandidate {
     pub descriptor_hash: u32,
 }
 
-#[cfg(feature = "dual-s3-wired")]
 impl ManagementMirrorCandidate {
     pub const fn selected(self) -> bool {
         self.flags & (1 << 1) != 0
@@ -882,7 +836,6 @@ impl ManagementMirrorCandidate {
     }
 }
 
-#[cfg(feature = "dual-s3-wired")]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManagementUsbPresentationKind {
@@ -890,7 +843,6 @@ pub enum ManagementUsbPresentationKind {
     Mirror = 1,
 }
 
-#[cfg(feature = "dual-s3-wired")]
 impl ManagementUsbPresentationKind {
     fn from_byte(value: u8) -> Result<Self, ManagementProtocolError> {
         match value {
@@ -901,7 +853,6 @@ impl ManagementUsbPresentationKind {
     }
 }
 
-#[cfg(feature = "dual-s3-wired")]
 impl From<UsbPresentation> for ManagementUsbPresentationKind {
     fn from(value: UsbPresentation) -> Self {
         match value {
@@ -1158,7 +1109,6 @@ fn decode_setting_target(scope: u8, target: u8) -> Result<SettingTarget, Managem
     }
 }
 
-#[cfg(feature = "dual-s3-wired")]
 const fn availability_byte(value: OutputTargetAvailability) -> u8 {
     match value {
         OutputTargetAvailability::Ready => 0,
@@ -1167,7 +1117,6 @@ const fn availability_byte(value: OutputTargetAvailability) -> u8 {
     }
 }
 
-#[cfg(feature = "dual-s3-wired")]
 fn availability_from_byte(value: u8) -> Result<OutputTargetAvailability, ManagementProtocolError> {
     match value {
         0 => Ok(OutputTargetAvailability::Ready),
@@ -1177,7 +1126,6 @@ fn availability_from_byte(value: u8) -> Result<OutputTargetAvailability, Managem
     }
 }
 
-#[cfg(feature = "dual-s3-wired")]
 fn decode_bool(value: u8) -> Result<bool, ManagementProtocolError> {
     match value {
         0 => Ok(false),
@@ -1188,7 +1136,6 @@ fn decode_bool(value: u8) -> Result<bool, ManagementProtocolError> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "dual-s3-wired")]
     #[test]
     fn device_update_request_requires_one_valid_mode_byte() {
         use crate::interchip::DeviceUpdateMode;
@@ -1302,7 +1249,6 @@ mod tests {
         assert_eq!(ManagementResponse::decode(&response.encode()), Ok(response));
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     #[test]
     fn output_target_commands_and_status_round_trip() {
         for command in [

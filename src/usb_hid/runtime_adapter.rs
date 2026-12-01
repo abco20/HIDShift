@@ -1,5 +1,6 @@
-use crate::bridge::BridgeEvent;
 use crate::ids::{DeviceId, InterfaceId};
+#[cfg(test)]
+use crate::runtime::message::ControlMessage;
 use crate::runtime::message::RuntimeInputMessage;
 use crate::usb_hid::frame::{UsbInputFrameError, decode_standard_input_frame};
 use crate::usb_hid::report::HidReportDescriptor;
@@ -12,9 +13,9 @@ pub fn runtime_input_from_usb_report<const FIELDS: usize, const EVENTS: usize>(
 ) -> Result<RuntimeInputMessage, UsbInputFrameError> {
     let frame =
         decode_standard_input_frame::<FIELDS, EVENTS>(device_id, interface_id, descriptor, report)?;
-    Ok(RuntimeInputMessage::BridgeEvent(BridgeEvent::InputFrame(
-        crate::input::InputFrame::Standard(frame),
-    )))
+    Ok(RuntimeInputMessage::Realtime(
+        crate::runtime::message::RealtimeInput::Standard(frame),
+    ))
 }
 
 #[cfg(test)]
@@ -44,9 +45,8 @@ mod tests {
         )
         .unwrap();
 
-        let RuntimeInputMessage::BridgeEvent(BridgeEvent::InputFrame(
-            crate::input::InputFrame::Standard(frame),
-        )) = input
+        let RuntimeInputMessage::Realtime(crate::runtime::message::RealtimeInput::Standard(frame)) =
+            input
         else {
             panic!("expected runtime bridge event");
         };
@@ -88,7 +88,8 @@ mod tests {
         ] {
             runtime
                 .handle_input::<8, 8, 2>(
-                    RuntimeInputMessage::BridgeEvent(event).as_runtime_input(),
+                    RuntimeInputMessage::Control(ControlMessage::BridgeEvent(event))
+                        .as_runtime_input(),
                     &mut commands,
                 )
                 .unwrap();
@@ -121,9 +122,8 @@ mod tests {
         )
         .unwrap();
 
-        let RuntimeInputMessage::BridgeEvent(BridgeEvent::InputFrame(
-            crate::input::InputFrame::Standard(frame),
-        )) = input
+        let RuntimeInputMessage::Realtime(crate::runtime::message::RealtimeInput::Standard(frame)) =
+            input
         else {
             panic!("expected runtime bridge event");
         };

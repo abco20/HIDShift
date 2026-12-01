@@ -304,6 +304,7 @@ fn main() -> Result<()> {
     // current subscription with a real report instead of inferring state from
     // boot logs that may still be buffered by a USB/UART bridge.
     drain_for(&harness.lines, Duration::from_secs(7));
+    select_ble_host(&mut harness, HostId(1))?;
     harness.wait_transport_ready(Duration::from_secs(45))?;
 
     let mut tests = run_functional_raw_tests(&mut harness)?;
@@ -1759,6 +1760,18 @@ impl ManagementHarness for Harness {
     }
 }
 
+fn select_ble_host(harness: &mut Harness, host_id: HostId) -> Result<()> {
+    let request_id = harness.send_management(ManagementCommand::SelectHost(host_id))?;
+    let response = harness.wait_management_response(request_id, Duration::from_secs(3))?;
+    ensure!(
+        response.result == ManagementResult::Ok,
+        "DUT rejected selection of BLE host {}: {:?}",
+        host_id.0,
+        response.result
+    );
+    Ok(())
+}
+
 fn start_pairing<H: ManagementHarness>(harness: &mut H, host_id: HostId) -> Result<()> {
     // Opening the CH340 can reset the DUT. USB re-enumeration and storage
     // restore may outlive the serial Hello response, but normal profile
@@ -1877,13 +1890,7 @@ fn run_linux_evdev_test(harness: &mut Harness) -> Result<Vec<TestResult>> {
     // finish before asking BlueZ to restore the encrypted connection.
     println!("provisioning: LinuxLink");
     wait_linux_link(&address, Duration::from_secs(60))?;
-    let request_id = harness.send_management(ManagementCommand::SelectHost(HostId(2)))?;
-    let response = harness.wait_management_response(request_id, Duration::from_secs(3))?;
-    ensure!(
-        response.result == ManagementResult::Ok,
-        "DUT rejected host 2 selection: {:?}",
-        response.result
-    );
+    select_ble_host(harness, HostId(2))?;
     thread::sleep(Duration::from_secs(2));
 
     let devices = find_evdevs("HIDShift", Duration::from_secs(10))?;
@@ -1900,13 +1907,7 @@ fn run_linux_evdev_test(harness: &mut Harness) -> Result<Vec<TestResult>> {
     })?;
     let event = wait_input_event_any(&mut inputs, 1, 30, 1, Duration::from_secs(3))?;
     harness.send(E2eCommand::ReleaseAll)?;
-    let request_id = harness.send_management(ManagementCommand::SelectHost(HostId(1)))?;
-    let response = harness.wait_management_response(request_id, Duration::from_secs(3))?;
-    ensure!(
-        response.result == ManagementResult::Ok,
-        "DUT rejected Probe host selection after Linux evdev test: {:?}",
-        response.result
-    );
+    select_ble_host(harness, HostId(1))?;
     harness.wait_transport_ready(Duration::from_secs(10))?;
     let request_id = harness.send_management(ManagementCommand::GetStatus)?;
     let response = harness.wait_management_response(request_id, Duration::from_secs(3))?;
@@ -1961,13 +1962,12 @@ fn read_management_status<H: ManagementHarness>(
 
 fn discover_hidshift_address() -> Result<String> {
     for attempt in 1..=5 {
-        if let Ok(scan) = bluetoothctl(&["--timeout", "8", "scan", "on"], 12)
-            && let Some(address) = hidshift_address_from_bluetoothctl(&scan)
-        {
+        let scan = bluetoothctl(&["--timeout", "8", "scan", "on"], 12).unwrap_or_default();
+        let devices = bluetoothctl(&["devices"], 10).unwrap_or_default();
+        if let Some(address) = hidshift_address_from_scan(&scan, &devices) {
             return Ok(address);
         }
-        if let Ok(devices) = bluetoothctl(&["devices"], 10)
-            && let Some(address) = hidshift_address_from_bluetoothctl(&devices)
+        if let Some(address) = hidshift_address_from_bluetoothctl(&devices)
             && let Ok(info) = bluetoothctl(&["info", &address], 10)
             && cached_hidshift_bond_is_usable(&info)
         {
@@ -2039,6 +2039,37 @@ fn hidshift_address_from_bluetoothctl(output: &str) -> Option<String> {
                     })
             })
             .map(str::to_owned)
+    })
+}
+
+fn hidshift_address_from_scan(scan: &str, devices: &str) -> Option<String> {
+    scan.lines().find_map(|line| {
+        let (event, device) = line.split_once(" Device ")?;
+        // bluetoothctl colors the event name even when stdout is piped.
+        let event = event.trim().strip_prefix('[')?.strip_suffix(']')?;
+        let event = event.trim_end_matches("\x1b[0m").rsplit('m').next()?;
+        match event {
+            "NEW" => hidshift_address_from_bluetoothctl(device),
+            "CHG" => {
+                let mut fields = device.split_whitespace();
+                let address = fields.next()?;
+                // BlueZ can already know the name from an earlier scan or
+                // connection. A fresh RSSI ties that cache entry to this scan.
+                if fields.next()? == "RSSI:"
+                    && fields.next().is_some_and(|value| {
+                        value.starts_with("0x") || value.parse::<i16>().is_ok()
+                    })
+                {
+                    devices.lines().find_map(|line| {
+                        hidshift_address_from_bluetoothctl(line)
+                            .filter(|cached| cached.eq_ignore_ascii_case(address))
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     })
 }
 
@@ -2200,19 +2231,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dut_flash_settings_match_production_flash_tasks() {
+    fn dut_flash_settings_match_production_flash_task() {
         let tasks = include_str!("../../../mise.toml");
         let settings = DUT_FLASH_SETTINGS.join(" ");
-        for task in [
-            "[tasks.\"firmware:flash\"]",
-            "[tasks.\"firmware:flash-dual\"]",
-        ] {
-            let body = tasks
-                .split_once(task)
-                .and_then(|(_, rest)| rest.split("[tasks.").next())
-                .unwrap();
-            assert!(body.contains(&settings), "{task} does not use {settings}");
-        }
+        let body = tasks
+            .split_once("[tasks.\"firmware:flash\"]")
+            .and_then(|(_, rest)| rest.split("[tasks.").next())
+            .unwrap();
+        assert!(
+            body.contains(&settings),
+            "firmware:flash does not use {settings}"
+        );
     }
 
     struct PairingRetryHarness {
@@ -2509,8 +2538,32 @@ mod tests {
     #[test]
     fn bluetoothctl_scan_parser_accepts_colored_event_prefixes() {
         assert_eq!(
-            hidshift_address_from_bluetoothctl("[NEW] Device 02:00:00:00:00:01 HIDShift"),
+            hidshift_address_from_scan(
+                "[\x1b[0;92mNEW\x1b[0m] Device 02:00:00:00:00:01 HIDShift",
+                "",
+            ),
             Some("02:00:00:00:00:01".into())
+        );
+    }
+
+    #[test]
+    fn bluetoothctl_scan_recognizes_a_cached_hidshift_by_its_live_rssi() {
+        let address = "6A:EE:8F:63:94:A1";
+        let devices = format!("Device {address} HIDShift");
+        let scan = format!("[\x1b[0;93mCHG\x1b[0m] Device {address} RSSI: 0xffffffca (-54)");
+        assert_eq!(
+            hidshift_address_from_scan(&scan, &devices).as_deref(),
+            Some(address)
+        );
+        assert_eq!(hidshift_address_from_scan(&scan, ""), None);
+        assert_eq!(hidshift_address_from_scan("", &devices), None);
+        assert_eq!(
+            hidshift_address_from_scan(&format!("[CHG] Device {address} RSSI: nil"), &devices,),
+            None
+        );
+        assert_eq!(
+            hidshift_address_from_scan(&format!("[DEL] Device {address} HIDShift"), &devices),
+            None
         );
     }
 

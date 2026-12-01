@@ -4,23 +4,14 @@ use embassy_sync::channel::{Receiver, Sender};
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_hal::peripherals::FLASH;
-#[cfg(not(feature = "dual-s3-wired"))]
-use esp_hal::{peripherals::Interrupt, system::Cpu};
-use hidshift::ids::HostId;
-use hidshift::runtime::RUNTIME_INPUT_QUEUE_CAPACITY;
-use hidshift::runtime::bootstrap::storage_with_default_target;
-use hidshift::runtime::message::RuntimeInputMessage;
+use hidshift::runtime::message::ControlMessage;
 use hidshift::storage::{
     QuiescedPersistCompletion, QuiescedPersistCompletionAction, StorageError, StorageHealth,
     StoragePersistPriority, StoragePersistence, StorageSlotBackend, StorageState,
     StorageTaskAction, StorageTaskPolicy, restore_latest_storage_state,
 };
 
-use super::flash_backend::FirmwareStorageBackend;
-#[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
-use super::flash_backend::InMemoryStorageBackend;
-#[cfg(not(all(feature = "hardware-e2e", feature = "dual-s3-wired")))]
-use super::flash_backend::new_storage_backend;
+use super::flash_backend::{FirmwareStorageBackend, new_storage_backend};
 
 pub const STORAGE_PERSIST_DEBOUNCE_MS: u64 = 1_000;
 pub const STORAGE_PERSIST_LAZY_MS: u64 = 5_000;
@@ -64,12 +55,7 @@ async fn next_snapshot() -> (StorageState, StoragePersistPriority) {
 #[embassy_executor::task]
 pub async fn storage_command_task(
     factory_reset: Receiver<'static, CriticalSectionRawMutex, (), 1>,
-    runtime_input: Sender<
-        'static,
-        CriticalSectionRawMutex,
-        RuntimeInputMessage,
-        RUNTIME_INPUT_QUEUE_CAPACITY,
-    >,
+    runtime_input: crate::runtime_task::ControlSender,
     ble_restore: Sender<'static, CriticalSectionRawMutex, Option<StorageState>, 1>,
     ble_quiesce_request: Sender<'static, CriticalSectionRawMutex, (), 1>,
     ble_quiesce_ready: Receiver<'static, CriticalSectionRawMutex, Option<StorageState>, 1>,
@@ -77,13 +63,6 @@ pub async fn storage_command_task(
     active_ble_connections: fn() -> usize,
     flash: FLASH<'static>,
 ) {
-    #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
-    let mut backend = {
-        let _ = flash;
-        log::info!("firmware: dual-S3 E2E uses volatile Host settings storage");
-        FirmwareStorageBackend::Volatile(InMemoryStorageBackend::new())
-    };
-    #[cfg(not(all(feature = "hardware-e2e", feature = "dual-s3-wired")))]
     let mut backend = new_storage_backend(flash);
     let mut persistence =
         StoragePersistence::new(STORAGE_PERSIST_DEBOUNCE_MS, STORAGE_PERSIST_LAZY_MS);
@@ -96,36 +75,24 @@ pub async fn storage_command_task(
     let backend_health = backend.health();
     let mut reported_storage_health = backend_health;
     runtime_input
-        .send(RuntimeInputMessage::StorageHealthChanged(backend_health))
+        .send(ControlMessage::StorageHealthChanged(backend_health))
         .await;
     let restored_state = restore_latest_storage_state(&backend);
     ble_restore.send(restored_state.clone()).await;
-    let state = if let Some(state) = restored_state {
-        let had_active_target = state.last_active_host.is_some();
-        let state = storage_with_default_target(&state, HostId(1));
-        if !had_active_target {
-            log::info!("firmware: storage has no active target; restoring default host=1");
-        }
-        state
-    } else {
-        let state = StorageState::new(0);
-        let state = storage_with_default_target(&state, HostId(1));
-        #[cfg(not(feature = "dual-s3-wired"))]
-        log::info!("firmware: storage empty; restoring default active target host=1");
-        #[cfg(feature = "dual-s3-wired")]
+    let state = restored_state.unwrap_or_else(|| {
         log::info!("firmware: storage empty; restoring default wired target");
-        state
-    };
+        StorageState::new(0)
+    });
     let stored = RESTORED_STORAGE.init(state);
     runtime_input
-        .send(RuntimeInputMessage::RestoreStorage(stored))
+        .send(ControlMessage::RestoreStorage(stored))
         .await;
     loop {
         if backend_health == StorageHealth::Unavailable {
             let _ = select(factory_reset.receive(), next_snapshot()).await;
             log::error!("firmware: rejected storage request because flash is unavailable");
             runtime_input
-                .send(RuntimeInputMessage::DiagnosticsEvent(
+                .send(ControlMessage::DiagnosticsEvent(
                     hidshift::runtime::RuntimeDiagnosticsEvent::FlashWrite { success: false },
                 ))
                 .await;
@@ -204,9 +171,8 @@ pub async fn storage_command_task(
                 // barrier snapshot already includes any queued publication.
                 critical_section::with(|cs| *PERSIST_SLOT.borrow_ref_mut(cs) = None);
                 persistence.stage_quiesce_snapshot(state, Instant::now().as_millis());
-                let flash_interrupt_guard = FlashInterruptQuiesceGuard::new();
+                disable_ble_interrupts_for_flash_write();
                 let persisted = persist_due_storage_snapshot(&mut persistence, &mut backend);
-                drop(flash_interrupt_guard);
                 let next_health = persistence.effective_health(backend_health);
                 let health_change = if next_health != reported_storage_health {
                     reported_storage_health = next_health;
@@ -233,21 +199,15 @@ pub async fn storage_command_task(
 
 async fn reset_storage(
     backend: &mut FirmwareStorageBackend,
-    runtime_input: Sender<
-        'static,
-        CriticalSectionRawMutex,
-        RuntimeInputMessage,
-        RUNTIME_INPUT_QUEUE_CAPACITY,
-    >,
+    runtime_input: crate::runtime_task::ControlSender,
     ble_quiesce_request: Sender<'static, CriticalSectionRawMutex, (), 1>,
     ble_quiesce_ready: Receiver<'static, CriticalSectionRawMutex, Option<StorageState>, 1>,
     ble_quiesce_done: Sender<'static, CriticalSectionRawMutex, (), 1>,
 ) {
     log::warn!("firmware: factory reset requested; quiescing BLE");
     let _ = quiesce_ble_for_flash_write(ble_quiesce_request, ble_quiesce_ready).await;
-    let flash_interrupt_guard = FlashInterruptQuiesceGuard::new();
+    disable_ble_interrupts_for_flash_write();
     let result = backend.factory_reset();
-    drop(flash_interrupt_guard);
     match result {
         Ok(()) => {
             log::warn!("firmware: factory reset complete; rebooting");
@@ -307,12 +267,7 @@ async fn resume_ble_after_flash_write(
 
 async fn complete_quiesced_persist(
     completion: QuiescedPersistCompletion,
-    runtime_input: Sender<
-        'static,
-        CriticalSectionRawMutex,
-        RuntimeInputMessage,
-        RUNTIME_INPUT_QUEUE_CAPACITY,
-    >,
+    runtime_input: crate::runtime_task::ControlSender,
     ble_quiesce_done: Sender<'static, CriticalSectionRawMutex, (), 1>,
 ) {
     for action in completion {
@@ -322,12 +277,12 @@ async fn complete_quiesced_persist(
             }
             QuiescedPersistCompletionAction::ReportStorageHealth(health) => {
                 runtime_input
-                    .send(RuntimeInputMessage::StorageHealthChanged(health))
+                    .send(ControlMessage::StorageHealthChanged(health))
                     .await
             }
             QuiescedPersistCompletionAction::ReportFlashWrite { success } => {
                 runtime_input
-                    .send(RuntimeInputMessage::DiagnosticsEvent(
+                    .send(ControlMessage::DiagnosticsEvent(
                         hidshift::runtime::RuntimeDiagnosticsEvent::FlashWrite { success },
                     ))
                     .await
@@ -336,34 +291,15 @@ async fn complete_quiesced_persist(
     }
 }
 
-struct FlashInterruptQuiesceGuard;
-
-impl FlashInterruptQuiesceGuard {
-    fn new() -> Self {
-        log::info!("firmware: storage_command disabling cache-unsafe interrupts for flash write");
-        // On dual S3 the flash backend parks AppCpu, which owns USB and
-        // UART1. Never map its peripheral interrupts onto ProCpu.
-        #[cfg(not(feature = "dual-s3-wired"))]
-        esp_hal::interrupt::disable(Cpu::ProCpu, Interrupt::USB);
-        // The BLE task has already dropped its controller future. Ensure a
-        // pending radio interrupt cannot enter esp-radio while flash erase
-        // has the instruction cache disabled. Controller initialization
-        // re-enables both sources after `ble_quiesce_done`.
-        // SAFETY: BLE ownership is quiesced by the request/ready handshake
-        // immediately before constructing this guard.
-        unsafe {
-            let bt = esp_hal::peripherals::BT::steal();
-            bt.disable_rwble_interrupt_on_all_cores();
-            bt.disable_bb_interrupt_on_all_cores();
-        }
-        Self
-    }
-}
-
-impl Drop for FlashInterruptQuiesceGuard {
-    fn drop(&mut self) {
-        #[cfg(not(feature = "dual-s3-wired"))]
-        esp_hal::interrupt::enable(Interrupt::USB, esp_hal::interrupt::Priority::max());
+fn disable_ble_interrupts_for_flash_write() {
+    log::info!("firmware: storage_command disabling cache-unsafe interrupts for flash write");
+    // The flash backend parks AppCpu, which owns USB and UART1. The BLE
+    // controller re-enables its interrupts after `ble_quiesce_done`.
+    // SAFETY: The BLE task has yielded controller ownership before the write.
+    unsafe {
+        let bt = esp_hal::peripherals::BT::steal();
+        bt.disable_rwble_interrupt_on_all_cores();
+        bt.disable_bb_interrupt_on_all_cores();
     }
 }
 

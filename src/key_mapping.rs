@@ -1,4 +1,5 @@
 use crate::input::{ConsumerUsage, KeyUsage, KeyboardFrame, ModifierState, StandardInputFrame};
+use crate::settings::InputSettings;
 
 pub const KEY_REMAP_CAPACITY: usize = 4;
 pub const CONSUMER_REMAP_CAPACITY: usize = 2;
@@ -173,21 +174,6 @@ impl ChordRemap {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SourceMappingSettings {
-    pub physical_layout: PhysicalKeyboardLayout,
-    pub key_corrections: [KeyRemap; KEY_REMAP_CAPACITY],
-    pub consumer_corrections: [ConsumerRemap; CONSUMER_REMAP_CAPACITY],
-}
-
-impl SourceMappingSettings {
-    pub const DEFAULT: Self = Self {
-        physical_layout: PhysicalKeyboardLayout::Unspecified,
-        key_corrections: [KeyRemap::DISABLED; KEY_REMAP_CAPACITY],
-        consumer_corrections: [ConsumerRemap::DISABLED; CONSUMER_REMAP_CAPACITY],
-    };
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DestinationMappingSettings {
     /// Informational and used for UI presets. Mapping never guesses from it.
     pub platform: HostPlatform,
@@ -210,7 +196,7 @@ impl DestinationMappingSettings {
 }
 
 pub fn transform_for_destination(
-    source: &SourceMappingSettings,
+    source: &InputSettings,
     destination: &DestinationMappingSettings,
     frame: &mut StandardInputFrame,
 ) {
@@ -324,7 +310,7 @@ mod tests {
     fn defaults_are_a_strict_passthrough() {
         let mut frame = keyboard(0x89, ModifierState::LEFT_ALT);
         transform_for_destination(
-            &SourceMappingSettings::DEFAULT,
+            &InputSettings::DEFAULT,
             &DestinationMappingSettings::DEFAULT,
             &mut frame,
         );
@@ -335,7 +321,7 @@ mod tests {
 
     #[test]
     fn layout_adaptation_depends_on_both_source_and_destination() {
-        let mut source = SourceMappingSettings::DEFAULT;
+        let mut source = InputSettings::DEFAULT;
         source.physical_layout = PhysicalKeyboardLayout::JapaneseJis;
         let mut destination = DestinationMappingSettings::DEFAULT;
         destination.keyboard_layout = HostKeyboardLayout::Us;
@@ -346,7 +332,7 @@ mod tests {
 
     #[test]
     fn correction_layout_and_destination_remap_have_stable_order() {
-        let mut source = SourceMappingSettings::DEFAULT;
+        let mut source = InputSettings::DEFAULT;
         source.physical_layout = PhysicalKeyboardLayout::JapaneseJis;
         source.key_corrections[0] = KeyRemap {
             from: KeyUsage(0x04),
@@ -378,7 +364,7 @@ mod tests {
         frame.consumer = Some(ConsumerFrame {
             active: Some(ConsumerUsage(0xe9)),
         });
-        transform_for_destination(&SourceMappingSettings::DEFAULT, &destination, &mut frame);
+        transform_for_destination(&InputSettings::DEFAULT, &destination, &mut frame);
         assert!(frame.keyboard.unwrap().keys_down().is_empty());
         assert_eq!(frame.consumer.unwrap().active, None);
     }
@@ -388,7 +374,7 @@ mod tests {
         let mut destination = DestinationMappingSettings::DEFAULT;
         destination.modifier_preset = ModifierPreset::MacPhysicalPositions;
         let mut frame = keyboard(0x04, ModifierState::LEFT_ALT | ModifierState::RIGHT_GUI);
-        transform_for_destination(&SourceMappingSettings::DEFAULT, &destination, &mut frame);
+        transform_for_destination(&InputSettings::DEFAULT, &destination, &mut frame);
         assert_eq!(
             frame.keyboard.unwrap().modifiers,
             ModifierState::LEFT_GUI | ModifierState::RIGHT_ALT
@@ -409,11 +395,11 @@ mod tests {
             },
         };
         let mut exact = keyboard(0x06, ModifierState::LEFT_CTRL);
-        transform_for_destination(&SourceMappingSettings::DEFAULT, &destination, &mut exact);
+        transform_for_destination(&InputSettings::DEFAULT, &destination, &mut exact);
         assert_eq!(exact.keyboard.unwrap().modifiers, ModifierState::LEFT_GUI);
 
         let mut shifted = keyboard(0x06, ModifierState::LEFT_CTRL | ModifierState::LEFT_SHIFT);
-        transform_for_destination(&SourceMappingSettings::DEFAULT, &destination, &mut shifted);
+        transform_for_destination(&InputSettings::DEFAULT, &destination, &mut shifted);
         assert_eq!(
             shifted.keyboard.unwrap().modifiers,
             ModifierState::LEFT_CTRL | ModifierState::LEFT_SHIFT

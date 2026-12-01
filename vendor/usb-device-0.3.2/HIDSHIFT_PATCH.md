@@ -1,7 +1,7 @@
 # HIDShift local patch
 
 This is `usb-device` 0.3.2 with a minimal deferred EP0 extension used only by
-the optional dual-S3 Device firmware.
+the Device S3 firmware.
 
 The patch adds:
 
@@ -13,7 +13,5 @@ The patch adds:
 - a configurable non-zero `bConfigurationValue` that is advertised and
   handled by the core `GET_CONFIGURATION`/`SET_CONFIGURATION` state machine.
 
-The normal single-S3 firmware does not depend on this crate. The Device
-firmware also enables the upstream `control-buffer-256` feature so HID Feature
-reports up to the inter-chip protocol limit can be forwarded without
-truncation.
+The Device firmware enables the upstream `control-buffer-256` feature to
+forward HID Feature reports up to the inter-chip protocol limit.

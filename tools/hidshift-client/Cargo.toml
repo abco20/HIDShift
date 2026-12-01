@@ -9,4 +9,4 @@ publish = false
 debug-serial = []
 
 [dependencies]
-hidshift = { path = "../..", features = ["dual-s3-wired"] }
+hidshift = { path = "../.." }

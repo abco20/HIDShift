@@ -2,9 +2,8 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Sender;
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::gpio::{Input, InputConfig, Pull};
-use hidshift::runtime::RUNTIME_INPUT_QUEUE_CAPACITY;
 use hidshift::runtime::RuntimeTickPending;
-use hidshift::runtime::message::RuntimeInputMessage;
+use hidshift::runtime::message::ControlMessage;
 use hidshift::target_control::{BootRecoveryAction, BootRecoveryControl, TargetSwitchControl};
 
 pub const TARGET_BUTTON_SAMPLE_MS: u64 = 5;
@@ -16,12 +15,7 @@ pub const BOOT_FACTORY_RESET_HOLD_MS: u64 = 5_000;
 
 #[embassy_executor::task]
 pub async fn control_task(
-    sender: Sender<
-        'static,
-        CriticalSectionRawMutex,
-        RuntimeInputMessage,
-        RUNTIME_INPUT_QUEUE_CAPACITY,
-    >,
+    sender: crate::runtime_task::ControlSender,
     factory_reset: Sender<'static, CriticalSectionRawMutex, (), 1>,
     tick_pending: &'static RuntimeTickPending,
     button_pin: esp_hal::peripherals::GPIO0<'static>,
@@ -66,7 +60,7 @@ pub async fn control_task(
             BootRecoveryAction::Suppress => {}
             BootRecoveryAction::Normal => {
                 if let Some(intent) = target_control.target_button_sample(pressed, now_ms) {
-                    let message = RuntimeInputMessage::ButtonIntent { intent, now_ms };
+                    let message = ControlMessage::ButtonIntent { intent, now_ms };
                     log::info!("firmware: target button runtime_input {:?}", message);
                     sender.send(message).await;
                 }
@@ -84,7 +78,7 @@ pub async fn control_task(
             // absolute and the next accepted tick evaluates them again.
             if tick_pending.try_mark_pending()
                 && sender
-                    .try_send(RuntimeInputMessage::Tick {
+                    .try_send(ControlMessage::Tick {
                         now_ms: now.as_millis(),
                     })
                     .is_err()

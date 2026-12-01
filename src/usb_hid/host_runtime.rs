@@ -1,5 +1,6 @@
 use crate::ids::{DeviceId, InterfaceId};
-use crate::input::{InputFrame, StandardInputFrame};
+use crate::input::StandardInputFrame;
+use crate::runtime::message::ControlMessage;
 use crate::runtime::message::RuntimeInputMessage;
 use crate::usb_hid::frame::{UsbInputFrameError, decode_standard_input_frame};
 use crate::usb_hid::output::{KeyboardLedOutputError, KeyboardLedOutputReport};
@@ -121,11 +122,11 @@ impl<const FIELDS: usize, const EVENTS: usize> UsbHidInterfaceRuntimeSession<FIE
     }
 
     pub fn connected_message(&self) -> RuntimeInputMessage {
-        RuntimeInputMessage::UsbHidInterfaceConnected {
+        RuntimeInputMessage::Control(ControlMessage::UsbHidInterfaceConnected {
             interface_id: self.interface_id(),
             device_id: self.device_id(),
             led_output: self.led_output,
-        }
+        })
     }
 
     pub fn capture_input_report<'a>(
@@ -140,8 +141,8 @@ impl<const FIELDS: usize, const EVENTS: usize> UsbHidInterfaceRuntimeSession<FIE
         report: UsbHidInputReport<'_>,
     ) -> Result<RuntimeInputMessage, UsbHidInterfaceRuntimeInputError> {
         let frame = self.input_frame(report)?;
-        Ok(RuntimeInputMessage::BridgeEvent(
-            crate::bridge::BridgeEvent::InputFrame(InputFrame::Standard(frame)),
+        Ok(RuntimeInputMessage::Realtime(
+            crate::runtime::message::RealtimeInput::Standard(frame),
         ))
     }
 
@@ -167,8 +168,6 @@ impl<const FIELDS: usize, const EVENTS: usize> UsbHidInterfaceRuntimeSession<FIE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::BridgeEvent;
-    use crate::input::InputFrame;
     use crate::runtime::RuntimeInput;
     use crate::usb_hid::report::{FIELD_FLAG_VARIABLE, ReportField, USAGE_PAGE_KEYBOARD};
 
@@ -184,7 +183,7 @@ mod tests {
 
         assert_eq!(
             session.connected_message(),
-            RuntimeInputMessage::UsbHidInterfaceConnected {
+            RuntimeInputMessage::Control(ControlMessage::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DeviceId(7),
                 led_output: Some(KeyboardLedOutputReport {
@@ -194,7 +193,7 @@ mod tests {
                     caps_lock_bit: Some(crate::usb_hid::output::BitPos::new(0, 1)),
                     scroll_lock_bit: Some(crate::usb_hid::output::BitPos::new(0, 2)),
                 }),
-            }
+            })
         );
     }
 
@@ -270,7 +269,7 @@ mod tests {
         let input = session.input_message(report).unwrap();
         let normalized = session.input_frame(report).unwrap();
 
-        let RuntimeInput::BridgeEvent(BridgeEvent::InputFrame(InputFrame::Standard(frame))) =
+        let RuntimeInput::Realtime(crate::runtime::message::RealtimeInput::Standard(frame)) =
             input.as_runtime_input()
         else {
             panic!("expected standard input frame");

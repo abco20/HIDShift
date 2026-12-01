@@ -9,13 +9,11 @@ use crate::management::{
     ManagementResponsePayload, ManagementResult, ManagementSchema, ManagementSetting,
     ManagementStatus, ManagementUsbDevice, ManagementUsbStatus,
 };
-#[cfg(feature = "dual-s3-wired")]
 use crate::management::{
     ManagementMirrorCandidate, ManagementOutputTarget, ManagementOutputTargetStatus,
     ManagementUsbPresentationKind,
 };
 use crate::output_target::OutputTarget;
-#[cfg(feature = "dual-s3-wired")]
 use crate::output_target::{MirrorCandidateId, StoredMirrorTarget};
 use crate::settings::{
     SETTING_COUNT, SETTINGS_SCHEMA_HASH, SETTINGS_SCHEMA_VERSION, SettingId, SettingScope,
@@ -214,7 +212,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                         ManagementResult::InvalidSetting
                     }
                 }
-                #[cfg(feature = "dual-s3-wired")]
                 ManagementCommand::SelectOutputTarget(target) => {
                     let output_target = target.to_output_target();
                     if output_target.validate().is_err()
@@ -232,20 +229,16 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                         ManagementResult::Ok
                     }
                 }
-                #[cfg(feature = "dual-s3-wired")]
                 ManagementCommand::GetOutputTargetStatus => ManagementResult::Ok,
                 // Update mode is handled exclusively by the local Host UART.
-                #[cfg(feature = "dual-s3-wired")]
                 ManagementCommand::EnterDeviceUpdateMode(_) => ManagementResult::Unavailable,
-                #[cfg(feature = "dual-s3-wired")]
                 ManagementCommand::GetMirrorCandidate(candidate) => {
-                    if self.mirror_candidates.get(candidate).is_some() {
+                    if self.mirror.mirror_candidates.get(candidate).is_some() {
                         ManagementResult::Ok
                     } else {
                         ManagementResult::NotFound
                     }
                 }
-                #[cfg(feature = "dual-s3-wired")]
                 ManagementCommand::SetMirrorTarget(candidate) => {
                     if let (Some(profile_hash), Some(stable_id)) = (
                         self.mirror_profile_hash(candidate),
@@ -269,7 +262,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                         ManagementResult::NotFound
                     }
                 }
-                #[cfg(feature = "dual-s3-wired")]
                 ManagementCommand::ClearMirrorTarget => {
                     self.bridge.set_mirror_target(None);
                     self.push_storage_snapshot(commands, StoragePersistPriority::Critical)?;
@@ -278,7 +270,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     }
                     ManagementResult::Ok
                 }
-                #[cfg(feature = "dual-s3-wired")]
                 ManagementCommand::SetWiredHostLink { ble_host } => {
                     if ble_host.is_some_and(|host| {
                         !valid_management_host::<HOSTS>(host)
@@ -321,18 +312,23 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     .unwrap_or(ManagementResponsePayload::None)
             }
             ManagementCommand::GetDiagnostics => {
-                ManagementResponsePayload::Diagnostics(self.diagnostics)
+                ManagementResponsePayload::Diagnostics(self.diagnostics_state.diagnostics)
             }
             ManagementCommand::GetHostTiming(host_id) if result == ManagementResult::Ok => {
                 let index = host_id.0.saturating_sub(1) as usize;
                 ManagementResponsePayload::HostTiming(ManagementHostTiming {
                     host_id,
-                    last_connected_seconds: self.host_last_connected_seconds[index],
-                    last_disconnected_seconds: self.host_last_disconnected_seconds[index],
-                    last_disconnect_reason: self.host_last_disconnect_reason[index],
+                    last_connected_seconds: self.diagnostics_state.host_last_connected_seconds
+                        [index],
+                    last_disconnected_seconds: self
+                        .diagnostics_state
+                        .host_last_disconnected_seconds[index],
+                    last_disconnect_reason: self.diagnostics_state.host_last_disconnect_reason
+                        [index],
                 })
             }
             ManagementCommand::GetHistory { index } => self
+                .diagnostics_state
                 .history
                 .iter()
                 .rev()
@@ -350,12 +346,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 firmware_minor: crate::FIRMWARE_VERSION_MINOR,
                 firmware_patch: crate::FIRMWARE_VERSION_PATCH,
                 capabilities: crate::management::MANAGEMENT_CAPABILITY_COMPANION_EVENTS
-                    | if cfg!(feature = "dual-s3-wired") {
-                        crate::management::MANAGEMENT_CAPABILITY_DUAL_S3_WIRED
-                            | crate::management::MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS
-                    } else {
-                        0
-                    },
+                    | crate::management::MANAGEMENT_CAPABILITY_DUAL_S3_WIRED
+                    | crate::management::MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS,
             }),
             ManagementCommand::GetClientSession => ManagementResponsePayload::ClientSession(
                 crate::management::ManagementClientSession {
@@ -377,7 +369,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     value: self.setting_value(id, target).unwrap_or_default(),
                 })
             }
-            #[cfg(feature = "dual-s3-wired")]
             ManagementCommand::SelectOutputTarget(_)
             | ManagementCommand::GetOutputTargetStatus
             | ManagementCommand::SetMirrorTarget(_)
@@ -387,7 +378,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     self.management_output_target_status(),
                 )
             }
-            #[cfg(feature = "dual-s3-wired")]
             ManagementCommand::GetMirrorCandidate(candidate) if result == ManagementResult::Ok => {
                 self.management_mirror_candidate(candidate)
                     .map(ManagementResponsePayload::MirrorCandidate)
@@ -417,15 +407,14 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         status
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     fn management_mirror_candidate(
         &self,
         candidate: MirrorCandidateId,
     ) -> Option<ManagementMirrorCandidate> {
-        let metadata = self.mirror_candidates.get(candidate)?;
+        let metadata = self.mirror.mirror_candidates.get(candidate)?;
         let selected = self.selected_mirror_candidate() == Some(candidate);
-        let active = self.active_mirror_target == Some(candidate)
-            && !self.presentation_transition_pending
+        let active = self.mirror.active_mirror_target == Some(candidate)
+            && !self.mirror.presentation_transition_pending
             && self.bridge.state().output_target.active == Some(OutputTarget::Wired);
         Some(ManagementMirrorCandidate {
             candidate,
@@ -441,7 +430,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         })
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     pub fn management_output_target_status(&self) -> ManagementOutputTargetStatus {
         let target = self.bridge.state().output_target;
         let mut ready_ble_mask = 0u8;
@@ -459,8 +447,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 == crate::output_target::OutputTargetAvailability::Ready,
             ready_ble_mask,
             effective_presentation: if target.active == Some(OutputTarget::Wired)
-                && !self.presentation_transition_pending
-                && self.active_mirror_target.is_some()
+                && !self.mirror.presentation_transition_pending
+                && self.mirror.active_mirror_target.is_some()
             {
                 ManagementUsbPresentationKind::Mirror
             } else {
@@ -813,37 +801,27 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         target: OutputTarget,
     ) -> Option<&mut crate::key_mapping::DestinationMappingSettings> {
         match target {
-            OutputTarget::Wired => {
-                #[cfg(feature = "dual-s3-wired")]
-                {
-                    Some(&mut self.wired_mapping)
-                }
-                #[cfg(not(feature = "dual-s3-wired"))]
-                {
-                    None
-                }
-            }
+            OutputTarget::Wired => Some(&mut self.wired_mapping),
             OutputTarget::Ble(host_id) => self.bridge.host_mapping_mut(host_id),
         }
     }
 }
 
-const fn valid_management_host<const HOSTS: usize>(host_id: HostId) -> bool {
+pub(super) const fn valid_management_host<const HOSTS: usize>(host_id: HostId) -> bool {
     host_id.0 != 0 && (host_id.0 as usize) <= HOSTS && (host_id.0 as usize) <= 4
 }
 
-const fn management_command_requires_storage(command: &ManagementCommand) -> bool {
-    match command {
+pub(super) const fn management_command_requires_storage(command: &ManagementCommand) -> bool {
+    matches!(
+        command,
         ManagementCommand::SelectHost(_)
-        | ManagementCommand::StartPairing(_)
-        | ManagementCommand::ForgetHost(_)
-        | ManagementCommand::SetHostName { .. }
-        | ManagementCommand::SetSetting { .. } => true,
-        #[cfg(feature = "dual-s3-wired")]
-        ManagementCommand::SelectOutputTarget(_)
-        | ManagementCommand::SetMirrorTarget(_)
-        | ManagementCommand::ClearMirrorTarget
-        | ManagementCommand::SetWiredHostLink { .. } => true,
-        _ => false,
-    }
+            | ManagementCommand::StartPairing(_)
+            | ManagementCommand::ForgetHost(_)
+            | ManagementCommand::SetHostName { .. }
+            | ManagementCommand::SetSetting { .. }
+            | ManagementCommand::SelectOutputTarget(_)
+            | ManagementCommand::SetMirrorTarget(_)
+            | ManagementCommand::ClearMirrorTarget
+            | ManagementCommand::SetWiredHostLink { .. }
+    )
 }

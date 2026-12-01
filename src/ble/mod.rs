@@ -1,3 +1,7 @@
+pub mod connection;
+pub mod notify;
+pub mod runtime;
+
 use crate::bridge::{BridgeEvent, keyboard_led_event_from_ble_output};
 use crate::ids::HostId;
 use crate::reports::{BleKeyboardOutputError, KEYBOARD_REPORT_ID, ReportKind};

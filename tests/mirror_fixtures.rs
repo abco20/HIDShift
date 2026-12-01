@@ -1,5 +1,3 @@
-#![cfg(feature = "dual-s3-wired")]
-
 use hidshift::mirror::{MirrorRejectReason, validate_mirror_image};
 
 const PROFILE_A: &[u8] = include_bytes!("../e2e/fixtures/mirror/composite-a.hsmi");

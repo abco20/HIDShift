@@ -74,16 +74,10 @@ compiled descriptors and verify the firmware schema version/count/hash before
 showing values. Wire IDs are stable numeric values; display labels and command
 keys are not used as persistent identifiers.
 
-## Product domains and synchronization
+## Input profiles and destination settings
 
 Input profiles retain physical-layout and device-correction settings for up to
 eight USB devices. Destination settings are separate and target Wired USB or a
 BLE host slot; they hold the host layout, modifier policy, key/consumer remaps,
 and exact shortcut remaps. Mirror raw forwarding does not use these normalized
-input settings. The remaining `experimental-domain` types cover future
-destination synchronization and firmware-update work.
-
-The revision codec represents changes with a domain mask and wrapping revisions
-for summary, sessions, destinations, inputs, system, wired, and support. The Web
-client already loads a summary first and fetches details lazily; firmware event
-delivery and revision-driven refetch remain adapter work.
+input settings.

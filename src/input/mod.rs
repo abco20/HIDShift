@@ -23,7 +23,7 @@ pub use vendor::{HidDirection, MAX_VENDOR_REPORT_SIZE, VendorHidFrame};
 
 use crate::ids::{DeviceId, InterfaceId};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PhysicalInputState {
     pub keyboard: PhysicalKeyboardState,
     pub mouse: PhysicalMouseState,
@@ -52,7 +52,7 @@ pub enum InputFrame {
     Vendor(VendorHidFrame),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StandardInputFrame {
     pub device_id: DeviceId,
     pub interface_id: InterfaceId,

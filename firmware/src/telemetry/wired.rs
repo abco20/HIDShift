@@ -11,7 +11,11 @@ use hidshift::e2e::{
 };
 use hidshift::input::InputFrame;
 use hidshift::interchip::usb_input::UsbCompletionTiming;
-use hidshift::runtime::message::RuntimeInputMessage;
+
+use hidshift::runtime::message::RealtimeInput;
+
+use crate::runtime_task::{Input, REALTIME};
+use crate::telemetry::InputTrace;
 
 const PENDING_TRACES: usize = 64;
 const VALUES_PER_LINE: usize = 12;
@@ -33,7 +37,6 @@ struct Injection {
     interval_us: u16,
     frame: InputFrame,
     ingress_us: u64,
-    runtime_path: bool,
 }
 
 static INJECTION: ProbeSignal<Injection> = Signal::new();
@@ -48,7 +51,6 @@ pub struct SourceTiming {
     pub runtime_queue_full: u16,
     pub runtime_submit_total_us: u64,
     pub runtime_submit_count: u16,
-    pub fast_retries: u32,
 }
 
 pub fn start_injection(
@@ -57,7 +59,6 @@ pub fn start_injection(
     interval_us: u16,
     frame: InputFrame,
     ingress_us: u64,
-    runtime_path: bool,
 ) {
     begin(sequence, reports);
     INJECTION.signal(Injection {
@@ -66,7 +67,6 @@ pub fn start_injection(
         interval_us,
         frame,
         ingress_us,
-        runtime_path,
     });
 }
 
@@ -75,9 +75,12 @@ pub async fn wait_for_injection() -> SourceTiming {
 }
 
 #[embassy_executor::task]
-pub async fn injection_task(sender: super::mirror_uart_task::RuntimeSender) {
+pub async fn injection_task() {
     loop {
         let request = INJECTION.wait().await;
+        let InputFrame::Standard(frame) = request.frame else {
+            continue;
+        };
         let started = Instant::now();
         let mut timing = SourceTiming::default();
         for index in 0..request.reports {
@@ -90,36 +93,21 @@ pub async fn injection_task(sender: super::mirror_uart_task::RuntimeSender) {
                 let late = ingress_us.saturating_sub(deadline.as_micros());
                 timing.deadline_late_total_us += late;
                 timing.deadline_late_max_us = timing.deadline_late_max_us.max(late);
-                crate::e2e_telemetry::record_ingress(request.sequence, ingress_us);
+                crate::telemetry::stamps::record_ingress(request.sequence, ingress_us);
             }
             let submitted = Instant::now();
             let trace =
-                WiredInputTrace::new(request.sequence, index, ingress_us, sender.len() as u8);
-            loop {
-                let path = if request.runtime_path {
-                    crate::WiredIngress::Runtime
-                } else {
-                    crate::try_wired_fast_input(&request.frame, Some(trace))
-                };
-                match path {
-                    crate::WiredIngress::Accepted => break,
-                    crate::WiredIngress::Busy => {
-                        // A thread-mode owner must get CPU time to finish.
-                        // Sending another normal message here keeps its queue
-                        // nonempty and prevents the fast path from recovering.
-                        timing.fast_retries = timing.fast_retries.saturating_add(1);
-                        Timer::after_micros(50).await;
-                    }
-                    crate::WiredIngress::Runtime => {
-                        let before_send = Instant::now();
-                        timing.runtime_queue_full += u16::from(sender.is_full());
-                        timing.runtime_submit_count += 1;
-                        send_runtime_input(&sender, &request.frame, trace).await;
-                        timing.runtime_submit_total_us += before_send.elapsed().as_micros();
-                        break;
-                    }
-                }
-            }
+                WiredInputTrace::new(request.sequence, index, ingress_us, REALTIME.len() as u8);
+            timing.runtime_queue_full += u16::from(REALTIME.is_full());
+            timing.runtime_submit_count += 1;
+            REALTIME
+                .send(Input {
+                    report: RealtimeInput::Standard(frame),
+                    reader: None,
+                    trace: InputTrace { wired: Some(trace) },
+                })
+                .await;
+            timing.runtime_submit_total_us += submitted.elapsed().as_micros();
             timing.submit_max_us = timing.submit_max_us.max(submitted.elapsed().as_micros());
             // If output catches up after several missed deadlines, let the UART
             // and USB readers run between injections already due.
@@ -128,20 +116,6 @@ pub async fn injection_task(sender: super::mirror_uart_task::RuntimeSender) {
         timing.duration_us = started.elapsed().as_micros();
         INJECTION_DONE.signal(timing);
     }
-}
-
-#[inline(never)]
-async fn send_runtime_input(
-    sender: &super::mirror_uart_task::RuntimeSender,
-    frame: &InputFrame,
-    trace: WiredInputTrace,
-) {
-    sender
-        .send(RuntimeInputMessage::MeasuredWiredInput {
-            event: hidshift::BridgeEvent::InputFrame(frame.clone()),
-            trace,
-        })
-        .await;
 }
 
 type SampleBuffer = [WiredLatencySample; WIRED_LATENCY_REPORTS_MAX as usize];

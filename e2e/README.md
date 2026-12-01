@@ -76,7 +76,7 @@ Timestamped JSON results are written to ignored files in `e2e/results/`.
 `e2e/baseline.json` is the only tracked performance reference. Do not update it
 from a short or otherwise unrepresentative run.
 
-## Dual-S3 Wired and Mirror E2E
+## Wired and Mirror E2E
 
 `e2e/mirror-runner` flashes both S3 boards, uses normalized UART injection for
 Fallback HID, and registers synthetic `.hsmi` candidates for dynamic Mirror
@@ -90,9 +90,9 @@ Fallback recovers.
 
 A normal flashing run erases the Host settings partition and Device Mirror
 profile partition first, so every run exercises fresh Profile A/B commits.
-The dual-S3 hardware-E2E Host uses volatile settings storage to keep its
-controller-less BLE test configuration from pausing the UART link;
-Device S3 profile flash and reboot persistence are still exercised.
+The Mirror runner builds its Host image with volatile settings storage so it
+can run without pausing the UART link for flash writes. Device S3 profile flash
+and reboot persistence are exercised by the suite.
 
 ```sh
 cargo run --manifest-path e2e/mirror-runner/Cargo.toml -- \
@@ -135,7 +135,8 @@ checks that the Device re-enumerates as Wired HID. Set
 Update both images together for the USB completion
 measurements. To repeat a run, invoke `e2e/mirror-runner` with
 `--wired-performance-only --reuse-firmware` and the Host port.
-`--wired-runtime-path` routes injections through the ordinary runtime.
+All Wired injections use the realtime input queue. `--wired-runtime-path`
+is retained for use with older firmware.
 `--wired-async-uart` forces `write_async` even with FIFO space so its call
 duration can be compared with the default synchronous writes.
 
@@ -149,10 +150,10 @@ completed phase so an interrupted run retains its earlier results.
 
 The `*_stages` and stream `stages` fields split ingress, input processing,
 UART dequeue, TX FIFO write, and echo receipt. The input-received timestamp
-marks the runtime dequeue or the fast path's acquisition of the runtime state.
+marks the realtime queue dequeue.
 `uart_write_async` is null when all measured writes were synchronous.
 Device-local fields show queue-to-endpoint-write time for the oldest measured
 input in each USB transfer, and endpoint-write-to-XFRC time on the Device clock.
 Coalesced inputs share those values. Queue depths and `source_timing` distinguish
 pending Device inputs, Host injection deadline lateness, and runtime queue waits.
-`source_timing.fast_retries` counts retries while the Wired fast path is busy.
+Current firmware reports zero `source_timing.fast_retries`.

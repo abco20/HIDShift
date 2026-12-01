@@ -1,16 +1,14 @@
 # HIDShift
 
-HIDShift turns an ESP32-S3 into a USB-to-BLE bridge for keyboards, mice, and
-consumer controls. Input is sent only to the selected BLE host.
-
-The standard build uses one ESP32-S3. An optional two-board build can also
-switch between BLE and wired USB and mirror a USB HID device.
+HIDShift bridges USB keyboards, mice, and consumer controls to the selected
+BLE or wired USB target. Host S3 handles USB inputs and BLE. Add a Device S3
+for wired USB output and HID mirroring.
 
 ## Quick start
 
 Hardware:
 
-- ESP32-S3
+- ESP32-S3 for the Host
 - USB OTG D- on GPIO19 and D+ on GPIO20
 - Active-low control button on GPIO0
 - A stable 5 V supply for the board and attached USB devices
@@ -24,6 +22,8 @@ mise run firmware:flash
 ```
 
 Direct HID devices, composite devices, and one level of USB hub are supported.
+Pair a BLE host with a 3–8 second GPIO0 press, then use a short press to select it.
+For wired USB output, follow the [Dual-S3 wiring and Device setup](docs/dual-s3.md).
 
 ## Controls
 

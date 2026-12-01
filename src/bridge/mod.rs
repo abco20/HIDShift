@@ -1,20 +1,23 @@
+mod capacity;
 mod host_state;
+
+pub use capacity::ControlDemand;
 mod pairing;
 
+use crate::dataplane::{ActiveRoute, DataPlane, StandardReportReady};
+pub use crate::dataplane::{BridgeStats, SuppressionState};
 use crate::ids::{DeviceId, HostId, InterfaceId};
 use crate::input::{
-    ConsumerState, InputAggregator, InputFrame, KeyboardLedState, KeyboardSuppression,
-    MouseButtons, MouseMovement, PhysicalInputState, StandardInputFrame,
+    InputFrame, KeyboardLedState, MouseMovement, PhysicalInputState, StandardInputFrame,
 };
 use crate::output_target::OutputTarget;
-#[cfg(feature = "dual-s3-wired")]
 use crate::output_target::{
     BLE_TARGET_READINESS_POLICY, OutputTargetAvailability, OutputTargetState, StoredOutputTarget,
     StoredPresentationConfig, next_ready_computer_target,
 };
 use crate::reports::{
-    BleKeyboardLedOutputReport, BleKeyboardOutputError, ConsumerReport, KEYBOARD_6KRO_KEY_CAPACITY,
-    Keyboard6KroReport, MouseReport, ReportKind, StandardHidReport,
+    BleKeyboardLedOutputReport, BleKeyboardOutputError, ConsumerReport, Keyboard6KroReport,
+    MouseReport, ReportKind, StandardHidReport,
 };
 use crate::storage::{StorageError, StorageState, StoredBond};
 
@@ -31,7 +34,8 @@ pub struct UsbHidInterfaceRegistration {
     pub keyboard_led_sink: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, Eq, PartialEq)]
 pub struct Bridge<const HOSTS: usize> {
     state: BridgeState<HOSTS>,
 }
@@ -66,11 +70,12 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
 
     pub fn prepare_for_quiesce(&mut self) -> Result<(), BridgeError> {
         self.state
+            .data_plane
             .suppression
             .keyboard
-            .capture_from(&self.state.input.keyboard)?;
-        self.state.suppression.mouse_buttons = self.state.input.mouse.buttons;
-        self.state.suppression.consumer = self.state.input.consumer;
+            .capture_from(&self.state.data_plane.input.keyboard)?;
+        self.state.data_plane.suppression.mouse_buttons = self.state.data_plane.input.mouse.buttons;
+        self.state.data_plane.suppression.consumer = self.state.data_plane.input.consumer;
         Ok(())
     }
 
@@ -87,10 +92,9 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         event: BridgeEvent,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
-        let mut next = self.clone();
+        self.validate_event(&event, ACTIONS)?;
         let mut next_actions = heapless::Vec::new();
-        next.handle_event_in_place(event, &mut next_actions)?;
-        *self = next;
+        self.handle_event_in_place(event, &mut next_actions)?;
         *out = next_actions;
         Ok(())
     }
@@ -100,38 +104,35 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         event: BridgeEvent,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
+        if let BridgeEvent::InputFrame(frame) = event {
+            return self.handle_input_frame(frame, out);
+        }
+        let result = self.handle_control_event(event, out);
+        if result.is_ok() {
+            self.refresh_data_route();
+        }
+        result
+    }
+
+    fn handle_control_event<const ACTIONS: usize>(
+        &mut self,
+        event: BridgeEvent,
+        out: &mut heapless::Vec<BridgeAction, ACTIONS>,
+    ) -> Result<(), BridgeError> {
         match event {
-            BridgeEvent::InputFrame(frame) => self.handle_input_frame(frame, out),
+            BridgeEvent::InputFrame(_) => unreachable!("input frames use the data plane"),
             BridgeEvent::HostConnected { host_id } => {
                 self.state.hosts.on_connected(host_id)?;
-                #[cfg(feature = "dual-s3-wired")]
                 self.refresh_selected_target_availability();
                 self.push_status(out)
             }
             BridgeEvent::HostDisconnected { host_id } => {
-                #[cfg(not(feature = "dual-s3-wired"))]
-                let should_fallback = self.state.hosts.active_target() == Some(host_id)
-                    && self.can_send(host_id, ReportKind::Keyboard);
-                #[cfg(feature = "dual-s3-wired")]
                 let should_fallback =
                     self.state.output_target.active == Some(OutputTarget::Ble(host_id));
                 self.state.hosts.on_disconnected(host_id);
-                #[cfg(feature = "dual-s3-wired")]
                 self.refresh_selected_target_availability();
-                if should_fallback {
-                    #[cfg(not(feature = "dual-s3-wired"))]
-                    if let Some(target) = self
-                        .state
-                        .hosts
-                        .next_ready_target_after(Some(host_id), ReportKind::Keyboard)
-                    {
-                        self.transition_ble_target(target, None, out)?;
-                        return self.push_status(out);
-                    }
-                    #[cfg(feature = "dual-s3-wired")]
-                    if let Some(target) = self.next_ready_output_target() {
-                        return self.transition_output_target(target, None, out);
-                    }
+                if should_fallback && let Some(target) = self.next_ready_output_target() {
+                    return self.transition_output_target(target, None, out);
                 }
                 self.push_status(out)
             }
@@ -152,7 +153,6 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
                     self.state.pairable_host = None;
                     push_action(out, BridgeAction::RejectPairing { host_id })?;
                 }
-                #[cfg(feature = "dual-s3-wired")]
                 self.refresh_selected_target_availability();
                 self.push_status(out)
             }
@@ -165,7 +165,6 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
                 if persist {
                     push_action(out, BridgeAction::PersistProfiles)?;
                 }
-                #[cfg(feature = "dual-s3-wired")]
                 self.refresh_selected_target_availability();
                 self.push_status(out)
             }
@@ -186,7 +185,6 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
                     Ok(())
                 }
             }
-            #[cfg(feature = "dual-s3-wired")]
             BridgeEvent::WiredKeyboardLedChanged { leds } => {
                 self.state.wired_keyboard_leds = leds;
                 if self.state.output_target.selected == OutputTarget::Wired {
@@ -205,16 +203,16 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             BridgeEvent::PairingModeExpired { host_id } => self.expire_pairing_mode(host_id, out),
             BridgeEvent::ClearHost { host_id } => self.clear_host(host_id, out),
             BridgeEvent::SwitchTarget { target } => self.switch_target(target, out),
-            #[cfg(feature = "dual-s3-wired")]
             BridgeEvent::SelectOutputTarget { target } => self.select_output_target(target, out),
-            #[cfg(feature = "dual-s3-wired")]
             BridgeEvent::WiredAvailabilityChanged { availability } => {
                 self.wired_availability_changed(availability, out)
             }
             BridgeEvent::UsbDeviceRemoved { interface_id } => {
                 self.usb_device_removed(interface_id, out)
             }
-            BridgeEvent::ResetInputDevice { device_id } => self.reset_input_device(device_id, out),
+            BridgeEvent::ResetInputDevice { device_id } => {
+                self.reset_input_devices(core::slice::from_ref(&device_id), out)
+            }
         }
     }
 
@@ -224,8 +222,12 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
         let InputFrame::Standard(frame) = frame else {
-            self.state.stats.vendor_frames_ignored =
-                self.state.stats.vendor_frames_ignored.saturating_add(1);
+            self.state.data_plane.stats.vendor_frames_ignored = self
+                .state
+                .data_plane
+                .stats
+                .vendor_frames_ignored
+                .saturating_add(1);
             return Ok(());
         };
 
@@ -237,153 +239,52 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         frame: StandardInputFrame,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
-        let prepared_input_devices = self.state.input_devices.prepare_frame(&frame)?;
-        let aggregate = prepared_input_devices.aggregate(&self.state.input_devices);
-        let mut next_keyboard = None;
-        let mut next_keyboard_suppression = None;
-        let mut next_mouse = None;
-        let mut next_mouse_suppression = None;
-        let mut next_consumer = None;
-        let mut next_consumer_suppression = None;
-        let mut next_stats = self.state.stats;
-        let mut next_out = out.clone();
-
-        if frame.keyboard.is_some() {
-            let mut keyboard_state = self.state.input.keyboard.clone();
-            let mut keyboard_suppression = self.state.suppression.keyboard.clone();
-            keyboard_state.apply_state(&aggregate.keyboard, &mut keyboard_suppression)?;
-
-            let suppressed = keyboard_suppression
-                .suppress_visible_after(&keyboard_state, KEYBOARD_6KRO_KEY_CAPACITY)?;
-            if suppressed != 0 {
-                next_stats.keyboard_reports_truncated =
-                    next_stats.keyboard_reports_truncated.saturating_add(1);
-            }
-
-            if let Some(target) = self.ready_active_target(ReportKind::Keyboard) {
-                let build =
-                    Keyboard6KroReport::from_physical_state(&keyboard_state, &keyboard_suppression);
-                debug_assert!(!build.truncated);
+        let target = self.state.data_plane.route().output_target();
+        let prepared =
+            self.state
+                .data_plane
+                .prepare_standard_frame(frame, None, ACTIONS - out.len())?;
+        let batch = self.state.data_plane.commit_input(prepared);
+        if let (Some(target), crate::dataplane::DataPlaneOutput::Standard { reports, .. }) =
+            (target, batch)
+        {
+            for (report, reason) in reports {
                 push_action(
-                    &mut next_out,
+                    out,
                     BridgeAction::Notify {
                         target,
-                        report: StandardHidReport::Keyboard(build.report),
-                        reason: if keyboard_contains_release(
-                            &self.state.input.keyboard,
-                            &keyboard_state,
-                        ) {
-                            NotifyReason::InputRelease
-                        } else {
-                            NotifyReason::Input
-                        },
-                    },
-                )?;
-            } else {
-                next_stats.input_reports_dropped_no_ready_target = next_stats
-                    .input_reports_dropped_no_ready_target
-                    .saturating_add(1);
-            }
-            next_keyboard = Some(keyboard_state);
-            next_keyboard_suppression = Some(keyboard_suppression);
-        }
-
-        if let Some(mouse) = frame.mouse {
-            let mouse_state = aggregate.mouse;
-            let mouse_suppression = self
-                .state
-                .suppression
-                .mouse_buttons
-                .intersection(mouse_state.buttons);
-            let visible_buttons = mouse_state.buttons.without(mouse_suppression);
-            let buttons_changed = self.state.input.mouse.buttons != mouse_state.buttons;
-            if buttons_changed || mouse.movement != MouseMovement::neutral() {
-                if let Some(target) = self.ready_active_target(ReportKind::Mouse) {
-                    let released_buttons =
-                        self.state.input.mouse.buttons.bits() & !mouse_state.buttons.bits() != 0;
-                    push_action(
-                        &mut next_out,
-                        BridgeAction::Notify {
-                            target,
-                            report: StandardHidReport::Mouse(MouseReport::from_frame(
-                                visible_buttons,
-                                mouse.movement,
-                            )),
-                            reason: if released_buttons || buttons_changed {
-                                NotifyReason::InputEdge
-                            } else {
-                                NotifyReason::Input
-                            },
-                        },
-                    )?;
-                } else if mouse.movement != MouseMovement::neutral() {
-                    next_stats.mouse_movements_dropped =
-                        next_stats.mouse_movements_dropped.saturating_add(1);
-                }
-            }
-            next_mouse = Some(mouse_state);
-            next_mouse_suppression = Some(mouse_suppression);
-        }
-
-        if frame.consumer.is_some() {
-            let consumer_state = aggregate.consumer;
-            let mut consumer_suppression = self.state.suppression.consumer;
-            if consumer_state.active != consumer_suppression.active {
-                consumer_suppression.active = None;
-            }
-            if let Some(target) = self.ready_active_target(ReportKind::Consumer) {
-                let visible_consumer = if consumer_state.active == consumer_suppression.active {
-                    None
-                } else {
-                    consumer_state.active
-                };
-                let report = match visible_consumer {
-                    Some(usage) => ConsumerReport::from_usage(usage),
-                    None => ConsumerReport::release(),
-                };
-                push_action(
-                    &mut next_out,
-                    BridgeAction::Notify {
-                        target,
-                        report: StandardHidReport::Consumer(report),
-                        reason: if self.state.input.consumer.active.is_some()
-                            && consumer_state.active.is_none()
-                        {
-                            NotifyReason::InputRelease
-                        } else {
-                            NotifyReason::Input
-                        },
+                        report,
+                        reason,
                     },
                 )?;
             }
-            next_consumer = Some(consumer_state);
-            next_consumer_suppression = Some(consumer_suppression);
         }
-
-        self.state
-            .input_devices
-            .commit_frame(prepared_input_devices);
-        if let Some(keyboard) = next_keyboard {
-            self.state.input.keyboard = keyboard;
-        }
-        if let Some(suppression) = next_keyboard_suppression {
-            self.state.suppression.keyboard = suppression;
-        }
-        if let Some(mouse) = next_mouse {
-            self.state.input.mouse = mouse;
-        }
-        if let Some(suppression) = next_mouse_suppression {
-            self.state.suppression.mouse_buttons = suppression;
-        }
-        if let Some(consumer) = next_consumer {
-            self.state.input.consumer = consumer;
-        }
-        if let Some(suppression) = next_consumer_suppression {
-            self.state.suppression.consumer = suppression;
-        }
-        self.state.stats = next_stats;
-        *out = next_out;
         Ok(())
+    }
+
+    pub(crate) fn data_plane_mut(&mut self) -> &mut DataPlane {
+        &mut self.state.data_plane
+    }
+
+    pub(crate) fn refresh_data_route(&mut self) {
+        let (route, ready, mapping) = match self.state.output_target.active {
+            Some(OutputTarget::Wired) => (ActiveRoute::Wired, StandardReportReady::ALL, None),
+            Some(OutputTarget::Ble(host)) => (
+                ActiveRoute::Ble(host),
+                StandardReportReady::new(
+                    self.can_send(host, ReportKind::Keyboard),
+                    self.can_send(host, ReportKind::Mouse),
+                    self.can_send(host, ReportKind::Consumer),
+                ),
+                self.state.hosts.host(host).map(|host| host.mapping),
+            ),
+            None => (ActiveRoute::None, StandardReportReady::NONE, None),
+        };
+        self.state.data_plane.set_route(
+            route,
+            ready,
+            mapping.unwrap_or(crate::key_mapping::DestinationMappingSettings::DEFAULT),
+        );
     }
 
     fn switch_target<const ACTIONS: usize>(
@@ -391,17 +292,9 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         target: HostId,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
-        #[cfg(feature = "dual-s3-wired")]
-        self.select_output_target(OutputTarget::Ble(target), out)?;
-        #[cfg(not(feature = "dual-s3-wired"))]
-        self.transition_ble_target(target, Some(NotifyReason::TargetSwitchRelease), out)?;
-        #[cfg(feature = "dual-s3-wired")]
-        return Ok(());
-        #[cfg(not(feature = "dual-s3-wired"))]
-        self.push_status(out)
+        self.select_output_target(OutputTarget::Ble(target), out)
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     fn select_output_target<const ACTIONS: usize>(
         &mut self,
         target: OutputTarget,
@@ -410,7 +303,6 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         self.transition_output_target(target, Some(NotifyReason::TargetSwitchRelease), out)
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     fn transition_output_target<const ACTIONS: usize>(
         &mut self,
         target: OutputTarget,
@@ -430,11 +322,12 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             self.push_release_target(active, reason, out)?;
         }
         self.state
+            .data_plane
             .suppression
             .keyboard
-            .capture_from(&self.state.input.keyboard)?;
-        self.state.suppression.mouse_buttons = self.state.input.mouse.buttons;
-        self.state.suppression.consumer = self.state.input.consumer;
+            .capture_from(&self.state.data_plane.input.keyboard)?;
+        self.state.data_plane.suppression.mouse_buttons = self.state.data_plane.input.mouse.buttons;
+        self.state.data_plane.suppression.consumer = self.state.data_plane.input.consumer;
 
         let operation_id = self
             .state
@@ -469,7 +362,6 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         self.push_status(out)
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     fn wired_availability_changed<const ACTIONS: usize>(
         &mut self,
         availability: OutputTargetAvailability,
@@ -498,34 +390,6 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         }
         push_action(out, BridgeAction::AllowPairing { host_id })?;
         self.push_status(out)
-    }
-
-    #[cfg(not(feature = "dual-s3-wired"))]
-    fn transition_ble_target<const ACTIONS: usize>(
-        &mut self,
-        target: HostId,
-        release_previous: Option<NotifyReason>,
-        out: &mut heapless::Vec<BridgeAction, ACTIONS>,
-    ) -> Result<bool, BridgeError> {
-        if self.state.hosts.active_target() == Some(target) {
-            return Ok(false);
-        }
-        if let Some(old_host) = self.state.hosts.active_target()
-            && let Some(reason) = release_previous
-        {
-            self.push_release_reports(old_host, reason, out)?;
-        }
-        self.state
-            .suppression
-            .keyboard
-            .capture_from(&self.state.input.keyboard)?;
-        self.state.suppression.mouse_buttons = self.state.input.mouse.buttons;
-        self.state.suppression.consumer = self.state.input.consumer;
-        self.state.hosts.set_active_target(target)?;
-        push_action(out, BridgeAction::ActivateInput { host_id: target })?;
-        self.apply_active_host_leds(out)?;
-        push_action(out, BridgeAction::PersistProfiles)?;
-        Ok(true)
     }
 
     fn expire_pairing_mode<const ACTIONS: usize>(
@@ -557,7 +421,6 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         }
         let removed = self.state.hosts.clear_host(host_id);
         if removed {
-            #[cfg(feature = "dual-s3-wired")]
             if self.state.wired_ble_host == Some(host_id) {
                 self.state.wired_ble_host = None;
             }
@@ -576,25 +439,33 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         interface_id: InterfaceId,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
-        let previous_input = self.state.input.clone();
+        let previous_input = self.state.data_plane.input;
         self.state.remove_usb_hid_interface(interface_id);
-        self.state.input_devices.remove_interface(interface_id);
-        self.state.input = self.state.input_devices.aggregate().clone();
+        self.state
+            .data_plane
+            .input_devices
+            .remove_interface(interface_id);
+        self.state.data_plane.input = *self.state.data_plane.input_devices.aggregate();
 
         self.emit_input_removal_updates(&previous_input, out)?;
         self.push_status(out)
     }
 
-    fn reset_input_device<const ACTIONS: usize>(
+    pub(crate) fn reset_input_devices<const ACTIONS: usize>(
         &mut self,
-        device_id: DeviceId,
+        device_ids: &[DeviceId],
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
-        let previous_input = self.state.input.clone();
-        if !self.state.input_devices.remove_device(device_id) {
+        let previous_input = self.state.data_plane.input;
+        if !self
+            .state
+            .data_plane
+            .input_devices
+            .remove_devices(device_ids)
+        {
             return Ok(());
         }
-        self.state.input = self.state.input_devices.aggregate().clone();
+        self.state.data_plane.input = *self.state.data_plane.input_devices.aggregate();
         self.emit_input_removal_updates(&previous_input, out)
     }
 
@@ -602,7 +473,6 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         &self,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
-        #[cfg(feature = "dual-s3-wired")]
         if self.state.output_target.selected == OutputTarget::Wired {
             return self.push_usb_keyboard_leds(self.state.wired_keyboard_leds, out);
         }
@@ -648,20 +518,22 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
         let reason = NotifyReason::UsbDeviceRemovedRelease;
-        let keyboard = self.state.input.keyboard.to_frame()?;
+        let keyboard = self.state.data_plane.input.keyboard.to_frame()?;
         self.state
+            .data_plane
             .input
             .keyboard
-            .apply_frame(&keyboard, &mut self.state.suppression.keyboard)?;
+            .apply_frame(&keyboard, &mut self.state.data_plane.suppression.keyboard)?;
 
-        if previous_input.keyboard != self.state.input.keyboard
+        if previous_input.keyboard != self.state.data_plane.input.keyboard
             && let Some(target) = self.ready_active_target(ReportKind::Keyboard)
         {
             let visible = self
                 .state
+                .data_plane
                 .input
                 .keyboard
-                .visible_against(&self.state.suppression.keyboard);
+                .visible_against(&self.state.data_plane.suppression.keyboard);
             push_action(
                 out,
                 BridgeAction::Notify {
@@ -674,20 +546,22 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             )?;
         }
 
-        self.state.suppression.mouse_buttons = self
+        self.state.data_plane.suppression.mouse_buttons = self
             .state
+            .data_plane
             .suppression
             .mouse_buttons
-            .intersection(self.state.input.mouse.buttons);
-        if previous_input.mouse.buttons != self.state.input.mouse.buttons
+            .intersection(self.state.data_plane.input.mouse.buttons);
+        if previous_input.mouse.buttons != self.state.data_plane.input.mouse.buttons
             && let Some(target) = self.ready_active_target(ReportKind::Mouse)
         {
             let visible_buttons = self
                 .state
+                .data_plane
                 .input
                 .mouse
                 .buttons
-                .without(self.state.suppression.mouse_buttons);
+                .without(self.state.data_plane.suppression.mouse_buttons);
             push_action(
                 out,
                 BridgeAction::Notify {
@@ -701,13 +575,15 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             )?;
         }
 
-        if self.state.input.consumer.active != self.state.suppression.consumer.active {
-            self.state.suppression.consumer.active = None;
+        if self.state.data_plane.input.consumer.active
+            != self.state.data_plane.suppression.consumer.active
+        {
+            self.state.data_plane.suppression.consumer.active = None;
         }
-        if previous_input.consumer.active != self.state.input.consumer.active
+        if previous_input.consumer.active != self.state.data_plane.input.consumer.active
             && let Some(target) = self.ready_active_target(ReportKind::Consumer)
         {
-            let report = match self.state.input.consumer.active {
+            let report = match self.state.data_plane.input.consumer.active {
                 Some(usage) => ConsumerReport::from_usage(usage),
                 None => ConsumerReport::release(),
             };
@@ -763,7 +639,6 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         Ok(())
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     fn push_release_target<const ACTIONS: usize>(
         &self,
         target: OutputTarget,
@@ -776,7 +651,6 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         }
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     fn push_neutral_reports<const ACTIONS: usize>(
         &self,
         target: OutputTarget,
@@ -815,23 +689,13 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
     }
 
     fn ready_active_target(&self, kind: ReportKind) -> Option<OutputTarget> {
-        #[cfg(feature = "dual-s3-wired")]
-        {
-            let target = self.state.output_target.active?;
-            match target {
-                OutputTarget::Wired => Some(target),
-                OutputTarget::Ble(host_id) => self.can_send(host_id, kind).then_some(target),
-            }
-        }
-        #[cfg(not(feature = "dual-s3-wired"))]
-        {
-            let host_id = self.state.hosts.active_target()?;
-            self.can_send(host_id, kind)
-                .then_some(OutputTarget::Ble(host_id))
+        let target = self.state.output_target.active?;
+        match target {
+            OutputTarget::Wired => Some(target),
+            OutputTarget::Ble(host_id) => self.can_send(host_id, kind).then_some(target),
         }
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     fn refresh_selected_target_availability(&mut self) {
         let availability = match self.state.output_target.selected {
             OutputTarget::Wired => self.state.wired_availability,
@@ -873,17 +737,9 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         {
             return true;
         }
-        #[cfg(feature = "dual-s3-wired")]
-        {
-            self.state.wired_availability != OutputTargetAvailability::Unavailable
-        }
-        #[cfg(not(feature = "dual-s3-wired"))]
-        {
-            false
-        }
+        self.state.wired_availability != OutputTargetAvailability::Unavailable
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     pub fn next_ready_output_target(&self) -> Option<OutputTarget> {
         let selected = self.state.output_target.selected;
         let wired_ready = self.state.wired_availability == OutputTargetAvailability::Ready;
@@ -901,7 +757,6 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         )
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     pub fn ble_target_ready(&self, host_id: HostId) -> bool {
         BLE_TARGET_READINESS_POLICY.is_ready(
             self.can_send(host_id, ReportKind::Keyboard),
@@ -910,29 +765,26 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         )
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     pub fn set_mirror_target(&mut self, target: Option<crate::output_target::StoredMirrorTarget>) {
         self.state.mirror_target = target;
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     pub fn set_wired_host_link(&mut self, host: Option<HostId>) {
         self.state.wired_ble_host = host;
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     pub fn begin_wired_presentation_transition(&mut self) -> Result<u32, BridgeError> {
         self.state
+            .data_plane
             .suppression
             .keyboard
-            .capture_from(&self.state.input.keyboard)?;
-        self.state.suppression.mouse_buttons = self.state.input.mouse.buttons;
-        self.state.suppression.consumer = self.state.input.consumer;
+            .capture_from(&self.state.data_plane.input.keyboard)?;
+        self.state.data_plane.suppression.mouse_buttons = self.state.data_plane.input.mouse.buttons;
+        self.state.data_plane.suppression.consumer = self.state.data_plane.input.consumer;
         self.state.wired_availability = OutputTargetAvailability::ConnectedNotReady;
         Ok(self.state.output_target.begin_transition())
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     pub fn hold_wired_presentation_transition(&mut self) {
         if self.state.wired_availability != OutputTargetAvailability::Unavailable {
             self.state.wired_availability = OutputTargetAvailability::ConnectedNotReady;
@@ -943,29 +795,24 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
     }
 
     pub fn storage_state(&self, generation: u32) -> Result<StorageState, StorageError> {
-        let storage = self.state.hosts.storage_state(generation)?;
-        #[cfg(feature = "dual-s3-wired")]
-        let mut storage = storage;
-        #[cfg(feature = "dual-s3-wired")]
-        {
-            storage.presentation = StoredPresentationConfig {
-                output_target: match self.state.output_target.selected {
-                    OutputTarget::Wired => StoredOutputTarget::Wired,
-                    OutputTarget::Ble(host_id) => StoredOutputTarget::Ble(
-                        host_id
-                            .validated()
-                            .map_err(|_| StorageError::InvalidHostId)?,
-                    ),
-                },
-                wired_ble_host: self
-                    .state
-                    .wired_ble_host
-                    .map(|host| host.validated())
-                    .transpose()
-                    .map_err(|_| StorageError::InvalidHostId)?,
-                mirror_target: self.state.mirror_target,
-            };
-        }
+        let mut storage = self.state.hosts.storage_state(generation)?;
+        storage.presentation = StoredPresentationConfig {
+            output_target: match self.state.output_target.selected {
+                OutputTarget::Wired => StoredOutputTarget::Wired,
+                OutputTarget::Ble(host_id) => StoredOutputTarget::Ble(
+                    host_id
+                        .validated()
+                        .map_err(|_| StorageError::InvalidHostId)?,
+                ),
+            },
+            wired_ble_host: self
+                .state
+                .wired_ble_host
+                .map(|host| host.validated())
+                .transpose()
+                .map_err(|_| StorageError::InvalidHostId)?,
+            mirror_target: self.state.mirror_target,
+        };
         Ok(storage)
     }
 
@@ -974,26 +821,37 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         storage: &StorageState,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
+        let selected = match (storage.presentation.output_target, storage.last_active_host) {
+            (StoredOutputTarget::Wired, Some(host_id)) => OutputTarget::Ble(host_id),
+            (stored, _) => stored.as_output_target(),
+        };
+        self.restore_storage_with_target(storage, storage.last_active_host, selected)?;
         out.clear();
-        self.state.hosts.restore(storage)?;
-        #[cfg(feature = "dual-s3-wired")]
-        {
-            self.state.output_target = OutputTargetState::new();
-            self.state.output_target.selected =
-                match (storage.presentation.output_target, storage.last_active_host) {
-                    (StoredOutputTarget::Wired, Some(host_id)) => OutputTarget::Ble(host_id),
-                    (stored, _) => stored.as_output_target(),
-                };
-            self.state.mirror_target = storage.presentation.mirror_target;
-            self.state.wired_ble_host = storage
-                .presentation
-                .wired_ble_host
-                .map(|slot| HostId(slot.get()));
-            if self.state.output_target.selected == OutputTarget::Wired {
-                self.state.hosts.clear_active_target();
-            }
+        Ok(())
+    }
+
+    pub(crate) fn restore_storage_with_target(
+        &mut self,
+        storage: &StorageState,
+        last_active_host: Option<HostId>,
+        selected: OutputTarget,
+    ) -> Result<(), BridgeError> {
+        storage.validate()?;
+        self.state
+            .hosts
+            .restore_with_active(storage, last_active_host)?;
+        self.state.output_target = OutputTargetState::new();
+        self.state.output_target.selected = selected;
+        self.state.mirror_target = storage.presentation.mirror_target;
+        self.state.wired_ble_host = storage
+            .presentation
+            .wired_ble_host
+            .map(|slot| HostId(slot.get()));
+        if self.state.output_target.selected == OutputTarget::Wired {
+            self.state.hosts.clear_active_target();
         }
         self.state.pairable_host = None;
+        self.refresh_data_route();
         Ok(())
     }
 }
@@ -1004,47 +862,32 @@ impl<const HOSTS: usize> Default for Bridge<HOSTS> {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, Eq, PartialEq)]
 pub struct BridgeState<const HOSTS: usize> {
-    pub input: PhysicalInputState,
-    pub input_devices: InputAggregator<BRIDGE_INPUT_INTERFACES_MAX>,
-    pub suppression: SuppressionState,
+    pub data_plane: DataPlane,
     pub usb_hid_interfaces:
         heapless::Vec<UsbHidInterfaceRegistration, BRIDGE_USB_HID_INTERFACES_MAX>,
     pub hosts: BleHostStateMachine<HOSTS>,
     pub pairable_host: Option<HostId>,
-    pub stats: BridgeStats,
-    #[cfg(feature = "dual-s3-wired")]
     pub output_target: OutputTargetState,
-    #[cfg(feature = "dual-s3-wired")]
     pub wired_availability: OutputTargetAvailability,
-    #[cfg(feature = "dual-s3-wired")]
     pub wired_keyboard_leds: KeyboardLedState,
-    #[cfg(feature = "dual-s3-wired")]
     pub wired_ble_host: Option<HostId>,
-    #[cfg(feature = "dual-s3-wired")]
     pub mirror_target: Option<crate::output_target::StoredMirrorTarget>,
 }
 
 impl<const HOSTS: usize> BridgeState<HOSTS> {
     pub const fn new() -> Self {
         Self {
-            input: PhysicalInputState::new(),
-            input_devices: InputAggregator::new(),
-            suppression: SuppressionState::new(),
+            data_plane: DataPlane::new(),
             usb_hid_interfaces: heapless::Vec::new(),
             hosts: BleHostStateMachine::new(),
             pairable_host: None,
-            stats: BridgeStats::new(),
-            #[cfg(feature = "dual-s3-wired")]
             output_target: OutputTargetState::new(),
-            #[cfg(feature = "dual-s3-wired")]
             wired_availability: OutputTargetAvailability::Unavailable,
-            #[cfg(feature = "dual-s3-wired")]
             wired_keyboard_leds: KeyboardLedState::empty(),
-            #[cfg(feature = "dual-s3-wired")]
             wired_ble_host: None,
-            #[cfg(feature = "dual-s3-wired")]
             mirror_target: None,
         }
     }
@@ -1088,54 +931,6 @@ impl<const HOSTS: usize> BridgeState<HOSTS> {
 }
 
 impl<const HOSTS: usize> Default for BridgeState<HOSTS> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SuppressionState {
-    pub keyboard: KeyboardSuppression,
-    pub mouse_buttons: MouseButtons,
-    pub consumer: ConsumerState,
-}
-
-impl SuppressionState {
-    pub const fn new() -> Self {
-        Self {
-            keyboard: KeyboardSuppression::new(),
-            mouse_buttons: MouseButtons::empty(),
-            consumer: ConsumerState::new(),
-        }
-    }
-}
-
-impl Default for SuppressionState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BridgeStats {
-    pub input_reports_dropped_no_ready_target: u32,
-    pub mouse_movements_dropped: u32,
-    pub keyboard_reports_truncated: u32,
-    pub vendor_frames_ignored: u32,
-}
-
-impl BridgeStats {
-    pub const fn new() -> Self {
-        Self {
-            input_reports_dropped_no_ready_target: 0,
-            mouse_movements_dropped: 0,
-            keyboard_reports_truncated: 0,
-            vendor_frames_ignored: 0,
-        }
-    }
-}
-
-impl Default for BridgeStats {
     fn default() -> Self {
         Self::new()
     }
@@ -1192,15 +987,12 @@ pub enum BridgeEvent {
     SwitchTarget {
         target: HostId,
     },
-    #[cfg(feature = "dual-s3-wired")]
     SelectOutputTarget {
         target: OutputTarget,
     },
-    #[cfg(feature = "dual-s3-wired")]
     WiredAvailabilityChanged {
         availability: OutputTargetAvailability,
     },
-    #[cfg(feature = "dual-s3-wired")]
     WiredKeyboardLedChanged {
         leds: KeyboardLedState,
     },
@@ -1231,11 +1023,9 @@ pub enum BridgeAction {
     ActivateInput {
         host_id: HostId,
     },
-    #[cfg(feature = "dual-s3-wired")]
     ActivateWired {
         operation_id: u32,
     },
-    #[cfg(feature = "dual-s3-wired")]
     EnsureFallback {
         operation_id: u32,
     },
@@ -1255,17 +1045,6 @@ pub enum NotifyReason {
     SafetyRelease,
 }
 
-fn keyboard_contains_release(
-    previous: &crate::input::PhysicalKeyboardState,
-    current: &crate::input::PhysicalKeyboardState,
-) -> bool {
-    previous
-        .keys()
-        .iter()
-        .any(|key| !current.keys().contains(key))
-        || !(previous.modifiers & !current.modifiers).is_empty()
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BridgeStatus {
     pub active_target: Option<HostId>,
@@ -1279,7 +1058,6 @@ pub enum BridgeError {
     HostState(HostStateError),
     Input(crate::input::InputError),
     Storage(StorageError),
-    #[cfg(feature = "dual-s3-wired")]
     InvalidOutputTarget,
 }
 
@@ -1351,7 +1129,11 @@ mod tests {
 
         assert!(actions.is_empty());
         assert_eq!(
-            bridge.state().stats.input_reports_dropped_no_ready_target,
+            bridge
+                .state()
+                .data_plane
+                .stats
+                .input_reports_dropped_no_ready_target,
             1
         );
     }
@@ -1391,9 +1173,10 @@ mod tests {
                     Keyboard6KroReport::from_visible_state(
                         &bridge
                             .state()
+                            .data_plane
                             .input
                             .keyboard
-                            .visible_against(&bridge.state().suppression.keyboard)
+                            .visible_against(&bridge.state().data_plane.suppression.keyboard)
                     )
                     .report
                 ),
@@ -1501,7 +1284,6 @@ mod tests {
         assert_eq!(bridge.state().hosts.active_target(), Some(host_c));
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     #[test]
     fn dual_s3_disconnect_fallback_updates_selected_and_active_target() {
         let mut bridge = ready_bridge();
@@ -1535,7 +1317,6 @@ mod tests {
         )));
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     #[test]
     fn wired_target_routes_exclusively_after_release_and_suppression() {
         let mut bridge = ready_bridge();
@@ -1607,7 +1388,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     #[test]
     fn selecting_wired_reuses_cached_ready_state() {
         let mut bridge = ready_bridge();
@@ -1644,7 +1424,6 @@ mod tests {
         )));
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     #[test]
     fn unavailable_wired_target_keeps_explicit_selection() {
         let mut bridge = ready_bridge();
@@ -1680,7 +1459,6 @@ mod tests {
         assert_eq!(bridge.state().output_target.active, None);
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     #[test]
     fn wired_keyboard_led_is_cached_and_applied_only_for_wired_selection() {
         let mut bridge = ready_bridge();
@@ -2130,7 +1908,6 @@ mod tests {
     #[test]
     fn usb_removal_emits_all_ready_release_reports_and_clears_state() {
         assert_usb_removal_releases_reports(OutputTarget::Ble(HOST_A));
-        #[cfg(feature = "dual-s3-wired")]
         assert_usb_removal_releases_reports(OutputTarget::Wired);
     }
 
@@ -2141,7 +1918,6 @@ mod tests {
             ReportKind::Consumer,
         ]);
         let mut actions = heapless::Vec::<BridgeAction, 12>::new();
-        #[cfg(feature = "dual-s3-wired")]
         if target == OutputTarget::Wired {
             bridge
                 .handle_event(
@@ -2220,9 +1996,12 @@ mod tests {
                 BridgeAction::StatusChanged(bridge.status()),
             ]
         );
-        assert!(bridge.state().input.keyboard.keys().is_empty());
-        assert_eq!(bridge.state().input.mouse.buttons, MouseButtons::empty());
-        assert_eq!(bridge.state().input.consumer.active, None);
+        assert!(bridge.state().data_plane.input.keyboard.keys().is_empty());
+        assert_eq!(
+            bridge.state().data_plane.input.mouse.buttons,
+            MouseButtons::empty()
+        );
+        assert_eq!(bridge.state().data_plane.input.consumer.active, None);
     }
 
     #[test]
@@ -2890,14 +2669,14 @@ mod tests {
 
         assert!(actions.is_empty());
         assert_eq!(
-            bridge.state().input.mouse.buttons,
+            bridge.state().data_plane.input.mouse.buttons,
             mouse_buttons(&[MouseButton::Right])
         );
         assert_eq!(
-            bridge.state().input.consumer.active,
+            bridge.state().data_plane.input.consumer.active,
             Some(ConsumerUsage(0x00ea))
         );
-        assert_eq!(bridge.state().stats.mouse_movements_dropped, 1);
+        assert_eq!(bridge.state().data_plane.stats.mouse_movements_dropped, 1);
     }
 
     #[test]
@@ -2940,6 +2719,7 @@ mod tests {
         assert!(
             bridge
                 .state()
+                .data_plane
                 .suppression
                 .keyboard
                 .contains_key(KeyUsage(0x0a))

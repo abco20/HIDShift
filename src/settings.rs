@@ -7,7 +7,6 @@ use crate::input::{KeyUsage, ModifierState};
 use crate::input_profile::InputProfileId;
 use crate::key_mapping::{
     ConsumerRemap, DestinationMappingSettings, KeyRemap, PhysicalKeyboardLayout,
-    SourceMappingSettings,
 };
 use crate::output_target::OutputTarget;
 
@@ -511,15 +510,7 @@ pub struct InputSettings {
 
 impl Default for InputSettings {
     fn default() -> Self {
-        Self {
-            physical_layout: PhysicalKeyboardLayout::Unspecified,
-            key_corrections: [KeyRemap::DISABLED; crate::key_mapping::KEY_REMAP_CAPACITY],
-            mouse_sensitivity_percent: 100,
-            scroll_multiplier_percent: 100,
-            consumer_corrections: [ConsumerRemap::DISABLED;
-                crate::key_mapping::CONSUMER_REMAP_CAPACITY],
-            target_switch_shortcut: KeyboardShortcut::DISABLED,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -533,14 +524,6 @@ impl InputSettings {
             crate::key_mapping::CONSUMER_REMAP_CAPACITY],
         target_switch_shortcut: KeyboardShortcut::DISABLED,
     };
-
-    pub const fn source_mapping(self) -> SourceMappingSettings {
-        let mut mapping = SourceMappingSettings::DEFAULT;
-        mapping.physical_layout = self.physical_layout;
-        mapping.key_corrections = self.key_corrections;
-        mapping.consumer_corrections = self.consumer_corrections;
-        mapping
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

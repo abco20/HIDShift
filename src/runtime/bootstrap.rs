@@ -1,7 +1,6 @@
 use crate::bridge::BridgeEvent;
 use crate::ids::HostId;
 use crate::reports::ReportKind;
-use crate::storage::StorageState;
 
 use super::{BridgeRuntime, RuntimeCommand, RuntimeError};
 
@@ -50,20 +49,6 @@ pub fn prepare_ready_host<
     Ok(())
 }
 
-pub fn storage_with_default_target(storage: &StorageState, default_host: HostId) -> StorageState {
-    let mut restored = storage.clone();
-    if storage.last_active_host.is_some() {
-        return restored;
-    }
-    #[cfg(feature = "dual-s3-wired")]
-    if storage.presentation.output_target == crate::output_target::StoredOutputTarget::Wired {
-        return restored;
-    }
-
-    restored.last_active_host = Some(default_host);
-    restored
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,41 +82,5 @@ mod tests {
                 ..
             }))
         ));
-    }
-
-    #[cfg(not(feature = "dual-s3-wired"))]
-    #[test]
-    fn default_target_is_selected_only_when_storage_has_no_active_host() {
-        let storage = StorageState::new(10);
-
-        let restored = storage_with_default_target(&storage, HostId(1));
-
-        assert_eq!(restored.last_active_host, Some(HostId(1)));
-        assert_eq!(restored.generation, 10);
-    }
-
-    #[test]
-    fn saved_active_host_is_not_replaced_by_default_target() {
-        let mut storage = StorageState::new(10);
-        storage.last_active_host = Some(HostId(2));
-
-        let restored = storage_with_default_target(&storage, HostId(1));
-
-        assert_eq!(restored.last_active_host, Some(HostId(2)));
-        assert_eq!(restored.generation, 10);
-    }
-
-    #[cfg(feature = "dual-s3-wired")]
-    #[test]
-    fn empty_dual_s3_storage_keeps_wired_default() {
-        let storage = StorageState::new(10);
-
-        let restored = storage_with_default_target(&storage, HostId(1));
-
-        assert_eq!(restored.last_active_host, None);
-        assert_eq!(
-            restored.presentation.output_target,
-            crate::output_target::StoredOutputTarget::Wired
-        );
     }
 }

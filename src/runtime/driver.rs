@@ -4,28 +4,25 @@
 //! same [`RuntimeCommandQueues`] through their async scheduler instead of
 //! implementing this non-blocking sink.
 
-#[cfg(feature = "dual-s3-wired")]
 use super::DeviceTaskCommand;
 use super::message::RuntimeInputMessage;
 use super::owner::{RuntimeOwner, RuntimeOwnerError};
 use super::{BleTaskCommand, RuntimeCommandQueues, StatusTaskCommand, UsbHostTaskCommand};
+use crate::bridge::ControlDemand;
+#[cfg(test)]
+use crate::runtime::message::ControlMessage;
 use crate::storage::{StoragePersistPriority, StorageState};
 
 pub trait RuntimeTaskSink {
     type Error;
 
-    fn reserve_batch<
-        const BLE: usize,
-        const USB: usize,
-        const STORAGE: usize,
-        const STATUS: usize,
-    >(
+    /// Reserve enough space for the planned batch before control state changes.
+    fn reserve_batch(
         &mut self,
-        queues: &RuntimeCommandQueues<BLE, USB, STORAGE, STATUS>,
+        demand: ControlDemand,
     ) -> Result<(), (RuntimeTaskKind, Self::Error)>;
 
     fn send_ble(&mut self, command: BleTaskCommand) -> Result<(), Self::Error>;
-    #[cfg(feature = "dual-s3-wired")]
     fn send_device(&mut self, command: DeviceTaskCommand) -> Result<(), Self::Error>;
     fn send_usb_host(&mut self, command: UsbHostTaskCommand) -> Result<(), Self::Error>;
     fn send_storage(
@@ -40,7 +37,6 @@ pub trait RuntimeTaskSink {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeTaskKind {
     Ble,
-    #[cfg(feature = "dual-s3-wired")]
     Device,
     UsbHost,
     Storage,
@@ -88,16 +84,24 @@ pub fn drive_runtime_message<
 where
     S: RuntimeTaskSink,
 {
-    let next_owner = owner.staged_message(message)?;
-    let queues = next_owner.queues();
-    sink.reserve_batch(queues)
-        .map_err(|(task, error)| RuntimeDriverError::Sink { task, error })?;
-    let storage = next_owner
+    if let Some(input) = message.realtime() {
+        let prepared = owner.prepare_realtime(input)?;
+        sink.reserve_batch(prepared.demand)
+            .map_err(|(task, error)| RuntimeDriverError::Sink { task, error })?;
+        owner.commit_realtime(prepared)?;
+    } else {
+        let input = message.as_runtime_input();
+        let demand = owner.control_demand(&input)?;
+        sink.reserve_batch(demand)
+            .map_err(|(task, error)| RuntimeDriverError::Sink { task, error })?;
+        owner.process_validated_control(input)?;
+    }
+    let queues = owner.queues();
+    let storage = owner
         .pending_storage_snapshot()
         .map_err(super::RuntimeError::from)
         .map_err(RuntimeOwnerError::from)?;
     dispatch_runtime_queues(queues, storage.as_ref(), sink)?;
-    *owner = next_owner;
     for effect in owner.queues().effects.iter().copied() {
         sink.apply_effect(effect);
     }
@@ -125,7 +129,6 @@ where
                 error,
             })?;
     }
-    #[cfg(feature = "dual-s3-wired")]
     for command in queues.device.iter().copied() {
         sink.send_device(command)
             .map_err(|error| RuntimeDriverError::Sink {
@@ -162,7 +165,7 @@ mod tests {
     use super::*;
     use crate::bridge::{BridgeEvent, NotifyReason};
     use crate::ids::{DeviceId, HostId, InterfaceId};
-    use crate::input::{InputFrame, KeyUsage, KeyboardFrame, ModifierState, StandardInputFrame};
+    use crate::input::{KeyUsage, KeyboardFrame, ModifierState, StandardInputFrame};
     use crate::reports::{BleHidReport, ReportKind};
     use crate::runtime::RuntimeEffect;
     use crate::runtime::StorageTaskCommand;
@@ -179,9 +182,9 @@ mod tests {
 
         drive_runtime_message(
             &mut owner,
-            &RuntimeInputMessage::BridgeEvent(BridgeEvent::InputFrame(InputFrame::Standard(
+            &RuntimeInputMessage::Realtime(crate::runtime::message::RealtimeInput::Standard(
                 keyboard_input(DeviceId(7), KeyUsage(0x04)),
-            ))),
+            )),
             &mut sink,
         )
         .unwrap();
@@ -200,23 +203,53 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "dual-s3-wired")]
+    #[test]
+    fn rejected_realtime_batch_keeps_input_state_and_can_be_retried() {
+        let mut owner = ready_owner();
+        let before = owner.clone();
+        let mut sink = RecordingSink {
+            fail_task: Some(RuntimeTaskKind::Ble),
+            ..RecordingSink::default()
+        };
+        let message =
+            RuntimeInputMessage::Realtime(crate::runtime::message::RealtimeInput::Standard(
+                keyboard_input(DeviceId(7), KeyUsage(4)),
+            ));
+
+        assert!(matches!(
+            drive_runtime_message(&mut owner, &message, &mut sink),
+            Err(RuntimeDriverError::Sink {
+                task: RuntimeTaskKind::Ble,
+                ..
+            })
+        ));
+        assert_eq!(owner, before);
+
+        sink.fail_task = None;
+        drive_runtime_message(&mut owner, &message, &mut sink).unwrap();
+        assert_eq!(sink.ble.len(), 1);
+    }
+
     #[test]
     fn drive_runtime_message_routes_wired_input_only_to_device_sink() {
         let mut owner = ready_owner();
         let mut sink = RecordingSink::default();
         for message in [
-            RuntimeInputMessage::BridgeEvent(BridgeEvent::SelectOutputTarget {
-                target: crate::output_target::OutputTarget::Wired,
-            }),
-            RuntimeInputMessage::DeviceUsbState(crate::interchip::UsbState {
-                attached: true,
-                configured: true,
-                fallback_active: true,
-                healthy: true,
-                active_profile_hash: 0,
-                error_code: 0,
-            }),
+            RuntimeInputMessage::Control(ControlMessage::BridgeEvent(
+                BridgeEvent::SelectOutputTarget {
+                    target: crate::output_target::OutputTarget::Wired,
+                },
+            )),
+            RuntimeInputMessage::Control(ControlMessage::DeviceUsbState(
+                crate::interchip::UsbState {
+                    attached: true,
+                    configured: true,
+                    fallback_active: true,
+                    healthy: true,
+                    active_profile_hash: 0,
+                    error_code: 0,
+                },
+            )),
         ] {
             drive_runtime_message(&mut owner, &message, &mut sink).unwrap();
         }
@@ -225,9 +258,9 @@ mod tests {
 
         drive_runtime_message(
             &mut owner,
-            &RuntimeInputMessage::BridgeEvent(BridgeEvent::InputFrame(InputFrame::Standard(
+            &RuntimeInputMessage::Realtime(crate::runtime::message::RealtimeInput::Standard(
                 keyboard_input(DeviceId(7), KeyUsage(0x04)),
-            ))),
+            )),
             &mut sink,
         )
         .unwrap();
@@ -252,11 +285,11 @@ mod tests {
 
         let err = drive_runtime_message(
             &mut owner,
-            &RuntimeInputMessage::UsbHidInterfaceConnected {
+            &RuntimeInputMessage::Control(ControlMessage::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DeviceId(7),
                 led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
-            },
+            }),
             &mut sink,
         )
         .unwrap_err();
@@ -275,21 +308,25 @@ mod tests {
         let mut owner = ready_owner_with_usb();
         let mut setup_sink = RecordingSink::default();
         for message in [
-            RuntimeInputMessage::BridgeEvent(BridgeEvent::HostConnected { host_id: HostId(2) }),
-            RuntimeInputMessage::BridgeEvent(BridgeEvent::HostSecurityChanged {
+            RuntimeInputMessage::Control(ControlMessage::BridgeEvent(BridgeEvent::HostConnected {
                 host_id: HostId(2),
-                encrypted: true,
-                bonded: true,
-                bond: None,
-            }),
-            RuntimeInputMessage::BridgeEvent(BridgeEvent::CccdChanged {
+            })),
+            RuntimeInputMessage::Control(ControlMessage::BridgeEvent(
+                BridgeEvent::HostSecurityChanged {
+                    host_id: HostId(2),
+                    encrypted: true,
+                    bonded: true,
+                    bond: None,
+                },
+            )),
+            RuntimeInputMessage::Control(ControlMessage::BridgeEvent(BridgeEvent::CccdChanged {
                 host_id: HostId(2),
                 report: ReportKind::Keyboard,
                 enabled: true,
-            }),
-            RuntimeInputMessage::BridgeEvent(BridgeEvent::InputFrame(InputFrame::Standard(
+            })),
+            RuntimeInputMessage::Realtime(crate::runtime::message::RealtimeInput::Standard(
                 keyboard_input(DeviceId(7), KeyUsage(0x04)),
-            ))),
+            )),
         ] {
             drive_runtime_message(&mut owner, &message, &mut setup_sink).unwrap();
         }
@@ -301,7 +338,9 @@ mod tests {
 
         let error = drive_runtime_message(
             &mut owner,
-            &RuntimeInputMessage::BridgeEvent(BridgeEvent::SwitchTarget { target: HostId(2) }),
+            &RuntimeInputMessage::Control(ControlMessage::BridgeEvent(BridgeEvent::SwitchTarget {
+                target: HostId(2),
+            })),
             &mut failing_sink,
         )
         .unwrap_err();
@@ -319,7 +358,7 @@ mod tests {
 
     #[test]
     fn log_level_effect_runs_only_after_successful_commit() {
-        let message = RuntimeInputMessage::ManagementRequest {
+        let message = RuntimeInputMessage::Control(ControlMessage::ManagementRequest {
             destination: crate::management::ManagementDestination::WiredHid,
             request: crate::management::ManagementRequest {
                 request_id: 9,
@@ -330,7 +369,7 @@ mod tests {
                 },
             },
             now_ms: 0,
-        };
+        });
         let mut owner = ready_owner();
         let before = owner.clone();
         let mut failed = RecordingSink {
@@ -357,14 +396,14 @@ mod tests {
 
         drive_runtime_message(
             &mut owner,
-            &RuntimeInputMessage::BleHostEvent {
+            &RuntimeInputMessage::Control(ControlMessage::BleHostEvent {
                 host_id: HostId(1),
                 event: RuntimeBleHostEvent::GattWrite {
                     encrypted: true,
                     attribute: crate::ble::BleHidAttribute::BootKeyboardOutputReport,
                     data: RuntimeBleGattWrite::from_slice(&[0b0000_0010]).unwrap(),
                 },
-            },
+            }),
             &mut sink,
         )
         .unwrap();
@@ -382,7 +421,6 @@ mod tests {
     #[derive(Default)]
     struct RecordingSink {
         ble: heapless::Vec<BleTaskCommand, 8>,
-        #[cfg(feature = "dual-s3-wired")]
         device: heapless::Vec<DeviceTaskCommand, 8>,
         usb: heapless::Vec<UsbHostTaskCommand, 8>,
         storage: heapless::Vec<StorageTaskCommand, 8>,
@@ -394,22 +432,16 @@ mod tests {
     impl RuntimeTaskSink for RecordingSink {
         type Error = SinkError;
 
-        fn reserve_batch<
-            const BLE: usize,
-            const USB: usize,
-            const STORAGE: usize,
-            const STATUS: usize,
-        >(
+        fn reserve_batch(
             &mut self,
-            queues: &RuntimeCommandQueues<BLE, USB, STORAGE, STATUS>,
+            demand: ControlDemand,
         ) -> Result<(), (RuntimeTaskKind, Self::Error)> {
             let rejected = match self.fail_task {
-                Some(RuntimeTaskKind::Ble) => !queues.ble.is_empty(),
-                #[cfg(feature = "dual-s3-wired")]
-                Some(RuntimeTaskKind::Device) => !queues.device.is_empty(),
-                Some(RuntimeTaskKind::UsbHost) => !queues.usb_host.is_empty(),
-                Some(RuntimeTaskKind::Storage) => !queues.storage.is_empty(),
-                Some(RuntimeTaskKind::Status) => !queues.status.is_empty(),
+                Some(RuntimeTaskKind::Ble) => demand.ble != 0,
+                Some(RuntimeTaskKind::Device) => demand.device != 0,
+                Some(RuntimeTaskKind::UsbHost) => demand.usb != 0,
+                Some(RuntimeTaskKind::Storage) => demand.storage != 0,
+                Some(RuntimeTaskKind::Status) => demand.status != 0,
                 None => false,
             };
             if rejected {
@@ -427,7 +459,6 @@ mod tests {
             Ok(())
         }
 
-        #[cfg(feature = "dual-s3-wired")]
         fn send_device(&mut self, command: DeviceTaskCommand) -> Result<(), Self::Error> {
             if self.fail_task == Some(RuntimeTaskKind::Device) {
                 return Err(SinkError::Rejected);
@@ -473,14 +504,20 @@ mod tests {
         let mut owner = TestOwner::new(0);
         let mut sink = RecordingSink::default();
         for message in [
-            RuntimeInputMessage::BridgeEvent(BridgeEvent::SwitchTarget { target: HostId(1) }),
-            RuntimeInputMessage::BridgeEvent(BridgeEvent::HostConnected { host_id: HostId(1) }),
-            RuntimeInputMessage::BridgeEvent(BridgeEvent::HostSecurityChanged {
+            RuntimeInputMessage::Control(ControlMessage::BridgeEvent(BridgeEvent::SwitchTarget {
+                target: HostId(1),
+            })),
+            RuntimeInputMessage::Control(ControlMessage::BridgeEvent(BridgeEvent::HostConnected {
                 host_id: HostId(1),
-                encrypted: true,
-                bonded: true,
-                bond: None,
-            }),
+            })),
+            RuntimeInputMessage::Control(ControlMessage::BridgeEvent(
+                BridgeEvent::HostSecurityChanged {
+                    host_id: HostId(1),
+                    encrypted: true,
+                    bonded: true,
+                    bond: None,
+                },
+            )),
         ] {
             drive_runtime_message(&mut owner, &message, &mut sink).unwrap();
         }
@@ -492,11 +529,13 @@ mod tests {
         ] {
             drive_runtime_message(
                 &mut owner,
-                &RuntimeInputMessage::BridgeEvent(BridgeEvent::CccdChanged {
-                    host_id: HostId(1),
-                    report,
-                    enabled: true,
-                }),
+                &RuntimeInputMessage::Control(ControlMessage::BridgeEvent(
+                    BridgeEvent::CccdChanged {
+                        host_id: HostId(1),
+                        report,
+                        enabled: true,
+                    },
+                )),
                 &mut sink,
             )
             .unwrap();
@@ -509,11 +548,11 @@ mod tests {
         let mut sink = RecordingSink::default();
         drive_runtime_message(
             &mut owner,
-            &RuntimeInputMessage::UsbHidInterfaceConnected {
+            &RuntimeInputMessage::Control(ControlMessage::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DeviceId(7),
                 led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
-            },
+            }),
             &mut sink,
         )
         .unwrap();

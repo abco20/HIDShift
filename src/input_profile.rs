@@ -109,8 +109,6 @@ pub struct InputProfile {
     pub connected: bool,
     pub last_seen: u64,
     pub settings: InputSettings,
-    mouse_remainders: MouseScaleRemainders,
-    shortcut_armed: bool,
 }
 
 impl InputProfile {
@@ -126,45 +124,57 @@ impl InputProfile {
             connected: false,
             last_seen,
             settings,
-            mouse_remainders: MouseScaleRemainders::ZERO,
-            shortcut_armed: true,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InputDynamicState {
+    mouse_remainders: MouseScaleRemainders,
+    shortcut_armed: bool,
+}
+
+impl InputDynamicState {
+    pub const NEW: Self = Self {
+        mouse_remainders: MouseScaleRemainders::ZERO,
+        shortcut_armed: true,
+    };
 
     pub(crate) fn apply_input(
         &mut self,
+        settings: &InputSettings,
         frame: &mut StandardInputFrame,
         destination: &DestinationMappingSettings,
     ) -> bool {
-        let shortcut = self.capture_target_switch_shortcut(frame);
-        self.transform(frame);
+        let shortcut = self.capture_target_switch_shortcut(settings, frame);
+        self.transform(settings, frame);
         if frame.keyboard.is_some() || frame.consumer.is_some() {
-            transform_for_destination(&self.settings.source_mapping(), destination, frame);
+            transform_for_destination(settings, destination, frame);
         }
         shortcut
     }
 
     /// Applies stateful device-owned pointer transforms before input aggregation.
-    pub fn transform(&mut self, frame: &mut StandardInputFrame) {
+    pub fn transform(&mut self, settings: &InputSettings, frame: &mut StandardInputFrame) {
         if let Some(mouse) = frame.mouse.as_mut() {
             mouse.movement.x = scale_i16_with_remainder(
                 mouse.movement.x,
-                self.settings.mouse_sensitivity_percent,
+                settings.mouse_sensitivity_percent,
                 &mut self.mouse_remainders.x,
             );
             mouse.movement.y = scale_i16_with_remainder(
                 mouse.movement.y,
-                self.settings.mouse_sensitivity_percent,
+                settings.mouse_sensitivity_percent,
                 &mut self.mouse_remainders.y,
             );
             mouse.movement.wheel = scale_i8_with_remainder(
                 mouse.movement.wheel,
-                self.settings.scroll_multiplier_percent,
+                settings.scroll_multiplier_percent,
                 &mut self.mouse_remainders.wheel,
             );
             mouse.movement.pan = scale_i8_with_remainder(
                 mouse.movement.pan,
-                self.settings.scroll_multiplier_percent,
+                settings.scroll_multiplier_percent,
                 &mut self.mouse_remainders.pan,
             );
         }
@@ -172,8 +182,12 @@ impl InputProfile {
 
     /// Detects and removes the device-owned target-switch chord before layout
     /// and remap transforms. Returns true once per complete press/release cycle.
-    pub fn capture_target_switch_shortcut(&mut self, frame: &mut StandardInputFrame) -> bool {
-        let shortcut = self.settings.target_switch_shortcut;
+    pub fn capture_target_switch_shortcut(
+        &mut self,
+        settings: &InputSettings,
+        frame: &mut StandardInputFrame,
+    ) -> bool {
+        let shortcut = settings.target_switch_shortcut;
         let Some(keyboard) = frame.keyboard.as_mut() else {
             return false;
         };
@@ -207,8 +221,12 @@ impl InputProfile {
         triggered
     }
 
-    pub fn target_switch_shortcut_would_trigger(&self, frame: &StandardInputFrame) -> bool {
-        let shortcut = self.settings.target_switch_shortcut;
+    pub fn target_switch_shortcut_would_trigger(
+        &self,
+        settings: &InputSettings,
+        frame: &StandardInputFrame,
+    ) -> bool {
+        let shortcut = settings.target_switch_shortcut;
         let Some(keyboard) = frame.keyboard.as_ref() else {
             return false;
         };
@@ -216,11 +234,6 @@ impl InputProfile {
             && shortcut.is_enabled()
             && keyboard.modifiers == shortcut.modifiers
             && keyboard.keys_down() == [shortcut.key]
-    }
-
-    pub fn reset_transform_state(&mut self) {
-        self.mouse_remainders = MouseScaleRemainders::ZERO;
-        self.shortcut_armed = true;
     }
 }
 
@@ -292,6 +305,14 @@ impl InputProfileRegistry {
         identity: InputIdentity,
         _now: u64,
     ) -> Result<InputProfileId, InputProfileError> {
+        if self.profiles.is_full()
+            && self
+                .profiles
+                .iter()
+                .all(|profile| profile.connected && profile.identity != identity)
+        {
+            return Err(InputProfileError::RegistryFullWithConnectedProfiles);
+        }
         let sequence = self.take_sequence();
         if let Some(profile) = self
             .profiles
@@ -336,7 +357,6 @@ impl InputProfileRegistry {
         let profile = self.get_mut(id).ok_or(InputProfileError::UnknownProfile)?;
         profile.connected = false;
         profile.last_seen = sequence;
-        profile.reset_transform_state();
         Ok(())
     }
 
@@ -426,6 +446,7 @@ mod tests {
 
     #[test]
     fn transform_keeps_fractional_mouse_movement_per_axis() {
+        let mut state = InputDynamicState::NEW;
         let id = InputProfileId::new(1).unwrap();
         let mut profile = InputProfile::restored(id, identity(1), 0, InputSettings::DEFAULT);
         profile.settings.mouse_sensitivity_percent = 50;
@@ -444,11 +465,11 @@ mod tests {
             }),
             consumer: None,
         };
-        profile.transform(&mut frame);
+        state.transform(&profile.settings, &mut frame);
         assert_eq!(frame.mouse.unwrap().movement.x, 0);
         frame.mouse.as_mut().unwrap().movement.x = 1;
         frame.mouse.as_mut().unwrap().movement.y = -1;
-        profile.transform(&mut frame);
+        state.transform(&profile.settings, &mut frame);
         assert_eq!(frame.mouse.unwrap().movement.x, 1);
         assert_eq!(frame.mouse.unwrap().movement.y, -1);
     }
@@ -469,6 +490,7 @@ mod tests {
 
     #[test]
     fn shortcut_requires_exact_modifiers_and_only_one_non_modifier_key() {
+        let mut state = InputDynamicState::NEW;
         let id = InputProfileId::new(1).unwrap();
         let mut profile = InputProfile::restored(id, identity(1), 0, InputSettings::DEFAULT);
         profile.settings.target_switch_shortcut = KeyboardShortcut::new(
@@ -478,22 +500,22 @@ mod tests {
         .unwrap();
 
         let mut missing = shortcut_frame(ModifierState::LEFT_CTRL, &[0x0e]);
-        assert!(!profile.capture_target_switch_shortcut(&mut missing));
+        assert!(!state.capture_target_switch_shortcut(&profile.settings, &mut missing));
         let mut extra_modifier = shortcut_frame(
             ModifierState::LEFT_CTRL | ModifierState::LEFT_SHIFT | ModifierState::LEFT_ALT,
             &[0x0e],
         );
-        assert!(!profile.capture_target_switch_shortcut(&mut extra_modifier));
+        assert!(!state.capture_target_switch_shortcut(&profile.settings, &mut extra_modifier));
         let mut extra_key = shortcut_frame(
             ModifierState::LEFT_CTRL | ModifierState::LEFT_SHIFT,
             &[0x0e, 0x04],
         );
-        assert!(!profile.capture_target_switch_shortcut(&mut extra_key));
+        assert!(!state.capture_target_switch_shortcut(&profile.settings, &mut extra_key));
         let mut exact = shortcut_frame(
             ModifierState::LEFT_CTRL | ModifierState::LEFT_SHIFT,
             &[0x0e],
         );
-        assert!(profile.capture_target_switch_shortcut(&mut exact));
+        assert!(state.capture_target_switch_shortcut(&profile.settings, &mut exact));
         let keyboard = exact.keyboard.unwrap();
         assert!(keyboard.modifiers.is_empty());
         assert!(keyboard.keys_down().is_empty());
@@ -501,27 +523,34 @@ mod tests {
 
     #[test]
     fn shortcut_repeat_is_suppressed_until_all_components_are_released() {
+        let mut state = InputDynamicState::NEW;
         let id = InputProfileId::new(1).unwrap();
         let mut profile = InputProfile::restored(id, identity(1), 0, InputSettings::DEFAULT);
         profile.settings.target_switch_shortcut =
             KeyboardShortcut::new(ModifierState::LEFT_CTRL, KeyUsage(0x0e)).unwrap();
         let mut press = shortcut_frame(ModifierState::LEFT_CTRL, &[0x0e]);
-        assert!(profile.capture_target_switch_shortcut(&mut press));
+        assert!(state.capture_target_switch_shortcut(&profile.settings, &mut press));
         let mut repeat = shortcut_frame(ModifierState::LEFT_CTRL, &[0x0e]);
-        assert!(!profile.capture_target_switch_shortcut(&mut repeat));
+        assert!(!state.capture_target_switch_shortcut(&profile.settings, &mut repeat));
         assert!(repeat.keyboard.unwrap().keys_down().is_empty());
         let mut key_release = shortcut_frame(ModifierState::LEFT_CTRL, &[]);
-        assert!(!profile.capture_target_switch_shortcut(&mut key_release));
+        assert!(!state.capture_target_switch_shortcut(&profile.settings, &mut key_release));
         let mut press_before_modifier_release = shortcut_frame(ModifierState::LEFT_CTRL, &[0x0e]);
-        assert!(!profile.capture_target_switch_shortcut(&mut press_before_modifier_release));
+        assert!(
+            !state.capture_target_switch_shortcut(
+                &profile.settings,
+                &mut press_before_modifier_release
+            )
+        );
         let mut all_released = shortcut_frame(ModifierState::empty(), &[]);
-        assert!(!profile.capture_target_switch_shortcut(&mut all_released));
+        assert!(!state.capture_target_switch_shortcut(&profile.settings, &mut all_released));
         let mut next_press = shortcut_frame(ModifierState::LEFT_CTRL, &[0x0e]);
-        assert!(profile.capture_target_switch_shortcut(&mut next_press));
+        assert!(state.capture_target_switch_shortcut(&profile.settings, &mut next_press));
     }
 
     #[test]
     fn shortcut_is_detected_before_remap() {
+        let mut state = InputDynamicState::NEW;
         let id = InputProfileId::new(1).unwrap();
         let mut profile = InputProfile::restored(id, identity(1), 0, InputSettings::DEFAULT);
         profile.settings.target_switch_shortcut =
@@ -531,13 +560,14 @@ mod tests {
             to: KeyUsage(0x05),
         };
         let mut frame = shortcut_frame(ModifierState::empty(), &[0x04]);
-        assert!(profile.capture_target_switch_shortcut(&mut frame));
-        profile.transform(&mut frame);
+        assert!(state.capture_target_switch_shortcut(&profile.settings, &mut frame));
+        state.transform(&profile.settings, &mut frame);
         assert!(frame.keyboard.unwrap().keys_down().is_empty());
     }
 
     #[test]
     fn shortcut_accepts_any_non_modifier_keyboard_usage() {
+        let mut state = InputDynamicState::NEW;
         let id = InputProfileId::new(1).unwrap();
         let mut profile = InputProfile::restored(id, identity(1), 0, InputSettings::DEFAULT);
         profile.settings.target_switch_shortcut =
@@ -545,7 +575,7 @@ mod tests {
 
         let mut frame = shortcut_frame(ModifierState::empty(), &[0xa3]);
 
-        assert!(profile.capture_target_switch_shortcut(&mut frame));
+        assert!(state.capture_target_switch_shortcut(&profile.settings, &mut frame));
         assert!(frame.keyboard.unwrap().keys_down().is_empty());
     }
 }

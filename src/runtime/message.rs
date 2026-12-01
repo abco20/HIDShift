@@ -1,6 +1,8 @@
 use crate::ble::{BleHidAttribute, BleHostAdapterEvent};
 use crate::bridge::BridgeEvent;
-use crate::ids::{DeviceId, HostId, InterfaceId};
+use crate::ids::{DeviceId, HostId, InterfaceId, ReportId};
+use crate::input::{InputFrame, StandardInputFrame};
+use crate::interchip::RawEndpointReport;
 use crate::management::{ManagementDestination, ManagementRequest};
 use crate::storage::{StorageHealth, StorageState, StoredBond};
 use crate::target_control::ButtonIntent;
@@ -8,14 +10,69 @@ use crate::usb_hid::output::KeyboardLedOutputReport;
 
 use super::{RUNTIME_BLE_GATT_WRITE_MAX_LEN, RuntimeDiagnosticsEvent, RuntimeInput};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RealtimeInput {
+    Standard(StandardInputFrame),
+    RawEndpoint {
+        device_id: DeviceId,
+        interface_id: InterfaceId,
+        report_id: Option<ReportId>,
+        report: RawEndpointReport,
+        standard: Option<StandardInputFrame>,
+    },
+}
+
+impl RealtimeInput {
+    pub const fn device_id(self) -> DeviceId {
+        match self {
+            Self::Standard(frame) => frame.device_id,
+            Self::RawEndpoint { device_id, .. } => device_id,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RuntimeInputMessage {
+    Realtime(RealtimeInput),
+    Control(ControlMessage),
+}
+
+impl RuntimeInputMessage {
+    pub fn as_runtime_input(&self) -> RuntimeInput<'_> {
+        match self {
+            Self::Realtime(input) => RuntimeInput::Realtime(*input),
+            Self::Control(control) => control.as_runtime_input(),
+        }
+    }
+
+    pub fn realtime(&self) -> Option<RealtimeInput> {
+        match self {
+            Self::Realtime(input) => Some(*input),
+            Self::Control(ControlMessage::BridgeEvent(BridgeEvent::InputFrame(
+                InputFrame::Standard(frame),
+            ))) => Some(RealtimeInput::Standard(*frame)),
+            Self::Control(_) => None,
+        }
+    }
+}
+
+impl TryFrom<RuntimeInput<'_>> for RuntimeInputMessage {
+    type Error = RuntimeInputMessageError;
+
+    fn try_from(input: RuntimeInput<'_>) -> Result<Self, Self::Error> {
+        match input {
+            RuntimeInput::BridgeEvent(BridgeEvent::InputFrame(InputFrame::Standard(frame))) => {
+                Ok(Self::Realtime(RealtimeInput::Standard(frame)))
+            }
+            RuntimeInput::Realtime(input) => Ok(Self::Realtime(input)),
+            input => ControlMessage::try_from(input).map(Self::Control),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ControlMessage {
     BridgeEvent(BridgeEvent),
-    #[cfg(all(feature = "dual-s3-wired", feature = "hardware-e2e"))]
-    MeasuredWiredInput {
-        event: BridgeEvent,
-        trace: crate::e2e::WiredInputTrace,
-    },
     ButtonIntent {
         intent: ButtonIntent,
         now_ms: u64,
@@ -54,27 +111,14 @@ pub enum RuntimeInputMessage {
     },
     DiagnosticsEvent(RuntimeDiagnosticsEvent),
     StorageHealthChanged(StorageHealth),
-    #[cfg(feature = "dual-s3-wired")]
     DeviceCommandRequested(crate::runtime::DeviceTaskCommand),
-    #[cfg(feature = "dual-s3-wired")]
     DeviceProfileResult(crate::interchip::ProfileResult),
-    #[cfg(feature = "dual-s3-wired")]
     MirrorEndpointOut(crate::interchip::RawEndpointReport),
-    #[cfg(feature = "dual-s3-wired")]
-    UsbEndpointIn {
-        device_id: DeviceId,
-        report: crate::interchip::RawEndpointReport,
-        standard: Option<crate::input::InputFrame>,
-    },
-    #[cfg(feature = "dual-s3-wired")]
     MirrorControlRequest(crate::interchip::MirrorControlRequest),
-    #[cfg(feature = "dual-s3-wired")]
     MirrorControlCompleted(crate::interchip::MirrorControlResponse),
-    #[cfg(all(feature = "dual-s3-wired", feature = "hardware-e2e"))]
+    #[cfg(feature = "hardware-e2e")]
     SyntheticMirrorControlResponse(crate::interchip::MirrorControlResponse),
-    #[cfg(feature = "dual-s3-wired")]
     DeviceUsbState(crate::interchip::UsbState),
-    #[cfg(feature = "dual-s3-wired")]
     MirrorCandidateRegistered {
         candidate: crate::output_target::MirrorCandidateId,
         stable_id: crate::output_target::MirrorStableId,
@@ -82,19 +126,16 @@ pub enum RuntimeInputMessage {
         synthetic: bool,
         source_device: Option<DeviceId>,
     },
-    #[cfg(feature = "dual-s3-wired")]
     MirrorSourceDisconnected {
         device_id: DeviceId,
     },
     RestoreStorage(&'static StorageState),
 }
 
-impl RuntimeInputMessage {
+impl ControlMessage {
     pub fn as_runtime_input(&self) -> RuntimeInput<'_> {
         match self {
             Self::BridgeEvent(event) => RuntimeInput::BridgeEvent(event.clone()),
-            #[cfg(all(feature = "dual-s3-wired", feature = "hardware-e2e"))]
-            Self::MeasuredWiredInput { event, .. } => RuntimeInput::BridgeEvent(event.clone()),
             Self::ButtonIntent { intent, now_ms } => RuntimeInput::ButtonIntent {
                 intent: *intent,
                 now_ms: *now_ms,
@@ -148,35 +189,18 @@ impl RuntimeInputMessage {
             },
             Self::DiagnosticsEvent(event) => RuntimeInput::DiagnosticsEvent(*event),
             Self::StorageHealthChanged(health) => RuntimeInput::StorageHealthChanged(*health),
-            #[cfg(feature = "dual-s3-wired")]
             Self::DeviceCommandRequested(command) => RuntimeInput::DeviceCommandRequested(*command),
-            #[cfg(feature = "dual-s3-wired")]
             Self::DeviceProfileResult(result) => RuntimeInput::DeviceProfileResult(*result),
-            #[cfg(feature = "dual-s3-wired")]
             Self::MirrorEndpointOut(report) => RuntimeInput::MirrorEndpointOut(*report),
-            #[cfg(feature = "dual-s3-wired")]
-            Self::UsbEndpointIn {
-                device_id,
-                report,
-                standard,
-            } => RuntimeInput::UsbEndpointIn {
-                device_id: *device_id,
-                report: *report,
-                standard: standard.clone(),
-            },
-            #[cfg(feature = "dual-s3-wired")]
             Self::MirrorControlRequest(request) => RuntimeInput::MirrorControlRequest(*request),
-            #[cfg(feature = "dual-s3-wired")]
             Self::MirrorControlCompleted(response) => {
                 RuntimeInput::MirrorControlCompleted(*response)
             }
-            #[cfg(all(feature = "dual-s3-wired", feature = "hardware-e2e"))]
+            #[cfg(feature = "hardware-e2e")]
             Self::SyntheticMirrorControlResponse(response) => {
                 RuntimeInput::SyntheticMirrorControlResponse(*response)
             }
-            #[cfg(feature = "dual-s3-wired")]
             Self::DeviceUsbState(state) => RuntimeInput::DeviceUsbState(*state),
-            #[cfg(feature = "dual-s3-wired")]
             Self::MirrorCandidateRegistered {
                 candidate,
                 stable_id,
@@ -190,7 +214,6 @@ impl RuntimeInputMessage {
                 synthetic: *synthetic,
                 source_device: *source_device,
             },
-            #[cfg(feature = "dual-s3-wired")]
             Self::MirrorSourceDisconnected { device_id } => {
                 RuntimeInput::MirrorSourceDisconnected {
                     device_id: *device_id,
@@ -201,11 +224,14 @@ impl RuntimeInputMessage {
     }
 }
 
-impl TryFrom<RuntimeInput<'_>> for RuntimeInputMessage {
+impl TryFrom<RuntimeInput<'_>> for ControlMessage {
     type Error = RuntimeInputMessageError;
 
     fn try_from(input: RuntimeInput<'_>) -> Result<Self, Self::Error> {
         match input {
+            RuntimeInput::BridgeEvent(BridgeEvent::InputFrame(InputFrame::Standard(_))) => {
+                Err(RuntimeInputMessageError::RealtimeInput)
+            }
             RuntimeInput::BridgeEvent(event) => Ok(Self::BridgeEvent(event)),
             RuntimeInput::ButtonIntent { intent, now_ms } => {
                 Ok(Self::ButtonIntent { intent, now_ms })
@@ -256,37 +282,21 @@ impl TryFrom<RuntimeInput<'_>> for RuntimeInputMessage {
             }
             RuntimeInput::DiagnosticsEvent(event) => Ok(Self::DiagnosticsEvent(event)),
             RuntimeInput::StorageHealthChanged(health) => Ok(Self::StorageHealthChanged(health)),
-            #[cfg(feature = "dual-s3-wired")]
             RuntimeInput::DeviceCommandRequested(command) => {
                 Ok(Self::DeviceCommandRequested(command))
             }
-            #[cfg(feature = "dual-s3-wired")]
             RuntimeInput::DeviceProfileResult(result) => Ok(Self::DeviceProfileResult(result)),
-            #[cfg(feature = "dual-s3-wired")]
             RuntimeInput::MirrorEndpointOut(report) => Ok(Self::MirrorEndpointOut(report)),
-            #[cfg(feature = "dual-s3-wired")]
-            RuntimeInput::UsbEndpointIn {
-                device_id,
-                report,
-                standard,
-            } => Ok(Self::UsbEndpointIn {
-                device_id,
-                report,
-                standard,
-            }),
-            #[cfg(feature = "dual-s3-wired")]
+            RuntimeInput::Realtime(_) => Err(RuntimeInputMessageError::RealtimeInput),
             RuntimeInput::MirrorControlRequest(request) => Ok(Self::MirrorControlRequest(request)),
-            #[cfg(feature = "dual-s3-wired")]
             RuntimeInput::MirrorControlCompleted(response) => {
                 Ok(Self::MirrorControlCompleted(response))
             }
-            #[cfg(all(feature = "dual-s3-wired", feature = "hardware-e2e"))]
+            #[cfg(feature = "hardware-e2e")]
             RuntimeInput::SyntheticMirrorControlResponse(response) => {
                 Ok(Self::SyntheticMirrorControlResponse(response))
             }
-            #[cfg(feature = "dual-s3-wired")]
             RuntimeInput::DeviceUsbState(state) => Ok(Self::DeviceUsbState(state)),
-            #[cfg(feature = "dual-s3-wired")]
             RuntimeInput::MirrorCandidateRegistered {
                 candidate,
                 stable_id,
@@ -300,7 +310,6 @@ impl TryFrom<RuntimeInput<'_>> for RuntimeInputMessage {
                 synthetic,
                 source_device,
             }),
-            #[cfg(feature = "dual-s3-wired")]
             RuntimeInput::MirrorSourceDisconnected { device_id } => {
                 Ok(Self::MirrorSourceDisconnected { device_id })
             }
@@ -410,6 +419,7 @@ impl RuntimeBleGattWrite {
 pub enum RuntimeInputMessageError {
     BleGattWriteTooLong,
     BorrowedStorage,
+    RealtimeInput,
 }
 
 #[cfg(test)]
@@ -433,21 +443,37 @@ mod tests {
 
         assert_eq!(
             message,
-            RuntimeInputMessage::BleHostEvent {
+            RuntimeInputMessage::Control(ControlMessage::BleHostEvent {
                 host_id: HostId(2),
                 event: RuntimeBleHostEvent::GattWrite {
                     encrypted: true,
                     attribute: BleHidAttribute::KeyboardOutputReport,
                     data: RuntimeBleGattWrite::from_slice(&[1, 2]).unwrap(),
                 },
-            }
+            })
+        );
+    }
+
+    #[test]
+    fn raw_input_round_trips_through_the_borrowed_runtime_boundary() {
+        let message = RuntimeInputMessage::Realtime(RealtimeInput::RawEndpoint {
+            device_id: DeviceId(2),
+            interface_id: InterfaceId(3),
+            report_id: Some(ReportId(4)),
+            report: RawEndpointReport::new(0x81, 1, &[4, 0xab]).unwrap(),
+            standard: None,
+        });
+
+        assert_eq!(
+            RuntimeInputMessage::try_from(message.as_runtime_input()),
+            Ok(message)
         );
     }
 
     #[test]
     fn boot_restore_message_borrows_static_storage() {
         static STORAGE: StorageState = StorageState::new(12);
-        let message = RuntimeInputMessage::RestoreStorage(&STORAGE);
+        let message = RuntimeInputMessage::Control(ControlMessage::RestoreStorage(&STORAGE));
 
         let RuntimeInput::RestoreStorage(restored) = message.as_runtime_input() else {
             panic!("expected storage restore input");
@@ -484,8 +510,9 @@ mod tests {
         ))
         .unwrap();
 
-        let RuntimeInputMessage::BridgeEvent(BridgeEvent::InputFrame(InputFrame::Vendor(frame))) =
-            message
+        let RuntimeInputMessage::Control(ControlMessage::BridgeEvent(BridgeEvent::InputFrame(
+            InputFrame::Vendor(frame),
+        ))) = message
         else {
             panic!("expected owned bridge event");
         };
@@ -498,7 +525,6 @@ mod tests {
         assert_eq!(frame.payload(), &[0xaa, 0xbb]);
     }
 
-    #[cfg(feature = "dual-s3-wired")]
     #[test]
     fn profile_result_message_reaches_runtime_without_transport_borrowing() {
         let result = crate::interchip::ProfileResult {
@@ -508,7 +534,7 @@ mod tests {
             reject_reason: 0,
             detail: 0,
         };
-        let message = RuntimeInputMessage::DeviceProfileResult(result);
+        let message = RuntimeInputMessage::Control(ControlMessage::DeviceProfileResult(result));
         assert_eq!(
             message.as_runtime_input(),
             RuntimeInput::DeviceProfileResult(result)
@@ -521,7 +547,7 @@ mod tests {
                 crc32: 2,
                 profile_hash: 3,
             });
-        let message = RuntimeInputMessage::DeviceCommandRequested(command);
+        let message = RuntimeInputMessage::Control(ControlMessage::DeviceCommandRequested(command));
         assert_eq!(
             message.as_runtime_input(),
             RuntimeInput::DeviceCommandRequested(command)
@@ -530,7 +556,7 @@ mod tests {
 
     #[test]
     fn owned_ble_event_borrows_payload_without_reallocation() {
-        let message = RuntimeInputMessage::BleHostEvent {
+        let message = RuntimeInputMessage::Control(ControlMessage::BleHostEvent {
             host_id: HostId(1),
             event: RuntimeBleHostEvent::GattWrite {
                 encrypted: true,
@@ -538,7 +564,7 @@ mod tests {
                 data: RuntimeBleGattWrite::from_slice(&[KeyboardLedState::CAPS_LOCK.bits()])
                     .unwrap(),
             },
-        };
+        });
 
         let RuntimeInput::BleHostEvent { host_id, event } = message.as_runtime_input() else {
             panic!("expected ble host input");

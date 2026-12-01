@@ -20,7 +20,7 @@ btleplug = "0.12"
 futures-util = "0.3"
 # Native discovery distinguishes the local USB HID route from BLE HID devices.
 hidapi = { version = "2.6.6", default-features = false, features = ["linux-native-basic-udev", "macos-shared-device", "windows-native"] }
-hidshift = { path = "../..", features = ["dual-s3-wired"] }
+hidshift = { path = "../.." }
 hidshift-client = { path = "../../tools/hidshift-client" }
 hidshift-manager-ui = { path = "../../manager-ui" }
 # The OS hostname labels and initializes this computer's BLE destination.

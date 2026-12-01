@@ -1,8 +1,7 @@
 use crate::ble::BleHidAttribute;
 use crate::ids::HostId;
-use crate::runtime::message::{
-    RuntimeBleGattWrite, RuntimeBleHostEvent, RuntimeInputMessage, RuntimeInputMessageError,
-};
+use crate::runtime::message::ControlMessage;
+use crate::runtime::message::{RuntimeBleGattWrite, RuntimeBleHostEvent, RuntimeInputMessageError};
 use crate::storage::StoredBond;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,15 +38,15 @@ impl BleHidAttributeHandles {
     }
 }
 
-pub fn connected_message(host_id: HostId) -> RuntimeInputMessage {
-    RuntimeInputMessage::BleHostEvent {
+pub fn connected_message(host_id: HostId) -> ControlMessage {
+    ControlMessage::BleHostEvent {
         host_id,
         event: RuntimeBleHostEvent::Connected,
     }
 }
 
-pub fn disconnected_message(host_id: HostId) -> RuntimeInputMessage {
-    RuntimeInputMessage::BleHostEvent {
+pub fn disconnected_message(host_id: HostId) -> ControlMessage {
+    ControlMessage::BleHostEvent {
         host_id,
         event: RuntimeBleHostEvent::Disconnected,
     }
@@ -58,8 +57,8 @@ pub fn security_changed_message(
     encrypted: bool,
     bonded: bool,
     bond: Option<StoredBond>,
-) -> RuntimeInputMessage {
-    RuntimeInputMessage::BleHostEvent {
+) -> ControlMessage {
+    ControlMessage::BleHostEvent {
         host_id,
         event: RuntimeBleHostEvent::SecurityChanged {
             encrypted,
@@ -75,8 +74,8 @@ pub fn gatt_write_message(
     handles: BleHidAttributeHandles,
     handle: u16,
     data: &[u8],
-) -> Result<RuntimeInputMessage, RuntimeInputMessageError> {
-    Ok(RuntimeInputMessage::BleHostEvent {
+) -> Result<ControlMessage, RuntimeInputMessageError> {
+    Ok(ControlMessage::BleHostEvent {
         host_id,
         event: RuntimeBleHostEvent::GattWrite {
             encrypted,
@@ -117,21 +116,21 @@ mod tests {
     fn connection_state_messages_become_owned_runtime_inputs() {
         assert_eq!(
             connected_message(HostId(1)),
-            RuntimeInputMessage::BleHostEvent {
+            ControlMessage::BleHostEvent {
                 host_id: HostId(1),
                 event: RuntimeBleHostEvent::Connected,
             }
         );
         assert_eq!(
             disconnected_message(HostId(2)),
-            RuntimeInputMessage::BleHostEvent {
+            ControlMessage::BleHostEvent {
                 host_id: HostId(2),
                 event: RuntimeBleHostEvent::Disconnected,
             }
         );
         assert_eq!(
             security_changed_message(HostId(3), true, false, None),
-            RuntimeInputMessage::BleHostEvent {
+            ControlMessage::BleHostEvent {
                 host_id: HostId(3),
                 event: RuntimeBleHostEvent::SecurityChanged {
                     encrypted: true,
@@ -146,7 +145,7 @@ mod tests {
     fn gatt_write_message_resolves_attribute_and_owns_payload() {
         assert_eq!(
             gatt_write_message(HostId(1), true, HANDLES, 20, &[1, 2]).unwrap(),
-            RuntimeInputMessage::BleHostEvent {
+            ControlMessage::BleHostEvent {
                 host_id: HostId(1),
                 event: RuntimeBleHostEvent::GattWrite {
                     encrypted: true,

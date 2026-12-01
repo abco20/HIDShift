@@ -5,7 +5,7 @@ use super::{
     StandardInputFrame,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct DeviceInputState {
     device_id: DeviceId,
     interface_id: InterfaceId,
@@ -56,7 +56,7 @@ impl<const DEVICES: usize> PreparedInputFrame<DEVICES> {
 impl<const DEVICES: usize> InputAggregator<DEVICES> {
     pub const fn new() -> Self {
         Self {
-            devices: [const { None }; DEVICES],
+            devices: [None; DEVICES],
             aggregate: PhysicalInputState::new(),
             active_devices: 0,
             next_consumer_generation: 1,
@@ -107,7 +107,6 @@ impl<const DEVICES: usize> InputAggregator<DEVICES> {
         };
 
         let mut next_entry = self.devices[index]
-            .clone()
             .unwrap_or_else(|| DeviceInputState::new(frame.device_id, frame.interface_id));
 
         if let Some(keyboard) = &frame.keyboard {
@@ -121,12 +120,12 @@ impl<const DEVICES: usize> InputAggregator<DEVICES> {
             next_entry.consumer_generation = self.next_consumer_generation;
         }
 
-        let mut aggregate = self.aggregate.clone();
+        let mut aggregate = self.aggregate;
         let is_only_active_interface =
             self.active_devices == 0 || (self.active_devices == 1 && existing_index.is_some());
         if frame.keyboard.is_some() {
             if is_only_active_interface {
-                aggregate.keyboard = next_entry.keyboard.clone();
+                aggregate.keyboard = next_entry.keyboard;
             } else {
                 rebuild_keyboard_replacing(&self.devices, index, &next_entry, &mut aggregate)?;
             }
@@ -170,22 +169,21 @@ impl<const DEVICES: usize> InputAggregator<DEVICES> {
     }
 
     pub fn remove_device(&mut self, device_id: DeviceId) -> bool {
-        if !self
-            .devices
-            .iter()
-            .flatten()
-            .any(|entry| entry.device_id == device_id)
-        {
-            return false;
-        }
-        let mut devices = self.devices.clone();
+        self.remove_devices(core::slice::from_ref(&device_id))
+    }
+
+    pub(crate) fn remove_devices(&mut self, device_ids: &[DeviceId]) -> bool {
+        let mut devices = self.devices;
         for entry in &mut devices {
             if entry
                 .as_ref()
-                .is_some_and(|entry| entry.device_id == device_id)
+                .is_some_and(|entry| device_ids.contains(&entry.device_id))
             {
                 *entry = None;
             }
+        }
+        if devices == self.devices {
+            return false;
         }
         let Ok(aggregate) = rebuild_aggregate(&devices) else {
             return false;
@@ -200,7 +198,7 @@ impl<const DEVICES: usize> InputAggregator<DEVICES> {
         let Some(index) = interface_index(&self.devices, interface_id) else {
             return false;
         };
-        let mut devices = self.devices.clone();
+        let mut devices = self.devices;
         devices[index] = None;
         let Ok(aggregate) = rebuild_aggregate(&devices) else {
             return false;

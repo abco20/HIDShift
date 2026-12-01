@@ -1,9 +1,8 @@
-# Optional dual-S3 Wired USB and HID Mirror
+# Dual-S3 Wired USB and HID Mirror
 
-The `dual-s3-wired` feature keeps Host S3 responsible for USB Host, BLE, input
-aggregation, routing, and management. Device S3 is a dedicated native USB HID
-Device. The default firmware does not include this path and runs on one
-ESP32-S3.
+Host S3 handles USB inputs, BLE, routing, and management. Device S3 provides
+native USB HID output. Wired shows as Unavailable when Device S3 is
+disconnected, and ready BLE hosts remain selectable.
 
 Host S3 keeps BLE and management on the primary core. After the BLE controller
 is ready, the second-core executor owns USB Host and the inter-chip UART,
@@ -26,10 +25,10 @@ Device S3 native USB uses GPIO19 D− and GPIO20 D+.
 
 ## Output and presentation
 
-Exactly one output is active: Wired USB or BLE host 1–4. A disconnected or
-unready selection becomes inactive and never fails over. Target switching
-releases the old target, suppresses inputs already held, sends a neutral state
-to the new target, and only then activates it.
+At most one output is active, either Wired USB or BLE host 1–4. If Wired
+becomes unavailable while selected, it stays selected and input pauses until
+it becomes ready or you select a ready BLE host. Target switching releases
+the old target and suppresses inputs already held.
 
 A BLE target is Ready for selection and GPIO0 cycling only when its Keyboard
 notification path is ready. Mouse and Consumer reports still use their own
@@ -63,17 +62,15 @@ Wakeup. The main loop services UART and USB while the resume signal is active.
 
 ## Build and flash
 
-The optional dual-S3 images are currently source-built and are not included in
-the standard single-S3 release archive. Their package version is nevertheless
-validated against release tags so locally built Host and Device images cannot
-silently drift.
+The release archive contains the Host image. Build the Device image from the
+same version of the source tree.
 
 ```sh
 mise run esp:install
-mise run firmware:build-dual
+mise run firmware:build
 mise run device-firmware:build
 
-HIDSHIFT_HOST_PORT=/dev/serial/by-id/<host> mise run firmware:flash-dual
+HIDSHIFT_HOST_PORT=/dev/serial/by-id/<host> mise run firmware:flash
 HIDSHIFT_HOST_PORT=/dev/serial/by-id/<host> mise run device-firmware:flash
 ```
 
@@ -101,7 +98,7 @@ the Device S3 USB-UART and then continues normal enumeration:
 ```
 
 This verifies the PHY clock ungate and DCTL Remote Wakeup signal read-back.
-For Wired latency measurements, use the [dual-S3 E2E run](../e2e/README.md#dual-s3-wired-and-mirror-e2e).
+For Wired latency measurements, use the [Wired and Mirror E2E suite](../e2e/README.md#wired-and-mirror-e2e).
 
 ## Management
 

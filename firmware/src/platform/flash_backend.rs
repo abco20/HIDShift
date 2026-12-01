@@ -11,7 +11,6 @@ pub const STORAGE_PARTITION_LABEL: &str = "bridge";
 
 pub enum FirmwareStorageBackend {
     Flash(NorFlashStorageBackend<FlashStorage<'static>>),
-    #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
     Volatile(InMemoryStorageBackend),
     Unavailable(InMemoryStorageBackend),
 }
@@ -20,7 +19,6 @@ impl FirmwareStorageBackend {
     pub const fn health(&self) -> StorageHealth {
         match self {
             Self::Flash(_) => StorageHealth::Persistent,
-            #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
             Self::Volatile(_) => StorageHealth::VolatileTest,
             Self::Unavailable(_) => StorageHealth::Unavailable,
         }
@@ -29,7 +27,6 @@ impl FirmwareStorageBackend {
     pub fn factory_reset(&mut self) -> Result<(), StorageError> {
         match self {
             Self::Flash(backend) => backend.erase_all(),
-            #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
             Self::Volatile(backend) => {
                 backend.clear();
                 Ok(())
@@ -43,10 +40,7 @@ impl StorageSlotBackend for FirmwareStorageBackend {
     fn slot(&self, index: StorageSlotIndex) -> &[u8; STORAGE_IMAGE_LEN] {
         match self {
             Self::Flash(backend) => backend.slot(index),
-            #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
             Self::Volatile(backend) | Self::Unavailable(backend) => backend.slot(index),
-            #[cfg(not(all(feature = "hardware-e2e", feature = "dual-s3-wired")))]
-            Self::Unavailable(backend) => backend.slot(index),
         }
     }
 
@@ -57,7 +51,6 @@ impl StorageSlotBackend for FirmwareStorageBackend {
     ) -> Result<(), StorageError> {
         match self {
             Self::Flash(backend) => backend.write_slot(index, image),
-            #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
             Self::Volatile(backend) => backend.write_slot(index, image),
             Self::Unavailable(_) => Err(StorageError::Unavailable),
         }
@@ -65,6 +58,10 @@ impl StorageSlotBackend for FirmwareStorageBackend {
 }
 
 pub fn new_storage_backend(flash: esp_hal::peripherals::FLASH<'static>) -> FirmwareStorageBackend {
+    if crate::telemetry::WIRED_TEST_MODE {
+        log::info!("firmware: Mirror E2E uses volatile Host settings storage");
+        return FirmwareStorageBackend::Volatile(InMemoryStorageBackend::new());
+    }
     match new_flash_storage_backend(flash) {
         Ok(backend) => {
             log::info!(
@@ -128,7 +125,6 @@ impl InMemoryStorageBackend {
         }
     }
 
-    #[cfg(all(feature = "hardware-e2e", feature = "dual-s3-wired"))]
     fn clear(&mut self) {
         self.slots = [[0; STORAGE_IMAGE_LEN]; 2];
     }

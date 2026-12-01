@@ -32,11 +32,9 @@ jobs:
           libayatana-appindicator3-dev libdbus-1-dev librsvg2-dev libssl-dev
           libudev-dev libusb-1.0-0-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config
       - run: cargo test --locked --all-targets
-      - run: cargo test --locked --all-targets --features dual-s3-wired,experimental-domain
       - run: cargo fmt --check
       - run: cargo check --locked --lib
-      - run: cargo clippy --locked --lib -- -D warnings
-      - run: cargo clippy --locked --all-targets --features dual-s3-wired -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path tools/hidshift-client/Cargo.toml
       - run: cargo test --locked --manifest-path manager-ui/Cargo.toml
       - run: cargo test --locked --manifest-path tools/hidshiftctl/Cargo.toml
@@ -76,8 +74,8 @@ jobs:
       - name: Record firmware size
         run: stat --printf='firmware_bytes=%s\n' target/xtensa-esp32s3-none-elf/release/firmware
 
-  firmware-features:
-    name: Firmware / feature combinations
+  firmware-hardware-e2e:
+    name: Firmware / hardware E2E
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -89,24 +87,12 @@ jobs:
           ldproxy: false
       - uses: Swatinem/rust-cache@v2
         with:
-          key: esp32s3-features
+          key: esp32s3-hardware-e2e
       - name: Check hardware E2E firmware
         run: >-
           cargo +esp check --locked -Zbuild-std=core,alloc
           --manifest-path firmware/Cargo.toml --bin firmware
           --features hardware-e2e
-          --target xtensa-esp32s3-none-elf
-      - name: Check dual-S3 Host firmware
-        run: >-
-          cargo +esp check --locked -Zbuild-std=core,alloc
-          --manifest-path firmware/Cargo.toml --bin firmware
-          --features dual-s3-wired
-          --target xtensa-esp32s3-none-elf
-      - name: Check dual-S3 hardware E2E Host firmware
-        run: >-
-          cargo +esp check --locked -Zbuild-std=core,alloc
-          --manifest-path firmware/Cargo.toml --bin firmware
-          --features dual-s3-wired,hardware-e2e
           --target xtensa-esp32s3-none-elf
 
   device-firmware:

@@ -3,7 +3,6 @@
 //! A batch is classified and validated before any queue is mutated, so a
 //! capacity error leaves the previous batch intact for retry or diagnostics.
 
-#[cfg(feature = "dual-s3-wired")]
 use crate::management::ManagementDestination;
 use crate::management::ManagementResponsePayload;
 use crate::storage::StoragePersistPriority;
@@ -12,13 +11,11 @@ use super::{
     BleTaskCommand, ManagementTaskResponse, RuntimeCommand, RuntimeEffect, StatusSnapshot,
     StatusTaskCommand, StorageTaskCommand, UsbHostTaskCommand,
 };
-#[cfg(feature = "dual-s3-wired")]
 use super::{DeviceTaskCommand, RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeDispatchError {
     BleQueueCapacity,
-    #[cfg(feature = "dual-s3-wired")]
     DeviceQueueCapacity,
     UsbQueueCapacity,
     StorageQueueCapacity,
@@ -34,7 +31,6 @@ pub struct RuntimeCommandQueues<
     const STATUS: usize,
 > {
     pub ble: heapless::Vec<BleTaskCommand, BLE>,
-    #[cfg(feature = "dual-s3-wired")]
     pub device: heapless::Vec<DeviceTaskCommand, RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY>,
     pub usb_host: heapless::Vec<UsbHostTaskCommand, USB_HOST>,
     pub storage: heapless::Vec<StorageTaskCommand, STORAGE>,
@@ -48,7 +44,6 @@ impl<const BLE: usize, const USB_HOST: usize, const STORAGE: usize, const STATUS
     pub const fn new() -> Self {
         Self {
             ble: heapless::Vec::new(),
-            #[cfg(feature = "dual-s3-wired")]
             device: heapless::Vec::new(),
             usb_host: heapless::Vec::new(),
             storage: heapless::Vec::new(),
@@ -59,7 +54,6 @@ impl<const BLE: usize, const USB_HOST: usize, const STORAGE: usize, const STATUS
 
     pub fn clear(&mut self) {
         self.ble.clear();
-        #[cfg(feature = "dual-s3-wired")]
         self.device.clear();
         self.usb_host.clear();
         self.storage.clear();
@@ -85,9 +79,33 @@ impl<const BLE: usize, const USB_HOST: usize, const STORAGE: usize, const STATUS
         self.storage.iter().map(|command| command.priority).max()
     }
 
+    pub(super) fn validate_demand(
+        &self,
+        demand: crate::bridge::ControlDemand,
+    ) -> Result<(), RuntimeDispatchError> {
+        if demand.ble > BLE {
+            return Err(RuntimeDispatchError::BleQueueCapacity);
+        }
+        if demand.device > RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY {
+            return Err(RuntimeDispatchError::DeviceQueueCapacity);
+        }
+        if demand.usb > USB_HOST {
+            return Err(RuntimeDispatchError::UsbQueueCapacity);
+        }
+        if demand.storage > STORAGE {
+            return Err(RuntimeDispatchError::StorageQueueCapacity);
+        }
+        if demand.status > STATUS {
+            return Err(RuntimeDispatchError::StatusQueueCapacity);
+        }
+        if demand.effects > STATUS {
+            return Err(RuntimeDispatchError::EffectQueueCapacity);
+        }
+        Ok(())
+    }
+
     fn validate_capacity(&self, commands: &[RuntimeCommand]) -> Result<(), RuntimeDispatchError> {
         let mut ble = 0usize;
-        #[cfg(feature = "dual-s3-wired")]
         let mut device = 0usize;
         let mut usb = 0usize;
         let mut storage = 0usize;
@@ -96,25 +114,17 @@ impl<const BLE: usize, const USB_HOST: usize, const STORAGE: usize, const STATUS
         for command in commands {
             match command {
                 RuntimeCommand::BleCommand(_) => ble += 1,
-                #[cfg(feature = "dual-s3-wired")]
                 RuntimeCommand::DeviceCommand(_) => device += 1,
                 RuntimeCommand::UsbKeyboardLedWrite { .. }
                 | RuntimeCommand::SetUsbHostBusState(_) => usb += 1,
-                #[cfg(feature = "dual-s3-wired")]
                 RuntimeCommand::UsbMirrorEndpointOut { .. }
                 | RuntimeCommand::UsbMirrorControlRequest { .. } => usb += 1,
                 RuntimeCommand::PersistStorage { .. } => storage += 1,
                 RuntimeCommand::StatusChanged(_) => status += 1,
                 RuntimeCommand::ManagementResponse { destination, .. } => {
-                    #[cfg(feature = "dual-s3-wired")]
                     if matches!(destination, ManagementDestination::WiredHid) {
                         device += 1;
                     } else {
-                        status += 1;
-                    }
-                    #[cfg(not(feature = "dual-s3-wired"))]
-                    {
-                        let _ = destination;
                         status += 1;
                     }
                 }
@@ -124,7 +134,6 @@ impl<const BLE: usize, const USB_HOST: usize, const STORAGE: usize, const STATUS
         if ble > BLE {
             return Err(RuntimeDispatchError::BleQueueCapacity);
         }
-        #[cfg(feature = "dual-s3-wired")]
         if device > RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY {
             return Err(RuntimeDispatchError::DeviceQueueCapacity);
         }
@@ -143,13 +152,15 @@ impl<const BLE: usize, const USB_HOST: usize, const STORAGE: usize, const STATUS
         Ok(())
     }
 
-    fn dispatch_one(&mut self, command: &RuntimeCommand) -> Result<(), RuntimeDispatchError> {
+    pub(super) fn dispatch_one(
+        &mut self,
+        command: &RuntimeCommand,
+    ) -> Result<(), RuntimeDispatchError> {
         match command {
             RuntimeCommand::BleCommand(command) => self
                 .ble
                 .push(*command)
                 .map_err(|_| RuntimeDispatchError::BleQueueCapacity),
-            #[cfg(feature = "dual-s3-wired")]
             RuntimeCommand::DeviceCommand(command) => self
                 .device
                 .push(*command)
@@ -170,7 +181,6 @@ impl<const BLE: usize, const USB_HOST: usize, const STORAGE: usize, const STATUS
                 .usb_host
                 .push(UsbHostTaskCommand::SetBusState(*state))
                 .map_err(|_| RuntimeDispatchError::UsbQueueCapacity),
-            #[cfg(feature = "dual-s3-wired")]
             RuntimeCommand::UsbMirrorEndpointOut { device_id, report } => self
                 .usb_host
                 .push(UsbHostTaskCommand::MirrorEndpointOut {
@@ -178,7 +188,6 @@ impl<const BLE: usize, const USB_HOST: usize, const STORAGE: usize, const STATUS
                     report: *report,
                 })
                 .map_err(|_| RuntimeDispatchError::UsbQueueCapacity),
-            #[cfg(feature = "dual-s3-wired")]
             RuntimeCommand::UsbMirrorControlRequest { device_id, request } => self
                 .usb_host
                 .push(UsbHostTaskCommand::MirrorControlRequest {
@@ -204,7 +213,6 @@ impl<const BLE: usize, const USB_HOST: usize, const STORAGE: usize, const STATUS
                 destination,
                 response,
             } => {
-                #[cfg(feature = "dual-s3-wired")]
                 if matches!(destination, ManagementDestination::WiredHid) {
                     // A management command can intentionally change the USB
                     // presentation. Deliver its response before any queued

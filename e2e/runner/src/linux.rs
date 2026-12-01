@@ -70,7 +70,16 @@ pub(super) fn run_suite(args: &Args, repo: &Path) -> Result<()> {
     let mut input = LinuxInputObserver::open_bluetooth("HIDShift", Duration::from_secs(15))?;
     input.drain();
 
-    let mut tests = run_linux_functional_tests(&mut harness, &mut input)?;
+    let mut tests = run_linux_functional_tests(&mut harness, &mut input).map_err(|error| {
+        let sequence = harness.sequence.wrapping_sub(1);
+        for line in harness.lines.try_iter() {
+            eprintln!("{:?}: {}", line.source, line.text);
+        }
+        let snapshot = read_dut_snapshot(&mut harness);
+        error.context(format!(
+            "Linux functional test failed after DUT command {sequence}. Latest DUT telemetry {snapshot:?}"
+        ))
+    })?;
     input.drain();
     let (keyboard, mouse) =
         run_linux_latency_tests(&mut harness, &mut input, args.latency_samples)?;
@@ -280,13 +289,7 @@ fn provision_linux_host(harness: &mut Harness) -> Result<()> {
     bluetoothctl(&["trust", &address], 10)?;
     println!("provisioning: LinuxLink");
     wait_linux_link(&address, Duration::from_secs(60))?;
-    let request_id = harness.send_management(ManagementCommand::SelectHost(HostId(1)))?;
-    let response = harness.wait_management_response(request_id, Duration::from_secs(3))?;
-    ensure!(
-        response.result == ManagementResult::Ok,
-        "DUT rejected Linux host selection: {:?}",
-        response.result
-    );
+    select_ble_host(harness, HostId(1))?;
     thread::sleep(Duration::from_secs(2));
     let status = read_management_status(harness)?;
     ensure!(

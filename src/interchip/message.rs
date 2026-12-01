@@ -28,7 +28,6 @@ pub const RECORD_MANAGEMENT_EVENT: u8 = 0x2b;
 pub const RECORD_GET_DIAGNOSTICS: u8 = 0x30;
 pub const RECORD_DIAGNOSTICS: u8 = 0x31;
 pub const RECORD_TEST_FAULT: u8 = 0x32;
-#[cfg(feature = "hardware-e2e")]
 pub const RECORD_USB_INPUT_COMPLETE: u8 = 0x33;
 pub const RECORD_ENTER_UPDATE_MODE: u8 = 0x34;
 
