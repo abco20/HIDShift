@@ -1,6 +1,10 @@
 use heapless::{Deque, Vec};
+#[cfg(feature = "hardware-e2e")]
+use hidshift::interchip::usb_input::{InputSequences, UsbCompletionTiming};
+use hidshift::interchip::usb_input::{RawInputQueue, StandardInputQueue};
 use hidshift::interchip::{
-    ControlStatus, MirrorControlRequest, MirrorControlResponse, StandardOutputReport,
+    ControlStatus, MirrorControlRequest, MirrorControlResponse, RawEndpointReport,
+    StandardInputReport, StandardOutputReport,
 };
 use hidshift::mirror::{MIRROR_ENDPOINTS_MAX, MirrorControlForwarder, UsbDevicePlan};
 use hidshift::reports::{
@@ -18,7 +22,10 @@ use usb_device::control::{Recipient, Request, RequestType};
 use usb_device::endpoint::{EndpointAddress, EndpointType};
 
 const RAW_PACKET_MAX_LEN: usize = 64;
-const RAW_QUEUE_CAPACITY: usize = 16;
+const USB_OUTPUT_QUEUE_CAPACITY: usize = 16;
+const MANAGEMENT_INPUT_QUEUE_CAPACITY: usize = 16;
+#[cfg(feature = "hardware-e2e")]
+const USB_COMPLETION_QUEUE_CAPACITY: usize = 16;
 const FALLBACK_INTERFACE_COUNT: usize = 4;
 const MANAGEMENT_INTERFACE: usize = 3;
 const MANAGEMENT_IN_ENDPOINT: u8 = 0x84;
@@ -89,8 +96,15 @@ pub struct DynamicUsb<'a, B: UsbBus> {
     plan: UsbDevicePlan<'static>,
     inputs: Vec<InputEndpoint<'a, B>, MIRROR_ENDPOINTS_MAX>,
     outputs: Vec<OutputEndpoint<'a, B>, MIRROR_ENDPOINTS_MAX>,
-    pending_in: Deque<RawPacket, RAW_QUEUE_CAPACITY>,
-    pending_out: Deque<RawPacket, RAW_QUEUE_CAPACITY>,
+    raw_input: RawInputQueue,
+    standard_input: StandardInputQueue,
+    input_in_flight: Option<u8>,
+    #[cfg(feature = "hardware-e2e")]
+    in_flight_measurement: Option<(InputSequences, u32)>,
+    #[cfg(feature = "hardware-e2e")]
+    completions: Deque<(InputSequences, UsbCompletionTiming), USB_COMPLETION_QUEUE_CAPACITY>,
+    management_input: Deque<RawPacket, MANAGEMENT_INPUT_QUEUE_CAPACITY>,
+    pending_out: Deque<RawPacket, USB_OUTPUT_QUEUE_CAPACITY>,
     fallback: bool,
     pending_standard_output: Option<StandardOutputReport>,
     pending_management_request: Option<ManagementRequest>,
@@ -101,7 +115,7 @@ pub struct DynamicUsb<'a, B: UsbBus> {
     pending_control_request: Option<MirrorControlRequest>,
     pending_control_response: Option<MirrorControlResponse>,
     pending_control_direction: Option<UsbDirection>,
-    pub dropped_packets: u32,
+    dropped_packets: u32,
 }
 
 impl<'a, B: UsbBus> DynamicUsb<'a, B> {
@@ -150,7 +164,14 @@ impl<'a, B: UsbBus> DynamicUsb<'a, B> {
             plan,
             inputs,
             outputs,
-            pending_in: Deque::new(),
+            raw_input: RawInputQueue::new(),
+            standard_input: StandardInputQueue::new(),
+            input_in_flight: None,
+            #[cfg(feature = "hardware-e2e")]
+            in_flight_measurement: None,
+            #[cfg(feature = "hardware-e2e")]
+            completions: Deque::new(),
+            management_input: Deque::new(),
             pending_out: Deque::new(),
             fallback,
             pending_standard_output: None,
@@ -166,15 +187,16 @@ impl<'a, B: UsbBus> DynamicUsb<'a, B> {
         })
     }
 
-    pub fn enqueue_input(&mut self, packet: RawPacket) -> Result<(), DynamicUsbError> {
-        if !self
-            .inputs
-            .iter()
-            .any(|endpoint| endpoint.address == packet.endpoint_address())
+    pub fn enqueue_input(&mut self, packet: RawEndpointReport) -> Result<(), DynamicUsbError> {
+        if self.fallback
+            || !self
+                .inputs
+                .iter()
+                .any(|endpoint| endpoint.address == packet.endpoint_address)
         {
             return Err(DynamicUsbError::UnknownEndpoint);
         }
-        self.pending_in
+        self.raw_input
             .push_back(packet)
             .map_err(|_| DynamicUsbError::QueueFull)
     }
@@ -221,7 +243,7 @@ impl<'a, B: UsbBus> DynamicUsb<'a, B> {
         if !self.fallback
             || RawPacket::new(MANAGEMENT_IN_ENDPOINT, bytes)
                 .and_then(|packet| {
-                    self.pending_in
+                    self.management_input
                         .push_back(packet)
                         .map_err(|_| DynamicUsbError::QueueFull)
                 })
@@ -244,33 +266,27 @@ impl<'a, B: UsbBus> DynamicUsb<'a, B> {
         true
     }
 
-    pub fn enqueue_standard_report(&mut self, report: StandardHidReport) {
+    pub fn standard_input_capacity(&self) -> usize {
+        if self.fallback {
+            self.standard_input.free_capacity()
+        } else {
+            usize::MAX
+        }
+    }
+
+    pub fn enqueue_standard_report(&mut self, report: StandardInputReport) {
         if !self.fallback {
-            self.drop_standard_report();
+            self.count_input_drop();
             return;
         }
-        let mouse_boot;
-        let (interface, endpoint, data): (usize, u8, &[u8]) = match &report {
-            StandardHidReport::Keyboard(report) => (0, 0x81, report.as_bytes()),
-            StandardHidReport::Mouse(report) => {
-                let data: &[u8] = if self.fallback_protocol[1] == 0 {
-                    mouse_boot = report.boot_bytes();
-                    &mouse_boot
-                } else {
-                    report.as_bytes()
-                };
-                (1, 0x82, data)
-            }
-            StandardHidReport::Consumer(report) => (2, 0x83, report.as_bytes()),
-        };
-        match RawPacket::new(endpoint, data) {
-            Ok(packet) => {
-                self.fallback_last_input[interface] = Some(packet);
-                if self.pending_in.push_back(packet).is_err() {
-                    self.dropped_packets = self.dropped_packets.saturating_add(1);
-                }
-            }
-            Err(_) => self.dropped_packets = self.dropped_packets.saturating_add(1),
+        #[cfg(feature = "hardware-e2e")]
+        let result = self
+            .standard_input
+            .push_at(report.report, report.sequence, now_us());
+        #[cfg(not(feature = "hardware-e2e"))]
+        let result = self.standard_input.push(report.report, report.sequence);
+        if result.is_err() {
+            self.count_input_drop();
         }
     }
 
@@ -280,8 +296,77 @@ impl<'a, B: UsbBus> DynamicUsb<'a, B> {
             StandardHidReport::Mouse(MouseReport::release_buttons()),
             StandardHidReport::Consumer(ConsumerReport::release()),
         ] {
-            self.enqueue_standard_report(report);
+            self.enqueue_standard_report(StandardInputReport {
+                flags: 0,
+                sequence: 0,
+                report,
+            });
         }
+    }
+
+    #[cfg(feature = "hardware-e2e")]
+    pub fn flush_completions(&mut self, link: &mut hidshift::interchip::DeviceLink, now_ms: u64) {
+        if let Some((sequences, timing)) = self.completions.front()
+            && link.queue_usb_input_complete(sequences.as_slice(), *timing, now_ms)
+        {
+            self.completions.pop_front();
+        }
+    }
+
+    fn service_standard_input(&mut self) {
+        #[cfg(feature = "hardware-e2e")]
+        if self.completions.is_full() {
+            return;
+        }
+        let boot_mouse = self.fallback_protocol[1] == 0;
+        let Some(input) = self.standard_input.prepare(boot_mouse) else {
+            return;
+        };
+        let mouse_boot;
+        let (interface, address, data): (usize, u8, &[u8]) = match &input {
+            StandardHidReport::Keyboard(report) => (0, 0x81, report.as_bytes()),
+            StandardHidReport::Mouse(report) => {
+                let data: &[u8] = if boot_mouse {
+                    mouse_boot = report.boot_bytes();
+                    &mouse_boot
+                } else {
+                    report.as_bytes()
+                };
+                (1, 0x82, data)
+            }
+            StandardHidReport::Consumer(report) => (2, 0x83, report.as_bytes()),
+        };
+        match self.write_input(address, data) {
+            Ok(()) => {
+                #[cfg(feature = "hardware-e2e")]
+                let wrote = now_us();
+                self.input_in_flight = Some(address);
+                self.fallback_last_input[interface] = RawPacket::new(address, data).ok();
+                let sequences = self.standard_input.commit(boot_mouse);
+                #[cfg(feature = "hardware-e2e")]
+                {
+                    self.in_flight_measurement =
+                        (!sequences.as_slice().is_empty()).then_some((sequences, wrote));
+                }
+                #[cfg(not(feature = "hardware-e2e"))]
+                let _ = sequences;
+            }
+            Err(UsbError::WouldBlock) => {}
+            Err(_) => {
+                self.standard_input.discard_front();
+                self.count_input_drop();
+            }
+        }
+    }
+
+    fn write_input(&mut self, address: u8, data: &[u8]) -> usb_device::Result<()> {
+        self.inputs
+            .iter_mut()
+            .find(|endpoint| endpoint.address == address)
+            .ok_or(UsbError::InvalidEndpoint)?
+            .endpoint
+            .write(data)
+            .map(|_| ())
     }
 
     pub fn take_control_request(&mut self) -> Option<MirrorControlRequest> {
@@ -316,26 +401,40 @@ impl<'a, B: UsbBus> DynamicUsb<'a, B> {
         self.fallback
     }
 
-    pub fn drop_standard_report(&mut self) {
+    pub fn count_input_drop(&mut self) {
         self.dropped_packets = self.dropped_packets.saturating_add(1);
     }
 
-    pub fn service(&mut self) {
-        if let Some(packet) = self.pending_in.front().copied() {
-            let result = self
-                .inputs
-                .iter_mut()
-                .find(|endpoint| endpoint.address == packet.endpoint_address())
-                .ok_or(UsbError::InvalidEndpoint)
-                .and_then(|endpoint| endpoint.endpoint.write(packet.data()).map(|_| ()));
-            match result {
+    pub fn service(&mut self, configured: bool) {
+        if !configured {
+            return;
+        }
+        if self.input_in_flight.is_none() {
+            if self.fallback {
+                self.service_standard_input();
+            } else if let Some(packet) = self.raw_input.front().copied() {
+                match self.write_input(packet.endpoint_address, packet.data()) {
+                    Ok(()) => {
+                        self.input_in_flight = Some(packet.endpoint_address);
+                        self.raw_input.pop_front();
+                    }
+                    Err(UsbError::WouldBlock) => {}
+                    Err(_) => {
+                        self.raw_input.pop_front();
+                        self.count_input_drop();
+                    }
+                }
+            }
+        }
+        if let Some(packet) = self.management_input.front().copied() {
+            match self.write_input(packet.endpoint_address(), packet.data()) {
                 Ok(()) => {
-                    self.pending_in.pop_front();
+                    self.management_input.pop_front();
                 }
                 Err(UsbError::WouldBlock) => {}
                 Err(_) => {
-                    self.pending_in.pop_front();
-                    self.dropped_packets = self.dropped_packets.saturating_add(1);
+                    self.management_input.pop_front();
+                    self.count_input_drop();
                 }
             }
         }
@@ -593,7 +692,35 @@ impl<B: UsbBus> UsbClass<B> for DynamicUsb<'_, B> {
         alternative == 0 && self.get_alt_setting(interface).is_some()
     }
 
+    fn endpoint_in_complete(&mut self, address: EndpointAddress) {
+        if self.input_in_flight == Some(u8::from(address)) {
+            self.input_in_flight = None;
+            #[cfg(feature = "hardware-e2e")]
+            if let Some((sequences, wrote)) = self.in_flight_measurement.take() {
+                let done = now_us();
+                let delta =
+                    |from: u32, to: u32| to.wrapping_sub(from).min(u32::from(u16::MAX)) as u16;
+                let timing = UsbCompletionTiming {
+                    pending: self.standard_input.pending_sequences(),
+                    queue_to_write_us: delta(sequences.oldest_ingress_us().unwrap_or(wrote), wrote),
+                    write_to_xfrc_us: delta(wrote, done),
+                };
+                if self.completions.push_back((sequences, timing)).is_err() {
+                    self.count_input_drop();
+                }
+            }
+        }
+    }
+
     fn reset(&mut self) {
+        self.standard_input.clear();
+        self.input_in_flight = None;
+        self.raw_input.clear();
+        self.management_input.clear();
+        #[cfg(feature = "hardware-e2e")]
+        {
+            self.in_flight_measurement = None;
+        }
         let _ = self.control_forwarder.cancel();
         self.pending_control_request = None;
         self.pending_control_response = None;
@@ -634,4 +761,11 @@ fn now_ms() -> u64 {
     esp_hal::time::Instant::now()
         .duration_since_epoch()
         .as_millis()
+}
+
+#[cfg(feature = "hardware-e2e")]
+fn now_us() -> u32 {
+    esp_hal::time::Instant::now()
+        .duration_since_epoch()
+        .as_micros() as u32
 }

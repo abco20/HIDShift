@@ -9,14 +9,13 @@ use crate::management::{ManagementDestination, ManagementResponse};
 use crate::reports::BleHidReport;
 #[cfg(feature = "dual-s3-wired")]
 use crate::reports::StandardHidReport;
-use crate::storage::{StoragePersistPriority, StorageState, StoredBond};
+use crate::storage::{StoragePersistPriority, StoredBond};
 use crate::usb_hid::output::KeyboardLedOutputBytes;
 use crate::usb_hid::power::UsbHostBusState;
 
 use super::StatusSnapshot;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-// Storage snapshots remain inline so the core does not require alloc.
 #[allow(clippy::large_enum_variant)]
 pub enum RuntimeCommand {
     BleCommand(BleTaskCommand),
@@ -39,7 +38,6 @@ pub enum RuntimeCommand {
         request: MirrorControlRequest,
     },
     PersistStorage {
-        state: StorageState,
         priority: StoragePersistPriority,
     },
     StatusChanged(StatusSnapshot),
@@ -267,21 +265,9 @@ impl UsbHostTaskCommand {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-// Storage snapshots stay inline so the no_std firmware does not allocate.
-#[allow(clippy::large_enum_variant)]
-pub enum StorageTaskCommand {
-    Persist {
-        state: StorageState,
-        priority: StoragePersistPriority,
-    },
-    FactoryReset,
-}
-
-impl StorageTaskCommand {
-    pub const fn class(&self) -> CommandClass {
-        CommandClass::Critical
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StorageTaskCommand {
+    pub priority: StoragePersistPriority,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

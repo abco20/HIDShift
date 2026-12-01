@@ -33,6 +33,7 @@ pub mod ble_notify;
 pub mod ble_runtime;
 pub mod bridge;
 pub mod checksum;
+mod cobs;
 #[cfg(feature = "experimental-domain")]
 pub mod domain;
 pub mod e2e;

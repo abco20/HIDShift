@@ -1,13 +1,16 @@
-use portable_atomic::{AtomicU32, Ordering};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use portable_atomic::{AtomicU32, AtomicU64, Ordering};
 
 static TX_CRC_FAILURES_REMAINING: AtomicU32 = AtomicU32::new(0);
 static LAST_CORRUPTED_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static TX_CRC_FAILURES_INJECTED: AtomicU32 = AtomicU32::new(0);
 static TX_CRC_RETRANSMISSIONS_OBSERVED: AtomicU32 = AtomicU32::new(0);
-static SPI_CELLS_TO_DROP: AtomicU32 = AtomicU32::new(0);
+static LINK_MUTE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static LINK_MUTE_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SpiFaultSnapshot {
+pub struct LinkFaultSnapshot {
     pub crc_failures_remaining: u32,
     pub crc_failures_injected: u32,
     pub crc_retransmissions_observed: u32,
@@ -17,22 +20,30 @@ pub fn request_tx_crc_failures(count: u32) {
     TX_CRC_FAILURES_REMAINING.fetch_add(count, Ordering::Relaxed);
 }
 
-pub fn request_spi_cell_drops(count: u32) {
-    let _ = SPI_CELLS_TO_DROP.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(count))
-    });
+pub fn request_link_mute(now_ms: u64, duration_ms: u32) {
+    LINK_MUTE_UNTIL_MS.store(now_ms + u64::from(duration_ms), Ordering::Relaxed);
+    LINK_MUTE_CHANGED.signal(());
 }
 
-pub fn consume_spi_cell_drop() -> bool {
-    consume_one(&SPI_CELLS_TO_DROP)
+pub fn mute_until(now_ms: u64) -> Option<u64> {
+    let deadline = LINK_MUTE_UNTIL_MS.load(Ordering::Relaxed);
+    (deadline > now_ms).then_some(deadline)
 }
 
-pub fn corrupt_tx_if_requested(sequence: u16, encoded_cell: &mut [u8]) -> bool {
-    if sequence == 0 || encoded_cell.is_empty() || !consume_one(&TX_CRC_FAILURES_REMAINING) {
+pub async fn wait_for_mute_request() {
+    LINK_MUTE_CHANGED.wait().await;
+}
+
+pub fn corrupt_tx_if_requested(sequence: u16, encoded_frame: &mut [u8]) -> bool {
+    if sequence == 0 || encoded_frame.len() < 3 || !consume_one(&TX_CRC_FAILURES_REMAINING) {
         return false;
     }
-    let last = encoded_cell.len() - 1;
-    encoded_cell[last] ^= 1;
+    let corrupted = encoded_frame.len() - 3;
+    encoded_frame[corrupted] = if encoded_frame[corrupted] == 1 {
+        2
+    } else {
+        encoded_frame[corrupted] ^ 1
+    };
     LAST_CORRUPTED_SEQUENCE.store(u32::from(sequence), Ordering::Relaxed);
     TX_CRC_FAILURES_INJECTED.fetch_add(1, Ordering::Relaxed);
     true
@@ -49,8 +60,8 @@ pub fn observe_retransmission(sequence: u16) -> bool {
     true
 }
 
-pub fn snapshot() -> SpiFaultSnapshot {
-    SpiFaultSnapshot {
+pub fn snapshot() -> LinkFaultSnapshot {
+    LinkFaultSnapshot {
         crc_failures_remaining: TX_CRC_FAILURES_REMAINING.load(Ordering::Relaxed),
         crc_failures_injected: TX_CRC_FAILURES_INJECTED.load(Ordering::Relaxed),
         crc_retransmissions_observed: TX_CRC_RETRANSMISSIONS_OBSERVED.load(Ordering::Relaxed),
@@ -62,7 +73,8 @@ pub fn reset() {
     LAST_CORRUPTED_SEQUENCE.store(0, Ordering::Relaxed);
     TX_CRC_FAILURES_INJECTED.store(0, Ordering::Relaxed);
     TX_CRC_RETRANSMISSIONS_OBSERVED.store(0, Ordering::Relaxed);
-    SPI_CELLS_TO_DROP.store(0, Ordering::Relaxed);
+    LINK_MUTE_UNTIL_MS.store(0, Ordering::Relaxed);
+    LINK_MUTE_CHANGED.signal(());
 }
 
 fn consume_one(counter: &AtomicU32) -> bool {

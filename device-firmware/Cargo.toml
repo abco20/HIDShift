@@ -12,8 +12,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Enables only boot-time hardware self-tests and test diagnostics. Production
-# Device S3 builds intentionally omit these paths.
+# Enables the USB IN completion echo and boot-time hardware self-test.
 hardware-e2e = ["hidshift/hardware-e2e"]
 
 [dependencies]

@@ -8,6 +8,7 @@ use super::{
     RUNTIME_USB_INTERFACES_MAX, RuntimeCapacities, RuntimeCommand, RuntimeCommandQueues,
     RuntimeDispatchError, RuntimeError, RuntimeInput, message::RuntimeInputMessage,
 };
+use crate::storage::{StorageError, StoragePersistPriority, StorageState};
 
 pub type DefaultRuntimeOwner = RuntimeOwner<
     RUNTIME_HOSTS_MAX,
@@ -94,12 +95,30 @@ impl<
         &self.runtime
     }
 
+    #[cfg(feature = "dual-s3-wired")]
+    pub fn try_wired_fast_input(
+        &mut self,
+        frame: &crate::input::InputFrame,
+    ) -> Result<Option<heapless::Vec<super::WiredStandardReport, 3>>, RuntimeError> {
+        self.runtime.try_wired_fast_input(frame)
+    }
+
     pub const fn commands(&self) -> &heapless::Vec<RuntimeCommand, COMMANDS> {
         &self.commands
     }
 
     pub const fn queues(&self) -> &RuntimeCommandQueues<BLE, USB, STORAGE, STATUS> {
         &self.queues
+    }
+
+    /// Return the last state of this transaction with its highest requested priority.
+    pub fn pending_storage_snapshot(
+        &self,
+    ) -> Result<Option<(StorageState, StoragePersistPriority)>, StorageError> {
+        self.queues
+            .storage_priority()
+            .map(|priority| self.runtime.storage_state().map(|state| (state, priority)))
+            .transpose()
     }
 
     pub fn checkpoint_runtime(&self) -> RuntimeCheckpoint<HOSTS, USB_KEYBOARDS> {
@@ -312,6 +331,35 @@ impl From<RuntimeDispatchError> for RuntimeOwnerError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn task_messages_and_owner_have_bounded_inline_storage() {
+        use super::*;
+        use crate::runtime::StorageTaskCommand;
+
+        let sizes = [
+            (
+                "StorageState",
+                size_of::<crate::storage::StorageState>(),
+                usize::MAX,
+            ),
+            ("RuntimeInputMessage", size_of::<RuntimeInputMessage>(), 320),
+            ("RuntimeCommand", size_of::<RuntimeCommand>(), 320),
+            ("StorageTaskCommand", size_of::<StorageTaskCommand>(), 8),
+            (
+                "RuntimeCommandQueues",
+                size_of::<DefaultRuntimeCommandQueues>(),
+                13 * 1024,
+            ),
+            ("RuntimeOwner", size_of::<DefaultRuntimeOwner>(), 23 * 1024),
+        ];
+        for (name, size, _) in sizes {
+            eprintln!("{name}: {size} bytes");
+        }
+        for (name, size, max) in sizes {
+            assert!(size <= max, "{name}: {size} bytes exceeds {max}");
+        }
+    }
+
     use super::*;
     use crate::UsbHostTaskCommand;
     use crate::ble::BleHidAttribute;
@@ -354,6 +402,10 @@ mod tests {
             .unwrap();
         assert_eq!(queues.storage.len(), 1);
         assert_eq!(queues.status.len(), 1);
+        let (snapshot, priority) = owner.pending_storage_snapshot().unwrap().unwrap();
+        assert_eq!(snapshot.generation, 1);
+        assert_eq!(snapshot.last_active_host, Some(HostId(1)));
+        assert_eq!(priority, StoragePersistPriority::Lazy);
 
         let queues = owner
             .process_input(RuntimeInput::BridgeEvent(BridgeEvent::HostConnected {
@@ -369,6 +421,7 @@ mod tests {
                 pairable_host: None,
             }
         );
+        assert_eq!(owner.pending_storage_snapshot().unwrap(), None);
     }
 
     #[test]
@@ -687,13 +740,16 @@ mod tests {
     }
 
     #[test]
-    fn owner_accepts_owned_storage_restore_message() {
+    fn owner_accepts_static_storage_restore_message() {
         let mut owner = TestOwner::new(0);
-        let mut storage = StorageState::new(22);
-        storage.last_active_host = Some(HostId(2));
+        static STORAGE: StorageState = {
+            let mut storage = StorageState::new(22);
+            storage.last_active_host = Some(HostId(2));
+            storage
+        };
 
         let queues = owner
-            .process_message(&RuntimeInputMessage::RestoreStorage(storage))
+            .process_message(&RuntimeInputMessage::RestoreStorage(&STORAGE))
             .unwrap();
 
         assert_eq!(queues.ble.len(), 0);

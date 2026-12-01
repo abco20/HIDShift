@@ -1,4 +1,4 @@
-use super::cell::SPI_CELL_PAYLOAD_LEN;
+use super::frame::LINK_PAYLOAD_CAPACITY;
 
 pub const RECORD_HEADER_LEN: usize = 4;
 
@@ -18,7 +18,7 @@ pub struct RecordRef<'a> {
 
 pub fn encode_records(
     records: &[Record<'_>],
-    out: &mut [u8; SPI_CELL_PAYLOAD_LEN],
+    out: &mut [u8; LINK_PAYLOAD_CAPACITY],
 ) -> Result<(u16, u8), RecordCodecError> {
     if records.len() > u8::MAX as usize {
         return Err(RecordCodecError::TooManyRecords);
@@ -149,7 +149,7 @@ mod tests {
                 data: &[4, 5, 6, 7],
             },
         ];
-        let mut payload = [0; SPI_CELL_PAYLOAD_LEN];
+        let mut payload = [0; LINK_PAYLOAD_CAPACITY];
         let (length, count) = encode_records(&records, &mut payload).unwrap();
         let mut iter = RecordIter::new(&payload[..length as usize], count);
         assert_eq!(
@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn nonzero_padding_and_trailing_records_are_rejected() {
-        let mut payload = [0; SPI_CELL_PAYLOAD_LEN];
+        let mut payload = [0; LINK_PAYLOAD_CAPACITY];
         let (length, _) = encode_records(
             &[Record {
                 record_type: 1,

@@ -16,13 +16,39 @@ pub fn apply(action: RemoteWakeupAction) {
 
 pub fn soft_disconnect() {
     let dctl = register(DCTL_OFFSET);
-    // SAFETY: the caller stops all subsequent USB access and resets the CPU.
+    // SAFETY: this task owns the OTG bus and stops polling it after disconnect.
     unsafe {
         dctl.write_volatile(dctl.read_volatile() | SOFT_DISCONNECT);
     }
     // A 5 ms gap was intermittently cached as the old VID/PID during dynamic
     // Profile A -> B switching, so use a conservative disconnect interval.
     esp_hal::delay::Delay::new().delay_millis(100);
+}
+
+pub fn enter_update_mode(
+    mode: hidshift::interchip::DeviceUpdateMode,
+    usb_jtag: esp_hal::peripherals::USB_DEVICE<'static>,
+) -> ! {
+    use hidshift::interchip::DeviceUpdateMode;
+
+    soft_disconnect();
+    let rtc = esp_hal::peripherals::LPWR::regs();
+    // Enable Serial/JTAG before handing it the PHY when the application stays up.
+    let _serial_jtag = (mode == DeviceUpdateMode::UsbJtag)
+        .then(|| esp_hal::usb_serial_jtag::UsbSerialJtag::new(usb_jtag));
+    rtc.usb_conf().modify(|_, w| {
+        w.sw_hw_usb_phy_sel().clear_bit();
+        w.sw_usb_phy_sel().clear_bit()
+    });
+    if mode == DeviceUpdateMode::ForceDownload {
+        rtc.option1()
+            .modify(|_, w| w.force_download_boot().set_bit());
+        esp_hal::system::software_reset();
+    }
+    // The peripheral handles the host's USB reset-to-download sequence.
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 fn assert_signal() {

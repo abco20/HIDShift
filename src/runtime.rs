@@ -46,6 +46,13 @@ pub use queues::{RuntimeCommandQueues, RuntimeDispatchError};
 pub const RUNTIME_HOSTS_MAX: usize = STORED_HOSTS_MAX;
 pub const RUNTIME_USB_INTERFACES_MAX: usize = 8;
 pub const RUNTIME_HISTORY_CAPACITY: usize = 16;
+#[cfg(feature = "dual-s3-wired")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WiredStandardReport {
+    pub report: crate::reports::StandardHidReport,
+    pub reason: crate::bridge::NotifyReason,
+}
+
 pub const RELEASE_REPORTS_MAX: usize = 3;
 pub const USB_LED_ACTIONS_MAX: usize = RUNTIME_USB_INTERFACES_MAX;
 pub const TARGET_CONTROL_ACTIONS_MAX: usize = 4;
@@ -990,6 +997,70 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         Ok(())
     }
 
+    #[cfg(feature = "dual-s3-wired")]
+    pub fn wired_fast_input_ready(&self) -> bool {
+        self.bridge.state().output_target.active == Some(OutputTarget::Wired)
+            && self.active_mirror_target.is_none()
+            && !self.presentation_transition_pending
+            && self.pending_target_switch.is_none()
+    }
+
+    /// Apply a standard input to the authoritative runtime state and return
+    /// the small Wired outbox. Shortcut edges and presentation transitions
+    /// need the normal runtime transaction and its side effects.
+    #[cfg(feature = "dual-s3-wired")]
+    pub fn try_wired_fast_input(
+        &mut self,
+        frame: &crate::input::InputFrame,
+    ) -> Result<Option<heapless::Vec<WiredStandardReport, 3>>, RuntimeError> {
+        let crate::input::InputFrame::Standard(frame) = frame else {
+            return Ok(None);
+        };
+        if !self.wired_fast_input_ready() {
+            return Ok(None);
+        }
+        let mut next_profile = self
+            .input_profile_for_device(frame.device_id)
+            .and_then(|id| self.input_profiles.get(id))
+            .cloned();
+        if next_profile
+            .as_ref()
+            .is_some_and(|profile| profile.target_switch_shortcut_would_trigger(frame))
+        {
+            return Ok(None);
+        }
+
+        let mut frame = frame.clone();
+        if let Some(profile) = next_profile.as_mut() {
+            profile.apply_input(&mut frame);
+        }
+        let mut actions = heapless::Vec::<BridgeAction, 3>::new();
+        self.bridge
+            .handle_standard_input_frame(frame, &mut actions)?;
+        // Input aggregation is transactional. Commit its profile remainders
+        // and shortcut latch only after it accepts this frame.
+        if let Some(profile) = next_profile
+            && let Some(current) = self.input_profiles.get_mut(profile.id)
+        {
+            *current = profile;
+        }
+        let mut reports = heapless::Vec::new();
+        for action in actions {
+            let BridgeAction::Notify {
+                target: OutputTarget::Wired,
+                report,
+                reason,
+            } = action
+            else {
+                return Err(RuntimeError::UnexpectedRealtimeAction);
+            };
+            reports
+                .push(WiredStandardReport { report, reason })
+                .map_err(|_| RuntimeError::CommandCapacity)?;
+        }
+        Ok(Some(reports))
+    }
+
     #[cfg(not(feature = "dual-s3-wired"))]
     pub(crate) fn handle_realtime_input_frame_in_place<const BLE: usize>(
         &mut self,
@@ -1349,10 +1420,10 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             return Err(RuntimeError::StorageUnavailable);
         }
         self.storage_generation = self.storage_generation.wrapping_add(1);
-        let mut state = self.bridge.storage_state(self.storage_generation)?;
-        state.global_settings = self.global_settings;
-        state.input_profiles = self.input_profiles.clone();
-        push_command(commands, RuntimeCommand::PersistStorage { state, priority })
+        if HOSTS > STORED_HOSTS_MAX {
+            self.bridge.storage_state(self.storage_generation)?;
+        }
+        push_command(commands, RuntimeCommand::PersistStorage { priority })
     }
 
     fn handle_tick<const COMMANDS: usize, const ACTIONS: usize>(
@@ -1819,9 +1890,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             return false;
         };
         if let Some(profile) = self.input_profiles.get_mut(profile_id) {
-            let triggered = profile.capture_target_switch_shortcut(frame);
-            profile.transform(frame);
-            return triggered;
+            return profile.apply_input(frame);
         }
         false
     }
@@ -2261,13 +2330,12 @@ mod tests {
             management_response(&commands).payload,
             ManagementResponsePayload::Setting(ManagementSetting { value: 175, .. })
         ));
-        let snapshot = commands
-            .iter()
-            .find_map(|command| match command {
-                RuntimeCommand::PersistStorage { state, .. } => Some(state.clone()),
-                _ => None,
-            })
-            .unwrap();
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, RuntimeCommand::PersistStorage { .. }))
+        );
+        let snapshot = runtime.storage_state().unwrap();
         assert_eq!(
             snapshot
                 .input_profiles
@@ -3829,17 +3897,18 @@ mod tests {
                 &mut commands,
             )
             .unwrap();
-        let persisted = commands.iter().find_map(|command| match command {
-            RuntimeCommand::PersistStorage { state, priority } => Some((state, priority)),
-            _ => None,
-        });
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            RuntimeCommand::PersistStorage {
+                priority: StoragePersistPriority::Critical
+            }
+        )));
+        let snapshot = runtime.storage_state().unwrap();
         assert_eq!(
-            persisted.map(|(_, priority)| *priority),
-            Some(StoragePersistPriority::Critical)
-        );
-        assert_eq!(
-            persisted
-                .and_then(|(state, _)| state.hosts().iter().find(|host| host.host_id == HostId(2)))
+            snapshot
+                .hosts()
+                .iter()
+                .find(|host| host.host_id == HostId(2))
                 .map(|host| host.name.as_bytes()),
             Some(b"Work laptop".as_slice())
         );
@@ -4111,13 +4180,16 @@ mod tests {
             .unwrap();
 
         assert_eq!(runtime.storage_generation(), 42);
+        assert_eq!(
+            runtime.storage_state().unwrap().last_active_host,
+            Some(HostId(2))
+        );
         assert!(commands.iter().any(|command| {
             matches!(
                 command,
-                RuntimeCommand::PersistStorage { state, priority }
-                    if state.generation == 42
-                        && state.last_active_host == Some(HostId(2))
-                        && *priority == StoragePersistPriority::Lazy
+                RuntimeCommand::PersistStorage {
+                    priority: StoragePersistPriority::Lazy
+                }
             )
         }));
     }
@@ -4165,13 +4237,13 @@ mod tests {
 
         assert!(!runtime.bridge().can_send(HostId(1), ReportKind::Keyboard));
         assert_eq!(runtime.storage_generation(), 11);
+        assert!(runtime.storage_state().unwrap().hosts()[0].keyboard_cccd_enabled);
         assert!(commands.iter().any(|command| {
             matches!(
                 command,
-                RuntimeCommand::PersistStorage { state, priority }
-                    if state.generation == 11
-                        && state.hosts()[0].keyboard_cccd_enabled
-                        && *priority == StoragePersistPriority::Normal
+                RuntimeCommand::PersistStorage {
+                    priority: StoragePersistPriority::Normal
+                }
             )
         }));
     }
@@ -4186,12 +4258,13 @@ mod tests {
             .handle_event::<8, 8>(BridgeEvent::ClearHost { host_id: HostId(1) }, &mut commands)
             .unwrap();
 
+        assert_eq!(runtime.storage_state().unwrap().generation, next_generation);
         assert!(commands.iter().any(|command| {
             matches!(
                 command,
-                RuntimeCommand::PersistStorage { state, priority }
-                    if state.generation == next_generation
-                        && *priority == StoragePersistPriority::Critical
+                RuntimeCommand::PersistStorage {
+                    priority: StoragePersistPriority::Critical
+                }
             )
         }));
     }
@@ -4508,11 +4581,20 @@ mod tests {
                 &mut commands,
             )
             .unwrap();
-        assert!(commands.iter().any(|command| matches!(
-            command,
-            RuntimeCommand::PersistStorage { state, .. }
-                if state.presentation.wired_ble_host.map(|slot| slot.get()) == Some(1)
-        )));
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, RuntimeCommand::PersistStorage { .. }))
+        );
+        assert_eq!(
+            runtime
+                .storage_state()
+                .unwrap()
+                .presentation
+                .wired_ble_host
+                .map(|slot| slot.get()),
+            Some(1),
+        );
 
         for expected in [OutputTarget::Ble(HostId(2)), OutputTarget::Wired] {
             runtime
@@ -4580,6 +4662,90 @@ mod tests {
             panic!()
         };
         assert_eq!(frame.keyboard.unwrap().keys_down(), &[KeyUsage(5)]);
+    }
+
+    #[cfg(feature = "dual-s3-wired")]
+    #[test]
+    fn wired_fast_input_matches_runtime_transforms_and_commits_the_same_state() {
+        let mut fast = BridgeRuntime::<2, 2>::new(0);
+        let mut commands = heapless::Vec::<RuntimeCommand, 16>::new();
+        fast.handle_input::<16, 16, 2>(
+            management_request(
+                ManagementCommand::SelectOutputTarget(ManagementOutputTarget::Wired),
+                0,
+            ),
+            &mut commands,
+        )
+        .unwrap();
+        fast.handle_input::<16, 16, 2>(
+            RuntimeInput::DeviceUsbState(crate::interchip::UsbState {
+                attached: true,
+                configured: true,
+                fallback_active: true,
+                healthy: true,
+                active_profile_hash: 0,
+                error_code: 0,
+            }),
+            &mut commands,
+        )
+        .unwrap();
+        fast.handle_event::<16, 16>(
+            BridgeEvent::WiredAvailabilityChanged {
+                availability: OutputTargetAvailability::Ready,
+            },
+            &mut commands,
+        )
+        .unwrap();
+        let profile = attach_input_profile(&mut fast, DeviceId(1), InterfaceId(1), 9, 0x02);
+        let settings = &mut fast.input_profiles.get_mut(profile).unwrap().settings;
+        settings.remap_from_usage = 4;
+        settings.remap_to_usage = 5;
+        settings.target_switch_shortcut = crate::settings::KeyboardShortcut::new(
+            crate::input::ModifierState::LEFT_CTRL,
+            KeyUsage(0x0e),
+        )
+        .unwrap();
+
+        let mut ordinary = fast.clone();
+        let mut frame = keyboard_input(KeyUsage(4));
+        let pressed = frame.clone();
+        frame.keyboard = Some(crate::input::KeyboardFrame::new(
+            crate::input::ModifierState::empty(),
+        ));
+        for standard in [pressed, frame] {
+            let input = crate::input::InputFrame::Standard(standard);
+            let actual = fast.try_wired_fast_input(&input).unwrap().unwrap();
+            let mut ble = heapless::Vec::<_, 3>::new();
+            let mut device = heapless::Vec::<_, 3>::new();
+            ordinary
+                .handle_realtime_input_frame_in_place(input, &mut ble, &mut device)
+                .unwrap();
+            assert_eq!(ble.len(), 0);
+            assert_eq!(actual.len(), device.len());
+            for (report, command) in actual.iter().zip(device) {
+                assert_eq!(
+                    command,
+                    DeviceTaskCommand::StandardReport {
+                        report: report.report,
+                        reason: report.reason
+                    }
+                );
+            }
+            assert_eq!(fast, ordinary);
+        }
+
+        let mut shortcut = keyboard_input(KeyUsage(0x0e));
+        let mut keyboard = crate::input::KeyboardFrame::new(crate::input::ModifierState::LEFT_CTRL);
+        keyboard.push_key(KeyUsage(0x0e)).unwrap();
+        shortcut.keyboard = Some(keyboard);
+        assert_eq!(
+            fast.try_wired_fast_input(&crate::input::InputFrame::Standard(shortcut))
+                .unwrap(),
+            None
+        );
+        assert_eq!(fast, ordinary);
+        fast.presentation_transition_pending = true;
+        assert!(!fast.wired_fast_input_ready());
     }
 
     #[cfg(not(feature = "dual-s3-wired"))]
@@ -5111,12 +5277,14 @@ mod tests {
     #[test]
     fn storage_queue_covers_real_host_pairing_and_cccd_burst() {
         let mut commands = RuntimeCommandVec::new();
-        for generation in 1..=4 {
+        for priority in [
+            StoragePersistPriority::Normal,
+            StoragePersistPriority::Critical,
+            StoragePersistPriority::Lazy,
+            StoragePersistPriority::Normal,
+        ] {
             commands
-                .push(RuntimeCommand::PersistStorage {
-                    state: StorageState::new(generation),
-                    priority: StoragePersistPriority::Normal,
-                })
+                .push(RuntimeCommand::PersistStorage { priority })
                 .unwrap();
         }
 
@@ -5125,9 +5293,12 @@ mod tests {
 
         assert_eq!(queues.storage.len(), 4);
         assert_eq!(
+            queues.storage_priority(),
+            Some(StoragePersistPriority::Critical)
+        );
+        assert_eq!(
             queues.storage[3],
-            StorageTaskCommand::Persist {
-                state: StorageState::new(4),
+            StorageTaskCommand {
                 priority: StoragePersistPriority::Normal,
             }
         );

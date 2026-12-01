@@ -15,8 +15,8 @@ the firmware transition. Its status payload distinguishes a retrying/degraded
 flash backend from healthy persistent storage. The user-facing
 wired transport is a vendor-defined HID interface (`usage page 0xff60`, `usage
 0x61`) with report IDs `0x10` request, `0x11` response, and `0x12` event. UART
-hexadecimal `@HIDSHIFT:` and `@HIDSHIFT-EVENT:` lines are reserved for debugging
-and hardware E2E.
+hexadecimal `@HIDSHIFT:` and `@HIDSHIFT-EVENT:` lines carry local debugging,
+hardware E2E, and Device update requests.
 
 ## GATT service
 
@@ -56,6 +56,13 @@ Output and Mirror selections are independent persisted values. Selecting BLE
 keeps the Mirror target but presents neutral Fallback USB. No command performs
 automatic failover. Mirror operations are asynchronous; status reports
 selected/active targets, availability, presentation, and operation ID.
+
+`ENTER_DEVICE_UPDATE_MODE` (opcode `0x16`, one payload byte) is available on
+the dual-S3 Host management UART. Mode `0` returns the Device PHY to
+USB-Serial-JTAG and mode `1` enters ROM download. An `Ok` response with no
+payload means the Device acknowledged the link request. `Unavailable` means
+the link could not complete the request or the Device lacks the optional
+update capability. BLE and Wired HID reject this command.
 
 The vendor HID management collection is part of the standard HIDShift fallback
 presentation. An exact mirrored presentation intentionally does not append a

@@ -8,9 +8,8 @@
 use super::DeviceTaskCommand;
 use super::message::RuntimeInputMessage;
 use super::owner::{RuntimeOwner, RuntimeOwnerError};
-use super::{
-    BleTaskCommand, RuntimeCommandQueues, StatusTaskCommand, StorageTaskCommand, UsbHostTaskCommand,
-};
+use super::{BleTaskCommand, RuntimeCommandQueues, StatusTaskCommand, UsbHostTaskCommand};
+use crate::storage::{StoragePersistPriority, StorageState};
 
 pub trait RuntimeTaskSink {
     type Error;
@@ -29,7 +28,11 @@ pub trait RuntimeTaskSink {
     #[cfg(feature = "dual-s3-wired")]
     fn send_device(&mut self, command: DeviceTaskCommand) -> Result<(), Self::Error>;
     fn send_usb_host(&mut self, command: UsbHostTaskCommand) -> Result<(), Self::Error>;
-    fn send_storage(&mut self, command: StorageTaskCommand) -> Result<(), Self::Error>;
+    fn send_storage(
+        &mut self,
+        state: &StorageState,
+        priority: StoragePersistPriority,
+    ) -> Result<(), Self::Error>;
     fn send_status(&mut self, command: StatusTaskCommand) -> Result<(), Self::Error>;
     fn apply_effect(&mut self, effect: super::RuntimeEffect);
 }
@@ -89,7 +92,11 @@ where
     let queues = next_owner.queues();
     sink.reserve_batch(queues)
         .map_err(|(task, error)| RuntimeDriverError::Sink { task, error })?;
-    dispatch_runtime_queues(queues, sink)?;
+    let storage = next_owner
+        .pending_storage_snapshot()
+        .map_err(super::RuntimeError::from)
+        .map_err(RuntimeOwnerError::from)?;
+    dispatch_runtime_queues(queues, storage.as_ref(), sink)?;
     *owner = next_owner;
     for effect in owner.queues().effects.iter().copied() {
         sink.apply_effect(effect);
@@ -105,6 +112,7 @@ pub fn dispatch_runtime_queues<
     const STATUS: usize,
 >(
     queues: &RuntimeCommandQueues<BLE, USB, STORAGE, STATUS>,
+    storage: Option<&(StorageState, StoragePersistPriority)>,
     sink: &mut S,
 ) -> Result<(), RuntimeDriverError<S::Error>>
 where
@@ -132,8 +140,8 @@ where
                 error,
             })?;
     }
-    for command in queues.storage.iter().cloned() {
-        sink.send_storage(command)
+    if let Some((state, priority)) = storage {
+        sink.send_storage(state, *priority)
             .map_err(|error| RuntimeDriverError::Sink {
                 task: RuntimeTaskKind::Storage,
                 error,
@@ -157,6 +165,7 @@ mod tests {
     use crate::input::{InputFrame, KeyUsage, KeyboardFrame, ModifierState, StandardInputFrame};
     use crate::reports::{BleHidReport, ReportKind};
     use crate::runtime::RuntimeEffect;
+    use crate::runtime::StorageTaskCommand;
     use crate::runtime::message::RuntimeBleGattWrite;
     use crate::runtime::message::RuntimeBleHostEvent;
     use crate::usb_hid::output::KeyboardLedOutputReport;
@@ -435,11 +444,15 @@ mod tests {
             Ok(())
         }
 
-        fn send_storage(&mut self, command: StorageTaskCommand) -> Result<(), Self::Error> {
+        fn send_storage(
+            &mut self,
+            _state: &StorageState,
+            priority: StoragePersistPriority,
+        ) -> Result<(), Self::Error> {
             if self.fail_task == Some(RuntimeTaskKind::Storage) {
                 return Err(SinkError::Rejected);
             }
-            self.storage.push(command).unwrap();
+            self.storage.push(StorageTaskCommand { priority }).unwrap();
             Ok(())
         }
 

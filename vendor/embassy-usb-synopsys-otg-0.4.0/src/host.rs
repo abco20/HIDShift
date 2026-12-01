@@ -395,6 +395,22 @@ fn hprt_clear_interrupts(r: Otg) {
     });
 }
 
+/// Returns `(HCFG.FSLSPCS, HFIR.FRIVL)` for a device attached to the root port.
+///
+/// Both full and low speed use a 1 ms frame, but a full-speed-only PHY runs
+/// low-speed devices from a 6 MHz clock (48 MHz / 8). Keeping the 48 MHz
+/// setting breaks low-speed enumeration with disconnects; ESP-IDF programs the
+/// same values in `usb_dwc_ll_hcfg_set_defaults`/`usb_dwc_ll_hfir_set_defaults`.
+/// High speed keeps the controller defaults.
+fn root_port_frame_timing(speed: Speed, high_speed_phy: bool) -> Option<(u8, u16)> {
+    match (speed, high_speed_phy) {
+        (Speed::High, _) => None,
+        (_, true) => Some((0, 60_000)),
+        (Speed::Low, false) => Some((2, 6_000)),
+        (Speed::Full, false) => Some((1, 48_000)),
+    }
+}
+
 /// Read HPRT for modification, masking W1C bits to prevent accidental clears.
 fn hprt_read_safe(r: Otg) -> u32 {
     let val = r.hprt().read().0;
@@ -828,20 +844,12 @@ impl<'d> UsbHostController<'d> for OtgHost<'d> {
                         _ => Speed::Full,
                     };
 
-                    // Program the frame interval for the detected device speed.
-                    // The PHY clock rate determines the HFIR value:
-                    //   Internal HS PHY (UTMI): 60 MHz → HFIR = 60000 for FS
-                    //   Internal FS PHY:        48 MHz → HFIR = 48000 for FS
                     let r = self.instance.regs;
-                    let phy_type = self.instance.phy_type;
-                    match speed {
-                        Speed::Full | Speed::Low => {
-                            // Both FS and LS use 1 ms frame intervals.
-                            // PHY clock: HS PHY = 60 MHz, FS PHY = 48 MHz.
-                            let frivl = if phy_type.high_speed() { 60_000 } else { 48_000 };
-                            r.hfir().write(|w| w.set_frivl(frivl));
-                        }
-                        Speed::High => {} // Keep HS defaults
+                    if let Some((fslspcs, frivl)) =
+                        root_port_frame_timing(speed, self.instance.phy_type.high_speed())
+                    {
+                        r.hcfg().modify(|w| w.set_fslspcs(fslspcs));
+                        r.hfir().write(|w| w.set_frivl(frivl));
                     }
 
                     return DeviceEvent::Connected(speed);
@@ -1568,4 +1576,27 @@ async fn yield_now() {
         }
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_speed_phy_uses_48_mhz_timing_for_full_speed_devices() {
+        assert_eq!(root_port_frame_timing(Speed::Full, false), Some((1, 48_000)));
+    }
+
+    #[test]
+    fn full_speed_phy_uses_6_mhz_timing_for_low_speed_devices() {
+        // Same values as ESP-IDF usb_dwc_ll_hcfg_set_defaults/hfir_set_defaults.
+        assert_eq!(root_port_frame_timing(Speed::Low, false), Some((2, 6_000)));
+    }
+
+    #[test]
+    fn high_speed_phy_keeps_60_mhz_timing_and_high_speed_keeps_defaults() {
+        assert_eq!(root_port_frame_timing(Speed::Full, true), Some((0, 60_000)));
+        assert_eq!(root_port_frame_timing(Speed::Low, true), Some((0, 60_000)));
+        assert_eq!(root_port_frame_timing(Speed::High, true), None);
+    }
 }

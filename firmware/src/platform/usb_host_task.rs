@@ -1,4 +1,6 @@
 use core::marker::PhantomData;
+#[cfg(feature = "dual-s3-wired")]
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either3, Either4, select3, select4};
@@ -35,6 +37,8 @@ use hidshift::usb_hid::host_runtime::UsbHidInterfaceRuntimeSession;
 use hidshift::usb_hid::topology::{DefaultUsbTopologyManager, UsbDeviceRoute};
 use static_cell::ConstStaticCell;
 
+#[cfg(feature = "dual-s3-wired")]
+use super::mirror_uart_task::DeviceCommandSender;
 #[cfg(feature = "dual-s3-wired")]
 use hidshift::interchip::{
     CONTROL_DATA_MAX_LEN, ControlStatus, MirrorControlResponse, ProfileTransferEncoder,
@@ -78,6 +82,7 @@ struct ActiveUsbInterfaceSlot<'d> {
     hid_info: HidInterfaceInfo,
     enum_info: embassy_usb_host::handler::EnumerationInfo,
     session: UsbHidInterfaceRuntimeSession<MAX_REPORT_FIELDS, MAX_REPORT_EVENTS>,
+    #[cfg(not(feature = "dual-s3-wired"))]
     last_mouse_buttons: hidshift::input::MouseButtons,
     last_led_bytes: Option<hidshift::usb_hid::output::KeyboardLedOutputBytes>,
     _lifetime: PhantomData<&'d ()>,
@@ -152,6 +157,7 @@ static MIRROR_CAPTURE_STORAGE: ConstStaticCell<MirrorCaptureScratch> =
 
 struct UsbDecodedInput {
     standard: Option<hidshift::input::InputFrame>,
+    #[cfg(not(feature = "dual-s3-wired"))]
     movement_only: bool,
     #[cfg(feature = "dual-s3-wired")]
     raw: hidshift::interchip::RawEndpointReport,
@@ -181,6 +187,36 @@ static USB_READER_QUEUE: Channel<
     UsbReaderEvent,
     USB_READER_QUEUE_CAPACITY,
 > = Channel::new();
+
+#[cfg(feature = "dual-s3-wired")]
+static READER_GENERATIONS: [AtomicU32; MAX_ACTIVE_USB_INTERFACES] =
+    [const { AtomicU32::new(0) }; MAX_ACTIVE_USB_INTERFACES];
+#[cfg(feature = "dual-s3-wired")]
+static PENDING_READER_EVENTS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(feature = "dual-s3-wired")]
+pub(crate) fn reader_events_pending() -> bool {
+    PENDING_READER_EVENTS.load(Ordering::Acquire) != 0
+}
+
+#[cfg(feature = "dual-s3-wired")]
+struct WiredUsbDecoder {
+    slot: usize,
+    generation: u32,
+    descriptor: hidshift::usb_hid::report::HidReportDescriptor<MAX_REPORT_FIELDS>,
+}
+
+// Keep the bypass closed until a queued report has been forwarded, including
+// any backpressure from the runtime actor and early returns for detached slots.
+#[cfg(feature = "dual-s3-wired")]
+struct ReaderEventReceived;
+
+#[cfg(feature = "dual-s3-wired")]
+impl Drop for ReaderEventReceived {
+    fn drop(&mut self) {
+        PENDING_READER_EVENTS.fetch_sub(1, Ordering::Release);
+    }
+}
 
 enum UsbHubTaskEvent {
     DeviceEnumerated {
@@ -285,11 +321,39 @@ async fn usb_interface_reader_task(
     device_id: DeviceId,
     interface_id: InterfaceId,
     sender: Sender<'static, CriticalSectionRawMutex, UsbReaderEvent, USB_READER_QUEUE_CAPACITY>,
+    #[cfg(feature = "dual-s3-wired")] decoder: WiredUsbDecoder,
 ) {
     let mut report_buf = [0u8; REPORT_BUF_LEN];
     loop {
         match reader.read(&mut report_buf).await {
             Ok(len) => {
+                #[cfg(feature = "dual-s3-wired")]
+                {
+                    if READER_GENERATIONS[decoder.slot].load(Ordering::Acquire)
+                        != decoder.generation
+                    {
+                        return;
+                    }
+                    if crate::wired_fast_ready()
+                        && let Ok(frame) = hidshift::usb_hid::frame::decode_standard_input_frame::<
+                            MAX_REPORT_FIELDS,
+                            MAX_REPORT_EVENTS,
+                        >(
+                            device_id,
+                            interface_id,
+                            &decoder.descriptor,
+                            &report_buf[..len],
+                        )
+                        && crate::try_wired_fast_input(
+                            &hidshift::input::InputFrame::Standard(frame),
+                            #[cfg(feature = "hardware-e2e")]
+                            None,
+                        ) == crate::WiredIngress::Accepted
+                    {
+                        continue;
+                    }
+                    PENDING_READER_EVENTS.fetch_add(1, Ordering::Release);
+                }
                 let mut data = [0u8; REPORT_BUF_LEN];
                 data[..len].copy_from_slice(&report_buf[..len]);
                 sender
@@ -302,6 +366,8 @@ async fn usb_interface_reader_task(
                     .await;
             }
             Err(error) => {
+                #[cfg(feature = "dual-s3-wired")]
+                PENDING_READER_EVENTS.fetch_add(1, Ordering::Release);
                 sender
                     .send(UsbReaderEvent::Fatal {
                         device_id,
@@ -343,37 +409,33 @@ impl<'d> ActiveUsbInterfaceSlot<'d> {
             .session
             .capture_input_report(report)
             .map_err(hidshift::usb_hid::host_runtime::UsbHidInterfaceRuntimeInputError::from)
-            .and_then(|report| self.session.input_message(report));
-        let (standard, movement_only) = match decoded {
-            Ok(RuntimeInputMessage::BridgeEvent(hidshift::BridgeEvent::InputFrame(frame))) => {
-                let movement_only = movement_only_frame(&frame, &mut self.last_mouse_buttons);
-                (Some(frame), movement_only)
-            }
-            Ok(_) => (None, false),
+            .and_then(|report| self.session.input_frame(report));
+        let standard = match decoded {
+            Ok(frame) => Some(hidshift::input::InputFrame::Standard(frame)),
             Err(error) => {
                 log::debug!(
                     "firmware: usb input frame decode failed interface={} err={:?}",
                     self.interface_id.0,
                     error
                 );
-                (None, false)
+                None
             }
         };
         #[cfg(feature = "dual-s3-wired")]
         return Some(UsbDecodedInput {
             standard,
-            movement_only,
             raw,
             device_id: self.session.device_id(),
         });
         #[cfg(not(feature = "dual-s3-wired"))]
-        standard.map(|standard| UsbDecodedInput {
-            standard: Some(standard),
-            movement_only,
+        standard.map(|frame| UsbDecodedInput {
+            movement_only: movement_only_frame(&frame, &mut self.last_mouse_buttons),
+            standard: Some(frame),
         })
     }
 }
 
+#[cfg(not(feature = "dual-s3-wired"))]
 fn movement_only_frame(
     frame: &hidshift::input::InputFrame,
     previous_buttons: &mut hidshift::input::MouseButtons,
@@ -401,13 +463,13 @@ async fn forward_usb_input(
     >,
     movement_queue: &mut hidshift::input::UsbMovementCoalescer<MAX_ACTIVE_USB_INTERFACES>,
     standard: Option<hidshift::input::InputFrame>,
-    movement_only: bool,
+    #[cfg(not(feature = "dual-s3-wired"))] movement_only: bool,
     #[cfg(feature = "dual-s3-wired")] raw: hidshift::interchip::RawEndpointReport,
     #[cfg(feature = "dual-s3-wired")] device_id: DeviceId,
 ) {
     #[cfg(feature = "dual-s3-wired")]
     {
-        let _ = (movement_queue, movement_only);
+        let _ = movement_queue;
         sender
             .send(RuntimeInputMessage::UsbEndpointIn {
                 device_id,
@@ -480,6 +542,8 @@ async fn handle_usb_reader_event<'d>(
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
     event: UsbReaderEvent,
 ) -> Option<DeviceId> {
+    #[cfg(feature = "dual-s3-wired")]
+    let _received = ReaderEventReceived;
     match event {
         UsbReaderEvent::Report(report) => {
             let Some(slot) = active_slots.iter_mut().find_map(|slot| {
@@ -492,6 +556,7 @@ async fn handle_usb_reader_event<'d>(
             };
             let Some(UsbDecodedInput {
                 standard,
+                #[cfg(not(feature = "dual-s3-wired"))]
                 movement_only,
                 #[cfg(feature = "dual-s3-wired")]
                 raw,
@@ -505,6 +570,7 @@ async fn handle_usb_reader_event<'d>(
                 sender,
                 movement_queue,
                 standard,
+                #[cfg(not(feature = "dual-s3-wired"))]
                 movement_only,
                 #[cfg(feature = "dual-s3-wired")]
                 raw,
@@ -562,6 +628,7 @@ async fn handle_hub_device_enumerated<'d>(
     child_info: embassy_usb_host::handler::EnumerationInfo,
     child_config_desc: &[u8],
     #[cfg(feature = "dual-s3-wired")] mirror_capture: &mut MirrorCaptureScratch,
+    #[cfg(feature = "dual-s3-wired")] device_commands: DeviceCommandSender,
 ) where
     'd: 'static,
 {
@@ -606,6 +673,8 @@ async fn handle_hub_device_enumerated<'d>(
         MirrorCandidateId(port_index as u8),
         #[cfg(feature = "dual-s3-wired")]
         mirror_capture,
+        #[cfg(feature = "dual-s3-wired")]
+        device_commands,
     )
     .await
     .is_ok()
@@ -663,6 +732,7 @@ pub async fn usb_input_task(
         UsbHostTaskCommand,
         RUNTIME_USB_COMMAND_QUEUE_CAPACITY,
     >,
+    #[cfg(feature = "dual-s3-wired")] device_commands: DeviceCommandSender,
     usb0: esp_hal::peripherals::USB0<'static>,
     usb_dp: esp_hal::peripherals::GPIO20<'static>,
     usb_dm: esp_hal::peripherals::GPIO19<'static>,
@@ -673,6 +743,9 @@ pub async fn usb_input_task(
     log::info!("firmware: usb input task boot");
     log::info!("firmware: waiting for USB HID device on OTG");
 
+    // esp-hal binds to the current CPU. The controller and IRQ share AppCpu
+    // in dual-S3 firmware and ProCpu in the single-board firmware.
+    esp_hal::interrupt::bind_handler(Interrupt::USB, usb_interrupt_handler);
     let usb = Usb::new(usb0, usb_dp, usb_dm);
     let host = new_otg_host(usb);
     let port_control = host.port_control();
@@ -707,7 +780,11 @@ pub async fn usb_input_task(
 
         // All slots should have been detached on the previous disconnect, but
         // clear them defensively before accepting a new USB session.
-        for slot in active_slots.iter_mut() {
+        for (_index, slot) in active_slots.iter_mut().enumerate() {
+            #[cfg(feature = "dual-s3-wired")]
+            if slot.is_some() {
+                READER_GENERATIONS[_index].fetch_add(1, Ordering::Release);
+            }
             *slot = None;
         }
 
@@ -803,6 +880,8 @@ pub async fn usb_input_task(
                             &child_config[..child_config_len],
                             #[cfg(feature = "dual-s3-wired")]
                             mirror_capture,
+                            #[cfg(feature = "dual-s3-wired")]
+                            device_commands,
                         )
                         .await;
                     }
@@ -894,6 +973,8 @@ pub async fn usb_input_task(
             MirrorCandidateId(0),
             #[cfg(feature = "dual-s3-wired")]
             mirror_capture,
+            #[cfg(feature = "dual-s3-wired")]
+            device_commands,
         )
         .await
         .is_err()
@@ -1243,7 +1324,7 @@ async fn enumerate_hub_port_with_retries<'d, A: embassy_usb_driver::host::UsbHos
 }
 
 async fn attach_hid_interfaces_for_device<'d>(
-    spawner: Spawner,
+    _spawner: Spawner,
     sender: &Sender<
         'static,
         CriticalSectionRawMutex,
@@ -1259,6 +1340,7 @@ async fn attach_hid_interfaces_for_device<'d>(
     physical_port_path: &[u8],
     #[cfg(feature = "dual-s3-wired")] mirror_candidate: MirrorCandidateId,
     #[cfg(feature = "dual-s3-wired")] mirror_capture: &mut MirrorCaptureScratch,
+    #[cfg(feature = "dual-s3-wired")] device_commands: DeviceCommandSender,
 ) -> Result<(), ()>
 where
     'd: 'static,
@@ -1525,6 +1607,7 @@ where
             hid_info,
             enum_info: *enum_info,
             session,
+            #[cfg(not(feature = "dual-s3-wired"))]
             last_mouse_buttons: hidshift::input::MouseButtons::empty(),
             last_led_bytes: None,
             _lifetime: PhantomData,
@@ -1552,6 +1635,7 @@ where
         mirror_candidate,
         physical_port_path,
         mirror_capture,
+        device_commands,
     )
     .await
     {
@@ -1580,11 +1664,26 @@ where
     // profile transfer has completed. Otherwise a 1 kHz mouse fills the reader
     // queue while this task is still attaching the remaining interfaces.
     for (_slot_index, reader, device_id, interface_id) in pending_readers {
+        #[cfg(feature = "dual-s3-wired")]
+        let decoder = {
+            let Some(slot) = active_slots[_slot_index].as_ref() else {
+                return Err(());
+            };
+            WiredUsbDecoder {
+                slot: _slot_index,
+                generation: READER_GENERATIONS[_slot_index]
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1),
+                descriptor: slot.session.descriptor().clone(),
+            }
+        };
         let reader_task = match usb_interface_reader_task(
             reader,
             device_id,
             interface_id,
             USB_READER_QUEUE.sender(),
+            #[cfg(feature = "dual-s3-wired")]
+            decoder,
         ) {
             Ok(token) => token,
             Err(_) => {
@@ -1596,7 +1695,10 @@ where
                 return Err(());
             }
         };
-        spawner.spawn(reader_task);
+        #[cfg(feature = "dual-s3-wired")]
+        crate::spawn_wired_io(Ok(reader_task), "usb-interface-reader");
+        #[cfg(not(feature = "dual-s3-wired"))]
+        _spawner.spawn(reader_task);
     }
 
     Ok(())
@@ -1619,6 +1721,7 @@ async fn capture_and_forward_mirror_profile<'d>(
     candidate: MirrorCandidateId,
     port_path: &[u8],
     scratch: &mut MirrorCaptureScratch,
+    device_commands: DeviceCommandSender,
 ) -> Result<(), MirrorProfileCaptureError> {
     if enum_info.speed() != embassy_usb_driver::Speed::Full {
         return Err(MirrorProfileCaptureError::UnsupportedUsbSpeed);
@@ -1768,9 +1871,7 @@ async fn capture_and_forward_mirror_profile<'d>(
     )
     .map_err(|_| MirrorProfileCaptureError::ProfileTransferRejected)?;
     for command in transfer {
-        sender
-            .send(RuntimeInputMessage::DeviceCommandRequested(command.into()))
-            .await;
+        device_commands.send(command.into()).await;
     }
     sender
         .send(RuntimeInputMessage::MirrorCandidateRegistered {
@@ -2038,11 +2139,6 @@ async fn remove_device_and_notify<'d>(
     let mut disconnected = heapless::Vec::<InterfaceId, MAX_ACTIVE_USB_INTERFACES>::new();
     let mut result = Ok(());
 
-    #[cfg(feature = "dual-s3-wired")]
-    sender
-        .send(RuntimeInputMessage::MirrorSourceDisconnected { device_id })
-        .await;
-
     match topology.remove_device(device_id) {
         Ok(removal) => {
             for interface in removal.interfaces() {
@@ -2067,6 +2163,10 @@ async fn remove_device_and_notify<'d>(
     }
 
     detach_active_slots_for_device(active_slots, device_id, &mut disconnected);
+    #[cfg(feature = "dual-s3-wired")]
+    sender
+        .send(RuntimeInputMessage::MirrorSourceDisconnected { device_id })
+        .await;
     for interface_id in disconnected {
         sender
             .send(RuntimeInputMessage::UsbHidInterfaceDisconnected { interface_id })
@@ -2109,9 +2209,11 @@ fn detach_active_slot_by_interface<'d>(
     interface_id: InterfaceId,
     disconnected: &mut heapless::Vec<InterfaceId, MAX_ACTIVE_USB_INTERFACES>,
 ) {
-    for slot in active_slots.iter_mut() {
+    for (_index, slot) in active_slots.iter_mut().enumerate() {
         let should_detach = matches!(slot, Some(slot) if slot.interface_id == interface_id);
         if should_detach {
+            #[cfg(feature = "dual-s3-wired")]
+            READER_GENERATIONS[_index].fetch_add(1, Ordering::Release);
             if let Some(slot) = slot.take() {
                 push_unique_interface_id(disconnected, slot.interface_id);
             }
@@ -2124,9 +2226,11 @@ fn detach_active_slots_for_device<'d>(
     device_id: DeviceId,
     disconnected: &mut heapless::Vec<InterfaceId, MAX_ACTIVE_USB_INTERFACES>,
 ) {
-    for slot in active_slots.iter_mut() {
+    for (_index, slot) in active_slots.iter_mut().enumerate() {
         let should_detach = matches!(slot, Some(slot) if slot.session.device_id() == device_id);
         if should_detach {
+            #[cfg(feature = "dual-s3-wired")]
+            READER_GENERATIONS[_index].fetch_add(1, Ordering::Release);
             if let Some(slot) = slot.take() {
                 push_unique_interface_id(disconnected, slot.interface_id);
             }
@@ -2161,10 +2265,6 @@ fn new_otg_host(usb: Usb<'static>) -> OtgHost<'static> {
 
     core::mem::forget(usb);
     OtgHost::new(instance)
-}
-
-pub fn bind_interrupt_handler() {
-    esp_hal::interrupt::bind_handler(Interrupt::USB, usb_interrupt_handler);
 }
 
 #[esp_hal::handler(priority = esp_hal::interrupt::Priority::max())]

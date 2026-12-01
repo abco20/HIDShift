@@ -8,15 +8,12 @@ mod usb_signaling;
 
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
-use esp_hal::dma::{DmaRxBuf, DmaTxBuf};
-use esp_hal::gpio::{Level, Output, OutputConfig};
-use esp_hal::spi::Mode;
-use esp_hal::spi::slave::Spi;
+use esp_hal::uart::{Config as UartConfig, Uart};
 use hidshift::fallback::build_fallback_mirror_image;
 use hidshift::interchip::{
-    DeviceLink, DeviceLinkEvent, ProfileCommitCache, ProfileResult, ProfileResultStatus,
-    ProfileTransferError, ProfileTransferReceiver, SPI_CELL_LEN, SpiTransactionWatchdog,
-    StandardOutputReport, UsbState,
+    DeviceLink, DeviceLinkEvent, LINK_BAUD, LINK_FRAME_CAPACITY, LINK_LOSS_TIMEOUT_MS,
+    LinkFrameParser, ProfileCommitCache, ProfileResult, ProfileResultStatus, ProfileTransferError,
+    ProfileTransferReceiver, UsbState,
 };
 use hidshift::mirror::{
     HSMI_MAX_SIZE, MirrorRejectReason, ProfileCommitOutcome, UsbDevicePlan, validate_mirror_image,
@@ -25,7 +22,7 @@ use hidshift::remote_wakeup::{RemoteWakeupAction, RemoteWakeupController};
 use static_cell::StaticCell;
 use usb_device::bus::UsbBus;
 use usb_device::device::{UsbDevice, UsbDeviceBuilder, UsbDeviceState, UsbRev, UsbVidPid};
-use usb_dynamic::{DynamicUsb, RawPacket};
+use usb_dynamic::DynamicUsb;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -33,7 +30,6 @@ static USB_ENDPOINT_MEMORY: StaticCell<[u32; 1024]> = StaticCell::new();
 static PROFILE_STAGING: StaticCell<[u8; HSMI_MAX_SIZE]> = StaticCell::new();
 static PROFILE_ACTIVE_IMAGE: StaticCell<[u8; HSMI_MAX_SIZE]> = StaticCell::new();
 static FALLBACK_IMAGE: StaticCell<[u8; 1024]> = StaticCell::new();
-const SPI_LINK_LOSS_TIMEOUT_MS: u64 = 1_500;
 const USB_MANAGEMENT_DRAIN_BEFORE_RESTART_MS: u64 = 20;
 
 #[esp_hal::main]
@@ -61,23 +57,13 @@ fn main() -> ! {
     usb_signaling::run_hardware_self_test();
     let endpoint_memory = USB_ENDPOINT_MEMORY.init([0; 1024]);
     let usb_bus = esp_hal::otg_fs::UsbBus::new(usb, endpoint_memory);
-    let (rx_buffer, rx_descriptors, tx_buffer, tx_descriptors) =
-        esp_hal::dma_buffers!(SPI_CELL_LEN);
-    let dma_rx = match DmaRxBuf::new(rx_descriptors, rx_buffer) {
-        Ok(buffer) => buffer,
-        Err(error) => fatal("RX DMA", error),
+    let uart = match Uart::new(
+        peripherals.UART1,
+        UartConfig::default().with_baudrate(LINK_BAUD),
+    ) {
+        Ok(uart) => uart.with_rx(peripherals.GPIO11).with_tx(peripherals.GPIO9),
+        Err(error) => fatal("UART1", error),
     };
-    let dma_tx = match DmaTxBuf::new(tx_descriptors, tx_buffer) {
-        Ok(buffer) => buffer,
-        Err(error) => fatal("TX DMA", error),
-    };
-    let spi = Spi::new(peripherals.SPI2, Mode::_0)
-        .with_cs(peripherals.GPIO10)
-        .with_mosi(peripherals.GPIO11)
-        .with_sck(peripherals.GPIO12)
-        .with_miso(peripherals.GPIO9)
-        .with_dma(peripherals.DMA_CH0);
-    let ready = Output::new(peripherals.GPIO8, Level::Low, OutputConfig::default());
 
     let dynamic = match DynamicUsb::new(&usb_bus, dynamic_plan, fallback) {
         Ok(dynamic) => dynamic,
@@ -85,16 +71,14 @@ fn main() -> ! {
     };
     let usb_device = build_dynamic_device(&usb_bus, &dynamic);
     run(
-        spi,
-        dma_rx,
-        dma_tx,
+        uart,
         session_id,
         usb_device,
         dynamic,
         profile_store,
         profile_receiver,
         presentation_profile_hash,
-        ready,
+        peripherals.USB_DEVICE,
     )
 }
 
@@ -184,98 +168,30 @@ fn build_dynamic_device<'a, B: UsbBus>(
     builder.build()
 }
 
-trait PresentationRuntime<B: UsbBus> {
-    fn poll(&mut self, usb_device: &mut UsbDevice<'_, B>);
-    fn enqueue_link_event(&mut self, event: DeviceLinkEvent);
-    fn take_standard_output(&mut self) -> Option<StandardOutputReport> {
-        None
-    }
-    fn restore_standard_output(&mut self, _report: StandardOutputReport) {}
-    fn take_raw_output(&mut self) -> Option<RawPacket> {
-        None
-    }
-    fn restore_raw_output(&mut self, _packet: RawPacket) {}
-    fn take_control_request(&mut self) -> Option<hidshift::interchip::MirrorControlRequest> {
-        None
-    }
-    fn restore_control_request(&mut self, _request: hidshift::interchip::MirrorControlRequest) {}
-    fn take_management_request(&mut self) -> Option<hidshift::ManagementRequest> {
-        None
-    }
-    fn restore_management_request(&mut self, _request: hidshift::ManagementRequest) {}
-    fn usb_state(&self, configured: bool, profile_hash: u32) -> UsbState;
-    fn is_fallback(&self) -> bool;
-}
-
-impl<B: UsbBus> PresentationRuntime<B> for DynamicUsb<'_, B> {
+impl<B: UsbBus> DynamicUsb<'_, B> {
     fn poll(&mut self, usb_device: &mut UsbDevice<'_, B>) {
         usb_device.poll(&mut [self]);
-        self.service();
+        self.service(usb_device.state() == UsbDeviceState::Configured);
         self.service_control(usb_device);
     }
 
     fn enqueue_link_event(&mut self, event: DeviceLinkEvent) {
         match event {
-            DeviceLinkEvent::StandardInput(report) if self.is_fallback() => {
-                self.enqueue_standard_report(report.report);
-            }
-            DeviceLinkEvent::ReleaseAll if self.is_fallback() => {
-                self.release_all_standard();
-            }
+            DeviceLinkEvent::StandardInput(report) => self.enqueue_standard_report(report),
+            DeviceLinkEvent::ReleaseAll if self.is_fallback() => self.release_all_standard(),
+            DeviceLinkEvent::ReleaseAll => self.count_input_drop(),
             DeviceLinkEvent::RawEndpointIn(report) => {
-                if RawPacket::new(report.endpoint_address, report.data())
-                    .and_then(|packet| self.enqueue_input(packet))
-                    .is_err()
-                {
-                    self.dropped_packets = self.dropped_packets.saturating_add(1);
+                if self.enqueue_input(report).is_err() {
+                    self.count_input_drop();
                 }
             }
-            DeviceLinkEvent::StandardInput(_) | DeviceLinkEvent::ReleaseAll => {
-                self.drop_standard_report();
-            }
-            DeviceLinkEvent::ControlResponse(response) => {
-                self.enqueue_control_response(response);
-            }
+            DeviceLinkEvent::ControlResponse(response) => self.enqueue_control_response(response),
             DeviceLinkEvent::ManagementResponse(response) => {
-                self.enqueue_management_response(response);
+                self.enqueue_management_response(response)
             }
-            DeviceLinkEvent::ManagementEvent(event) => {
-                self.enqueue_management_event(event);
-            }
+            DeviceLinkEvent::ManagementEvent(event) => self.enqueue_management_event(event),
             _ => {}
         }
-    }
-
-    fn take_raw_output(&mut self) -> Option<RawPacket> {
-        self.take_output()
-    }
-
-    fn take_standard_output(&mut self) -> Option<StandardOutputReport> {
-        self.take_standard_output()
-    }
-
-    fn restore_standard_output(&mut self, report: StandardOutputReport) {
-        self.restore_standard_output(report);
-    }
-
-    fn restore_raw_output(&mut self, packet: RawPacket) {
-        self.restore_output(packet);
-    }
-
-    fn take_control_request(&mut self) -> Option<hidshift::interchip::MirrorControlRequest> {
-        self.take_control_request()
-    }
-
-    fn restore_control_request(&mut self, request: hidshift::interchip::MirrorControlRequest) {
-        self.restore_control_request(request);
-    }
-
-    fn take_management_request(&mut self) -> Option<hidshift::ManagementRequest> {
-        self.take_management_request()
-    }
-
-    fn restore_management_request(&mut self, request: hidshift::ManagementRequest) {
-        self.restore_management_request(request);
     }
 
     fn usb_state(&self, configured: bool, profile_hash: u32) -> UsbState {
@@ -288,23 +204,17 @@ impl<B: UsbBus> PresentationRuntime<B> for DynamicUsb<'_, B> {
             error_code: 0,
         }
     }
-
-    fn is_fallback(&self) -> bool {
-        self.is_fallback()
-    }
 }
 
-fn run<'a, B: UsbBus, P: PresentationRuntime<B>>(
-    spi: esp_hal::spi::slave::dma::SpiDma<'static, esp_hal::Blocking>,
-    mut dma_rx: DmaRxBuf,
-    mut dma_tx: DmaTxBuf,
+fn run<'a, B: UsbBus>(
+    mut uart: Uart<'static, esp_hal::Blocking>,
     session_id: u32,
     mut usb_device: UsbDevice<'a, B>,
-    mut presentation: P,
+    mut presentation: DynamicUsb<'_, B>,
     mut profile_store: Option<profile_store::DeviceProfileStore>,
     mut profile_receiver: ProfileTransferReceiver<'static>,
     presentation_profile_hash: u32,
-    mut ready: Output<'static>,
+    usb_jtag: esp_hal::peripherals::USB_DEVICE<'static>,
 ) -> ! {
     let mut current_usb_state = presentation.usb_state(false, presentation_profile_hash);
     let mut link = if profile_store.is_some() {
@@ -316,188 +226,170 @@ fn run<'a, B: UsbBus, P: PresentationRuntime<B>>(
     } else {
         DeviceLink::new(session_id, current_usb_state)
     };
-    let mut spi_watchdog = SpiTransactionWatchdog::new(SPI_LINK_LOSS_TIMEOUT_MS);
-    let initial_tx = link.next_transaction(now_ms());
-    dma_tx.as_mut_slice().copy_from_slice(&initial_tx);
-    dma_rx.as_mut_slice().fill(0);
-    let mut transfer = match spi.transfer(SPI_CELL_LEN, dma_rx, SPI_CELL_LEN, dma_tx) {
-        Ok(transfer) => transfer,
-        Err((error, _, _, _)) => fatal("initial slave DMA queue", error),
-    };
-    ready.set_high();
+    let mut last_peer_ms = now_ms();
+    let mut tx = heapless::Vec::<u8, LINK_FRAME_CAPACITY>::new();
+    let mut tx_offset = 0;
+    let mut parser = LinkFrameParser::default();
+    let mut rx = [0; LINK_FRAME_CAPACITY];
     let mut pending_profile_result = None;
     let mut profile_commit_cache = ProfileCommitCache::new();
     let mut raw_output_sequence = 1u16;
     let mut remote_wakeup = RemoteWakeupController::new();
+    let mut update = None;
 
     loop {
-        while !transfer.is_done() {
-            service_usb(
-                &mut usb_device,
-                &mut presentation,
-                &mut link,
-                &mut current_usb_state,
-                &mut raw_output_sequence,
-                &mut remote_wakeup,
-            );
-            if spi_watchdog.timed_out(now_ms()) {
-                log::warn!("device-spi: link lost; restarting in fallback");
-                soft_disconnect_usb();
-                esp_hal::system::software_reset();
+        let length = match uart.read_buffered(&mut rx) {
+            Ok(length) => length,
+            Err(_) => {
+                parser.discard_until_delimiter();
+                0
             }
-        }
-        ready.set_low();
-        let (spi, (mut dma_rx, mut dma_tx)) = transfer.wait();
-        let transaction_ms = now_ms();
-        spi_watchdog.observe_transaction(transaction_ms);
-        let mut received = [0u8; SPI_CELL_LEN];
-        received.copy_from_slice(dma_rx.as_slice());
-        let mut events = heapless::Vec::<DeviceLinkEvent, 4>::new();
-        let diagnostics_before = link.diagnostics();
-        link.handle_transaction(&received, transaction_ms, &mut events);
-        let diagnostics_after = link.diagnostics();
-        let received_valid_cell = diagnostics_after.valid_cells != diagnostics_before.valid_cells;
-        if diagnostics_after.host_session_changes != diagnostics_before.host_session_changes {
-            // A Host firmware reset invalidates any partially received image.
-            // Keeping it would make the next PROFILE_BEGIN look Busy and can
-            // later commit a mixture of two Host sessions.
-            profile_receiver.cancel();
-            pending_profile_result = None;
-        }
-        for event in events {
-            match event {
-                DeviceLinkEvent::ProfileBegin(begin) => {
-                    profile_commit_cache.clear();
-                    if profile_store.is_none() {
-                        pending_profile_result = Some(ProfileResult {
-                            transfer_id: begin.transfer_id,
-                            profile_hash: begin.profile_hash,
-                            status: ProfileResultStatus::StorageError,
-                            reject_reason: MirrorRejectReason::StorageFailure as u8,
-                            detail: 0,
-                        });
-                    } else if let Err(error) = profile_receiver.begin(begin) {
-                        pending_profile_result = Some(profile_transfer_error_result(
-                            error,
-                            begin.transfer_id,
-                            begin.profile_hash,
-                        ));
-                    }
+        };
+        for frame in rx[..length]
+            .iter()
+            .filter_map(|&byte| parser.push(byte))
+            .flatten()
+        {
+            let received_ms = now_ms();
+            let mut events = heapless::Vec::<DeviceLinkEvent, 4>::new();
+            let previous_session = link.host_session();
+            link.handle_frame_with_capacity(
+                &frame,
+                received_ms,
+                &mut events,
+                presentation.standard_input_capacity(),
+            );
+            if link.host_session() != previous_session {
+                profile_receiver.cancel();
+                pending_profile_result = None;
+            }
+            for event in events {
+                if update.is_some() {
+                    break;
                 }
-                DeviceLinkEvent::ProfileChunk(chunk) => {
-                    if let Err(error) = profile_receiver.chunk(chunk.as_borrowed()) {
-                        pending_profile_result =
-                            Some(profile_transfer_error_result(error, chunk.transfer_id(), 0));
+                match event {
+                    DeviceLinkEvent::EnterUpdateMode(mode) => {
+                        // Leave time to send the reliable link ACK before detaching.
+                        update = Some((mode, received_ms + 20));
                     }
-                }
-                DeviceLinkEvent::ProfileCommit { transfer_id } => {
-                    if let Some(result) = profile_commit_cache.replay(transfer_id) {
+                    DeviceLinkEvent::ProfileBegin(begin) => {
+                        profile_commit_cache.clear();
+                        if profile_store.is_none() {
+                            pending_profile_result = Some(ProfileResult {
+                                transfer_id: begin.transfer_id,
+                                profile_hash: begin.profile_hash,
+                                status: ProfileResultStatus::StorageError,
+                                reject_reason: MirrorRejectReason::StorageFailure as u8,
+                                detail: 0,
+                            });
+                        } else if let Err(error) = profile_receiver.begin(begin) {
+                            pending_profile_result = Some(profile_transfer_error_result(
+                                error,
+                                begin.transfer_id,
+                                begin.profile_hash,
+                            ));
+                        }
+                    }
+                    DeviceLinkEvent::ProfileChunk(chunk) => {
+                        if let Err(error) = profile_receiver.chunk(chunk.as_borrowed()) {
+                            pending_profile_result =
+                                Some(profile_transfer_error_result(error, chunk.transfer_id(), 0));
+                        }
+                    }
+                    DeviceLinkEvent::ProfileCommit { transfer_id } => {
+                        if let Some(result) = profile_commit_cache.replay(transfer_id) {
+                            pending_profile_result = Some(result);
+                            log::info!(
+                                "device-profile: replaying transfer={} status={} reason={}",
+                                result.transfer_id,
+                                result.status as u8,
+                                result.reject_reason
+                            );
+                            continue;
+                        }
+                        let mut result = profile_receiver.commit(transfer_id);
+                        if result.status == ProfileResultStatus::Accepted {
+                            result = match (profile_store.as_mut(), profile_receiver.committed()) {
+                                (Some(store), Some((metadata, image))) => {
+                                    match store.commit(image, metadata.profile_hash) {
+                                        Ok(ProfileCommitOutcome::Stored(_)) => result,
+                                        Ok(ProfileCommitOutcome::AlreadyStored(_)) => {
+                                            ProfileResult {
+                                                status: ProfileResultStatus::AlreadyStored,
+                                                ..result
+                                            }
+                                        }
+                                        Err(error) => profile_store::storage_error_result(
+                                            error,
+                                            transfer_id,
+                                            metadata.profile_hash,
+                                        ),
+                                    }
+                                }
+                                _ => ProfileResult {
+                                    transfer_id,
+                                    profile_hash: result.profile_hash,
+                                    status: ProfileResultStatus::StorageError,
+                                    reject_reason: MirrorRejectReason::StorageFailure as u8,
+                                    detail: 0,
+                                },
+                            };
+                            profile_receiver.clear_committed();
+                        }
+                        profile_commit_cache.record(result);
                         pending_profile_result = Some(result);
                         log::info!(
-                            "device-profile: replaying transfer={} status={} reason={}",
+                            "device-profile: transfer={} status={} reason={}",
                             result.transfer_id,
                             result.status as u8,
                             result.reject_reason
                         );
-                        continue;
                     }
-                    let mut result = profile_receiver.commit(transfer_id);
-                    if result.status == ProfileResultStatus::Accepted {
-                        result = match (profile_store.as_mut(), profile_receiver.committed()) {
-                            (Some(store), Some((metadata, image))) => {
-                                match store.commit(image, metadata.profile_hash) {
-                                    Ok(ProfileCommitOutcome::Stored(_)) => result,
-                                    Ok(ProfileCommitOutcome::AlreadyStored(_)) => ProfileResult {
-                                        status: ProfileResultStatus::AlreadyStored,
-                                        ..result
-                                    },
-                                    Err(error) => profile_store::storage_error_result(
-                                        error,
-                                        transfer_id,
-                                        metadata.profile_hash,
-                                    ),
-                                }
-                            }
-                            _ => ProfileResult {
-                                transfer_id,
-                                profile_hash: result.profile_hash,
-                                status: ProfileResultStatus::StorageError,
-                                reject_reason: MirrorRejectReason::StorageFailure as u8,
-                                detail: 0,
-                            },
-                        };
-                        profile_receiver.clear_committed();
+                    DeviceLinkEvent::ActivateProfile(activate) => {
+                        log::info!(
+                            "device-presentation: activate op={} hash={:08x}",
+                            activate.operation_id,
+                            activate.profile_hash
+                        );
+                        if activate.profile_hash != presentation_profile_hash
+                            && profile_store
+                                .as_mut()
+                                .and_then(|store| store.find(activate.profile_hash).ok().flatten())
+                                .is_some()
+                        {
+                            boot_presentation::request_mirror(activate.profile_hash);
+                            drain_usb_before_restart(&mut usb_device, &mut presentation);
+                            let _ = usb_device.force_reset();
+                            restart_presentation();
+                        }
                     }
-                    profile_commit_cache.record(result);
-                    pending_profile_result = Some(result);
-                    log::info!(
-                        "device-profile: transfer={} status={} reason={}",
-                        result.transfer_id,
-                        result.status as u8,
-                        result.reject_reason
-                    );
-                }
-                DeviceLinkEvent::ActivateProfile(activate) => {
-                    log::info!(
-                        "device-presentation: activate op={} hash={:08x}",
-                        activate.operation_id,
-                        activate.profile_hash
-                    );
-                    if activate.profile_hash != presentation_profile_hash
-                        && profile_store
-                            .as_mut()
-                            .and_then(|store| store.find(activate.profile_hash).ok().flatten())
-                            .is_some()
-                    {
-                        boot_presentation::request_mirror(activate.profile_hash);
+                    DeviceLinkEvent::ForceFallback { .. } if !presentation.is_fallback() => {
                         drain_usb_before_restart(&mut usb_device, &mut presentation);
                         let _ = usb_device.force_reset();
                         restart_presentation();
                     }
-                }
-                DeviceLinkEvent::ForceFallback { .. } if !presentation.is_fallback() => {
-                    drain_usb_before_restart(&mut usb_device, &mut presentation);
-                    let _ = usb_device.force_reset();
-                    restart_presentation();
-                }
-                event => {
-                    if link_event_is_usb_activity(&event)
-                        && let Some(action) = remote_wakeup.on_activity(
-                            transaction_ms,
-                            usb_device.state() == UsbDeviceState::Suspend,
-                            usb_device.remote_wakeup_enabled(),
-                        )
-                    {
-                        apply_remote_wakeup_action(action);
+                    event => {
+                        if link_event_is_usb_activity(&event)
+                            && let Some(action) = remote_wakeup.on_activity(
+                                received_ms,
+                                usb_device.state() == UsbDeviceState::Suspend,
+                                usb_device.remote_wakeup_enabled(),
+                            )
+                        {
+                            apply_remote_wakeup_action(action);
+                        }
+                        presentation.enqueue_link_event(event);
                     }
-                    presentation.enqueue_link_event(event);
                 }
             }
-        }
-        // Profile flash erase/write is synchronous and can exceed the 1.5 s
-        // peer-loss threshold. Count that local work from its completion, not
-        // from the start of the valid transaction that requested it.
-        let now_ms = now_ms();
-        if received_valid_cell {
-            spi_watchdog.observe_valid_cell(now_ms);
-        }
-        if let Some(result) = pending_profile_result
-            && link.queue_profile_result(result, now_ms)
-        {
-            pending_profile_result = None;
+            // Synchronous local flash work can outlast the peer timeout.
+            if link.is_peer_frame(&frame) {
+                last_peer_ms = now_ms();
+            }
         }
 
-        // Queue the next transaction before servicing USB. READY stays low
-        // until the slave DMA transaction is fully armed.
-        let tx = link.next_transaction(now_ms);
-        dma_tx.as_mut_slice().copy_from_slice(&tx);
-        dma_rx.as_mut_slice().fill(0);
-        transfer = match spi.transfer(SPI_CELL_LEN, dma_rx, SPI_CELL_LEN, dma_tx) {
-            Ok(transfer) => transfer,
-            Err((error, _, _, _)) => fatal("slave DMA requeue", error),
-        };
-        ready.set_high();
-
+        // Give received input the next IN slot and collect XFRC before
+        // choosing a UART reply. An echo can carry this frame's ACK.
         service_usb(
             &mut usb_device,
             &mut presentation,
@@ -506,13 +398,41 @@ fn run<'a, B: UsbBus, P: PresentationRuntime<B>>(
             &mut raw_output_sequence,
             &mut remote_wakeup,
         );
+
+        let now_ms = now_ms();
+        if now_ms.saturating_sub(last_peer_ms) >= LINK_LOSS_TIMEOUT_MS {
+            log::warn!("device-link: peer lost; restarting in fallback");
+            restart_presentation();
+        }
+        if let Some(result) = pending_profile_result
+            && link.queue_profile_result(result, now_ms)
+        {
+            pending_profile_result = None;
+        }
+        if tx_offset == tx.len()
+            && let Some(frame) = link.next_frame(now_ms)
+            && let Ok(bytes) = frame.encode()
+        {
+            tx = bytes;
+            tx_offset = 0;
+        }
+        if tx_offset < tx.len()
+            && uart.write_ready()
+            && let Ok(written) = uart.write(&tx[tx_offset..])
+        {
+            tx_offset += written;
+        }
+        if let Some((mode, deadline)) = update
+            && now_ms >= deadline
+        {
+            usb_signaling::enter_update_mode(mode, usb_jtag);
+        }
     }
 }
 
 fn restart_presentation() -> ! {
-    // The digital-core software reset preserves RTC persistent memory while
-    // resetting USB, SPI and DMA. A CPU-only reset is insufficient because it
-    // leaves the active SPI slave DMA transaction behind.
+    // The digital-core reset preserves the RTC boot request and resets USB
+    // and UART together.
     soft_disconnect_usb();
     esp_hal::system::software_reset();
 }
@@ -521,9 +441,9 @@ fn soft_disconnect_usb() {
     usb_signaling::soft_disconnect();
 }
 
-fn drain_usb_before_restart<B: UsbBus, P: PresentationRuntime<B>>(
+fn drain_usb_before_restart<B: UsbBus>(
     usb_device: &mut UsbDevice<'_, B>,
-    presentation: &mut P,
+    presentation: &mut DynamicUsb<'_, B>,
 ) {
     let deadline = now_ms().saturating_add(USB_MANAGEMENT_DRAIN_BEFORE_RESTART_MS);
     while now_ms() < deadline {
@@ -550,9 +470,9 @@ fn profile_transfer_error_result(
     }
 }
 
-fn service_usb<B: UsbBus, P: PresentationRuntime<B>>(
+fn service_usb<B: UsbBus>(
     usb_device: &mut UsbDevice<'_, B>,
-    presentation: &mut P,
+    presentation: &mut DynamicUsb<'_, B>,
     link: &mut DeviceLink,
     current_usb_state: &mut UsbState,
     raw_output_sequence: &mut u16,
@@ -560,6 +480,8 @@ fn service_usb<B: UsbBus, P: PresentationRuntime<B>>(
 ) {
     presentation.poll(usb_device);
     let now_ms = now_ms();
+    #[cfg(feature = "hardware-e2e")]
+    presentation.flush_completions(link, now_ms);
     if let Some(action) = remote_wakeup.poll(now_ms, usb_device.state() == UsbDeviceState::Suspend)
     {
         apply_remote_wakeup_action(action);
@@ -569,7 +491,7 @@ fn service_usb<B: UsbBus, P: PresentationRuntime<B>>(
     {
         presentation.restore_standard_output(output);
     }
-    if let Some(packet) = presentation.take_raw_output() {
+    if let Some(packet) = presentation.take_output() {
         let sent = hidshift::interchip::RawEndpointReport::new(
             packet.endpoint_address(),
             *raw_output_sequence,
@@ -580,7 +502,7 @@ fn service_usb<B: UsbBus, P: PresentationRuntime<B>>(
             *raw_output_sequence = next_nonzero(*raw_output_sequence);
         }
         if !sent {
-            presentation.restore_raw_output(packet);
+            presentation.restore_output(packet);
         }
     }
     if let Some(request) = presentation.take_control_request()
@@ -642,7 +564,7 @@ fn now_ms() -> u64 {
 }
 
 fn fatal<T: core::fmt::Debug>(context: &str, error: T) -> ! {
-    log::error!("device-spi: {} setup failed {:?}", context, error);
+    log::error!("device: {} setup failed {:?}", context, error);
     esp_hal::system::software_reset()
 }
 

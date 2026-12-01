@@ -222,6 +222,9 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 }
                 #[cfg(feature = "dual-s3-wired")]
                 ManagementCommand::GetOutputTargetStatus => ManagementResult::Ok,
+                // Update mode is handled exclusively by the local Host UART.
+                #[cfg(feature = "dual-s3-wired")]
+                ManagementCommand::EnterDeviceUpdateMode(_) => ManagementResult::Unavailable,
                 #[cfg(feature = "dual-s3-wired")]
                 ManagementCommand::GetMirrorCandidate(candidate) => {
                     if self.mirror_candidates.get(candidate).is_some() {

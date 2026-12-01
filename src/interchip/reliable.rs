@@ -1,14 +1,14 @@
-use super::cell::{SPI_CELL_PAYLOAD_LEN, SpiCell};
+use super::frame::LinkFrame;
 use heapless::Deque;
 
-pub const SPI_TX_WINDOW: usize = 4;
+pub const LINK_TX_WINDOW: usize = 4;
 
 /// Keeps application records aligned with the sender window so unacknowledged
 /// records can be rebuilt after a link-session reset.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReliableDeliveryQueue<T> {
-    inflight: Deque<T, SPI_TX_WINDOW>,
-    retry: Deque<T, SPI_TX_WINDOW>,
+    inflight: Deque<T, LINK_TX_WINDOW>,
+    retry: Deque<T, LINK_TX_WINDOW>,
 }
 
 impl<T> ReliableDeliveryQueue<T> {
@@ -56,8 +56,8 @@ impl<T> Default for ReliableDeliveryQueue<T> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PendingCell {
-    cell: SpiCell,
+struct PendingFrame {
+    frame: LinkFrame,
     last_sent_ms: u64,
     attempts: u8,
 }
@@ -66,8 +66,7 @@ struct PendingCell {
 pub struct ReliableSender {
     session_id: u32,
     next_sequence: u16,
-    cumulative_ack: u16,
-    pending: [Option<PendingCell>; SPI_TX_WINDOW],
+    pending: [Option<PendingFrame>; LINK_TX_WINDOW],
 }
 
 impl ReliableSender {
@@ -75,8 +74,7 @@ impl ReliableSender {
         Self {
             session_id,
             next_sequence: 1,
-            cumulative_ack: 0,
-            pending: [None; SPI_TX_WINDOW],
+            pending: [None; LINK_TX_WINDOW],
         }
     }
 
@@ -91,8 +89,7 @@ impl ReliableSender {
     pub fn reset_session(&mut self, session_id: u32) {
         self.session_id = session_id;
         self.next_sequence = 1;
-        self.cumulative_ack = 0;
-        self.pending = [None; SPI_TX_WINDOW];
+        self.pending = [None; LINK_TX_WINDOW];
     }
 
     pub fn queue(
@@ -100,47 +97,52 @@ impl ReliableSender {
         payload: &[u8],
         record_count: u8,
         now_ms: u64,
-    ) -> Result<SpiCell, SenderError> {
-        if payload.len() > SPI_CELL_PAYLOAD_LEN {
-            return Err(SenderError::PayloadTooLong);
-        }
+    ) -> Result<LinkFrame, SenderError> {
         let Some(slot) = self.pending.iter().position(Option::is_none) else {
             return Err(SenderError::WindowFull);
         };
-        let sequence = self.next_sequence;
-        self.next_sequence = next_sequence(sequence);
-        let mut cell = SpiCell::empty(self.session_id);
-        cell.header.tx_sequence = sequence;
-        cell.header.cumulative_ack = self.cumulative_ack;
-        cell.header.payload_len = payload.len() as u16;
-        cell.header.record_count = record_count;
-        cell.payload[..payload.len()].copy_from_slice(payload);
-        self.pending[slot] = Some(PendingCell {
-            cell,
+        let mut frame = LinkFrame::empty(self.session_id);
+        frame
+            .set_payload(payload, record_count)
+            .map_err(|_| SenderError::PayloadTooLong)?;
+        frame.header.tx_sequence = self.next_sequence;
+        self.next_sequence = next_sequence(self.next_sequence);
+        self.pending[slot] = Some(PendingFrame {
+            frame,
             last_sent_ms: now_ms,
             attempts: 1,
         });
-        Ok(cell)
+        Ok(frame)
+    }
+
+    /// Queue an already encoded payload with this sender's session and sequence.
+    pub fn queue_replay(
+        &mut self,
+        frame: &LinkFrame,
+        now_ms: u64,
+    ) -> Result<LinkFrame, SenderError> {
+        self.queue(frame.payload(), frame.header.record_count, now_ms)
     }
 
     pub fn acknowledge(&mut self, cumulative_ack: u16) -> usize {
         let Some(index) = self.pending.iter().position(|pending| {
-            pending.is_some_and(|pending| pending.cell.header.tx_sequence == cumulative_ack)
+            pending.is_some_and(|pending| pending.frame.header.tx_sequence == cumulative_ack)
         }) else {
             return 0;
         };
         let removed = index + 1;
-        for destination in 0..SPI_TX_WINDOW {
+        for destination in 0..LINK_TX_WINDOW {
             self.pending[destination] = self.pending.get(destination + removed).copied().flatten();
         }
         removed
     }
 
-    pub fn set_cumulative_ack(&mut self, cumulative_ack: u16) {
-        self.cumulative_ack = cumulative_ack;
-        for pending in self.pending.iter_mut().flatten() {
-            pending.cell.header.cumulative_ack = cumulative_ack;
-        }
+    pub fn retransmit_at(&self, timeout_ms: u64) -> Option<u64> {
+        self.pending
+            .iter()
+            .flatten()
+            .next()
+            .map(|pending| pending.last_sent_ms.saturating_add(timeout_ms))
     }
 
     pub fn poll_retransmit(
@@ -160,7 +162,7 @@ impl ReliableSender {
         }
         pending.attempts = pending.attempts.saturating_add(1);
         pending.last_sent_ms = now_ms;
-        RetransmitAction::Send(pending.cell)
+        RetransmitAction::Send(pending.frame)
     }
 }
 
@@ -173,7 +175,7 @@ pub enum SenderError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetransmitAction {
     Idle,
-    Send(SpiCell),
+    Send(LinkFrame),
     LinkResetRequired,
 }
 
@@ -204,13 +206,13 @@ impl ReliableReceiver {
         self.cumulative_ack = 0;
     }
 
-    pub fn receive(&mut self, cell: &SpiCell) -> ReceiveDisposition {
-        let session_changed = self.session_id != Some(cell.header.session_id);
+    pub fn receive(&mut self, frame: &LinkFrame) -> ReceiveDisposition {
+        let session_changed = self.session_id != Some(frame.header.session_id);
         if session_changed {
-            self.session_id = Some(cell.header.session_id);
+            self.session_id = Some(frame.header.session_id);
             self.cumulative_ack = 0;
         }
-        if cell.header.tx_sequence == 0 {
+        if frame.header.tx_sequence == 0 {
             return if session_changed {
                 ReceiveDisposition::SessionChanged
             } else {
@@ -218,13 +220,13 @@ impl ReliableReceiver {
             };
         }
         let expected = next_sequence(self.cumulative_ack);
-        if cell.header.tx_sequence == expected {
-            self.cumulative_ack = cell.header.tx_sequence;
+        if frame.header.tx_sequence == expected {
+            self.cumulative_ack = frame.header.tx_sequence;
             ReceiveDisposition::Accepted {
                 session_changed,
                 cumulative_ack: self.cumulative_ack,
             }
-        } else if is_recent_sequence(cell.header.tx_sequence, self.cumulative_ack) {
+        } else if is_recent_sequence(frame.header.tx_sequence, self.cumulative_ack) {
             ReceiveDisposition::Duplicate {
                 cumulative_ack: self.cumulative_ack,
             }
@@ -278,7 +280,7 @@ const fn previous_sequence(sequence: u16) -> u16 {
 
 fn is_recent_sequence(candidate: u16, cumulative_ack: u16) -> bool {
     let mut recent = cumulative_ack;
-    for _ in 0..SPI_TX_WINDOW {
+    for _ in 0..LINK_TX_WINDOW {
         if candidate == recent {
             return true;
         }
@@ -310,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn four_cell_window_and_cumulative_ack_release_prefix() {
+    fn four_frame_window_and_cumulative_ack_release_prefix() {
         let mut sender = ReliableSender::new(7);
         for expected in 1..=4 {
             assert_eq!(
@@ -331,7 +333,7 @@ mod tests {
     #[test]
     fn receiver_deduplicates_and_does_not_ack_across_gap() {
         let mut receiver = ReliableReceiver::new();
-        let mut first = SpiCell::empty(9);
+        let mut first = LinkFrame::empty(9);
         first.header.tx_sequence = 1;
         assert_eq!(
             receiver.receive(&first),
@@ -396,10 +398,10 @@ mod tests {
     #[test]
     fn session_change_discards_receive_history() {
         let mut receiver = ReliableReceiver::new();
-        let mut old = SpiCell::empty(1);
+        let mut old = LinkFrame::empty(1);
         old.header.tx_sequence = 1;
         receiver.receive(&old);
-        let mut new = SpiCell::empty(2);
+        let mut new = LinkFrame::empty(2);
         new.header.tx_sequence = 1;
         assert_eq!(
             receiver.receive(&new),
@@ -411,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn sender_session_change_discards_every_pending_cell() {
+    fn sender_session_change_discards_every_pending_frame() {
         let mut sender = ReliableSender::new(1);
         sender.queue(&[1], 1, 0).unwrap();
         sender.queue(&[2], 1, 0).unwrap();
@@ -427,7 +429,7 @@ mod tests {
             session_id: Some(1),
             cumulative_ack: u16::MAX,
         };
-        let mut wrapped = SpiCell::empty(1);
+        let mut wrapped = LinkFrame::empty(1);
         wrapped.header.tx_sequence = 1;
         assert_eq!(
             receiver.receive(&wrapped),
@@ -456,17 +458,18 @@ mod tests {
         let mut delivered = 0u32;
 
         while delivered < 70_000 {
-            let mut queued = heapless::Vec::<SpiCell, SPI_TX_WINDOW>::new();
-            while sender.pending_len() < SPI_TX_WINDOW && delivered + (queued.len() as u32) < 70_000
+            let mut queued = heapless::Vec::<LinkFrame, LINK_TX_WINDOW>::new();
+            while sender.pending_len() < LINK_TX_WINDOW
+                && delivered + (queued.len() as u32) < 70_000
             {
                 queued
                     .push(sender.queue(&[0x5a], 1, u64::from(delivered)).unwrap())
                     .unwrap();
             }
 
-            for cell in queued {
+            for frame in queued {
                 assert!(matches!(
-                    receiver.receive(&cell),
+                    receiver.receive(&frame),
                     ReceiveDisposition::Accepted { .. }
                 ));
             }
@@ -477,5 +480,27 @@ mod tests {
 
         assert_eq!(delivered, 70_000);
         assert_eq!(sender.pending_len(), 0);
+    }
+}
+#[test]
+fn replay_reuses_payload_with_fresh_session_and_sequence() {
+    let mut sender = ReliableSender::new(7);
+    let mut delivery = ReliableDeliveryQueue::new();
+    sender.queue(&[0xaa], 1, 0).unwrap(); // Unjournaled hello.
+    for payload in [&[1, 2][..], &[3, 4, 5][..]] {
+        let mut frame = sender.queue(payload, 1, 0).unwrap();
+        frame.set_ack(Some(20), 14);
+        delivery.record_queued(frame).unwrap();
+    }
+    delivery.retry_after_session_reset();
+    sender.reset_session(8);
+    for (sequence, expected) in [(1, &[1, 2][..]), (2, &[3, 4, 5][..])] {
+        let original = delivery.next_retry().unwrap();
+        let replay = sender.queue_replay(&original, 100).unwrap();
+        assert_eq!(replay.payload(), expected);
+        assert_eq!(replay.header.record_count, original.header.record_count);
+        assert_eq!(replay.header.session_id, 8);
+        assert_eq!(replay.header.tx_sequence, sequence);
+        assert_eq!(replay.header.ack_session, 0);
     }
 }

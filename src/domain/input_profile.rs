@@ -130,6 +130,12 @@ impl InputProfile {
         }
     }
 
+    pub(crate) fn apply_input(&mut self, frame: &mut StandardInputFrame) -> bool {
+        let shortcut = self.capture_target_switch_shortcut(frame);
+        self.transform(frame);
+        shortcut
+    }
+
     /// Applies device-owned transforms before input aggregation.
     pub fn transform(&mut self, frame: &mut StandardInputFrame) {
         if let Some(keyboard) = frame.keyboard.take() {

@@ -244,6 +244,7 @@ fn build_and_flash_linux(repo: &Path, dut: &Path) -> Result<()> {
         Command::new("espflash")
             .args(["flash", "--chip", DUT_CHIP, "--port"])
             .arg(dut)
+            .args(DUT_FLASH_SETTINGS)
             .args([
                 "--partition-table",
                 "partitions/bridge.csv",

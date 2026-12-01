@@ -6,6 +6,7 @@
 #[cfg(feature = "dual-s3-wired")]
 use crate::management::ManagementDestination;
 use crate::management::ManagementResponsePayload;
+use crate::storage::StoragePersistPriority;
 
 use super::{
     BleTaskCommand, ManagementTaskResponse, RuntimeCommand, RuntimeEffect, StatusSnapshot,
@@ -78,6 +79,10 @@ impl<const BLE: usize, const USB_HOST: usize, const STORAGE: usize, const STATUS
             self.dispatch_one(command)?;
         }
         Ok(())
+    }
+
+    pub fn storage_priority(&self) -> Option<StoragePersistPriority> {
+        self.storage.iter().map(|command| command.priority).max()
     }
 
     fn validate_capacity(&self, commands: &[RuntimeCommand]) -> Result<(), RuntimeDispatchError> {
@@ -181,10 +186,9 @@ impl<const BLE: usize, const USB_HOST: usize, const STORAGE: usize, const STATUS
                     request: *request,
                 })
                 .map_err(|_| RuntimeDispatchError::UsbQueueCapacity),
-            RuntimeCommand::PersistStorage { state, priority } => self
+            RuntimeCommand::PersistStorage { priority } => self
                 .storage
-                .push(StorageTaskCommand::Persist {
-                    state: state.clone(),
+                .push(StorageTaskCommand {
                     priority: *priority,
                 })
                 .map_err(|_| RuntimeDispatchError::StorageQueueCapacity),

@@ -93,13 +93,24 @@ pub struct BleRuntimeSnapshot {
     mutex_type = NoopRawMutex,
     attribute_table_size = BLE_ATTRIBUTE_TABLE_SIZE
 )]
-struct Server {
+pub(crate) struct Server {
     hid: HidService,
     device_information: DeviceInformationService,
     management: ManagementService,
 }
 
 static BLE_SERVER: StaticCell<Server> = StaticCell::new();
+
+// Keep the generated attribute-table construction out of the BLE task's
+// poll frame so its temporaries only occupy stack during startup.
+#[inline(never)]
+pub(crate) fn init_gatt_server() -> Result<&'static Server<'static>, &'static str> {
+    let server = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
+        name: BLE_DEVICE_NAME,
+        appearance: &appearance::human_interface_device::KEYBOARD,
+    }))?;
+    Ok(BLE_SERVER.init(server))
+}
 
 #[gatt_service(uuid = "7f510000-1b15-4f0d-9f4b-5b6d4f3a0001")]
 struct ManagementService {
@@ -174,6 +185,12 @@ pub fn active_ble_connections() -> usize {
     BLE_ACTIVE_CONNECTIONS.load(Ordering::Relaxed)
 }
 
+pub(crate) struct BleTaskResources {
+    pub bt: esp_hal::peripherals::BT<'static>,
+    pub rng: esp_hal::peripherals::RNG<'static>,
+    pub adc1: esp_hal::peripherals::ADC1<'static>,
+}
+
 #[embassy_executor::task]
 pub async fn ble_host_event_task(
     sender: Sender<
@@ -204,12 +221,12 @@ pub async fn ble_host_event_task(
     runtime_barrier_request: Sender<'static, CriticalSectionRawMutex, usize, 1>,
     runtime_barrier_done: Receiver<'static, CriticalSectionRawMutex, BleRuntimeSnapshot, 1>,
     runtime_barrier_resume: Sender<'static, CriticalSectionRawMutex, (), 1>,
-    bt: esp_hal::peripherals::BT<'static>,
-    rng: esp_hal::peripherals::RNG<'static>,
-    adc1: esp_hal::peripherals::ADC1<'static>,
+    resources: BleTaskResources,
+    server: &'static Server<'static>,
 ) {
     log::info!("firmware: ble host event task boot");
 
+    let BleTaskResources { bt, rng, adc1 } = resources;
     let _trng_source = TrngSource::new(rng, adc1);
     let mut trng = match Trng::try_new() {
         Ok(trng) => trng,
@@ -227,20 +244,6 @@ pub async fn ble_host_event_task(
     let mut pairable_host = None;
     let mut pairing_backoff = BlePairingBackoff::<RUNTIME_HOSTS_MAX>::new();
     let mut bt = Some(bt);
-    let server = match Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
-        name: BLE_DEVICE_NAME,
-        appearance: &appearance::human_interface_device::KEYBOARD,
-    })) {
-        Ok(server) => BLE_SERVER.init(server),
-        Err(error) => {
-            log::error!(
-                "firmware: GATT server initialization failed: {:?}; resetting",
-                error
-            );
-            Timer::after_secs(1).await;
-            esp_hal::system::software_reset();
-        }
-    };
     retain_gatt_service_fields(server);
 
     loop {
