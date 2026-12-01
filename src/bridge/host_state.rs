@@ -1,5 +1,6 @@
 use crate::ids::HostId;
 use crate::input::KeyboardLedState;
+use crate::key_mapping::DestinationMappingSettings;
 use crate::reports::ReportKind;
 use crate::storage::{FixedName, StorageError, StorageState, StoredBond, StoredHostProfile};
 
@@ -128,6 +129,7 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
             host.name = stored_host.name;
             host.discovered_name = FixedName::empty();
             host.bond = stored_host.bond;
+            host.mapping = stored_host.mapping;
         }
 
         Ok(())
@@ -146,6 +148,7 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
                 keyboard_output_cccd_enabled: host.stored_report_ready.keyboard_output,
                 name: host.name,
                 bond: host.bond,
+                mapping: host.mapping,
             })?;
         }
         state.last_active_host = self
@@ -295,6 +298,7 @@ pub struct HostRuntimeState {
     pub name: FixedName,
     pub discovered_name: FixedName,
     pub bond: Option<StoredBond>,
+    pub mapping: DestinationMappingSettings,
 }
 
 impl HostRuntimeState {
@@ -320,6 +324,7 @@ impl Default for HostRuntimeState {
             name: FixedName::empty(),
             discovered_name: FixedName::empty(),
             bond: None,
+            mapping: DestinationMappingSettings::DEFAULT,
         }
     }
 }
@@ -418,6 +423,7 @@ mod tests {
                 keyboard_output_cccd_enabled: false,
                 name: FixedName::empty(),
                 bond: None,
+                mapping: DestinationMappingSettings::DEFAULT,
             })
             .unwrap();
         let mut hosts = BleHostStateMachine::<2>::new();
@@ -455,6 +461,7 @@ mod tests {
                 keyboard_output_cccd_enabled: false,
                 name: FixedName::empty(),
                 bond: Some(stored_bond),
+                mapping: DestinationMappingSettings::DEFAULT,
             })
             .unwrap();
         let mut hosts = BleHostStateMachine::<2>::new();

@@ -5,14 +5,15 @@ use futures_util::StreamExt;
 use hidshift::{
     HostId, MANAGEMENT_EVENT_UUID, MANAGEMENT_RESPONSE_UUID, ManagementClientSession,
     ManagementCommand, ManagementOutputTarget, ManagementOutputTargetStatus, ManagementResponse,
-    ManagementResponsePayload, ManagementStatus, ManagementUsbPresentationKind,
+    ManagementResponsePayload, ManagementStatus, ManagementUsbPresentationKind, SettingId,
+    SettingTarget,
 };
 use hidshift_client::{
     ActiveTargetNotification, ClientError, ClientSessionTracker, ManagementClient,
 };
 use hidshift_manager_ui::{
-    DestinationRoute, LocalComputerIdentity, select_destination_command,
-    target_belongs_to_local_computer,
+    DestinationRoute, LocalComputer, LocalComputerIdentity, LocalComputerMetadata,
+    select_destination_command, target_belongs_to_local_computer,
 };
 use tauri::Emitter;
 use tauri_plugin_autostart::ManagerExt;
@@ -23,9 +24,10 @@ use crate::native_bluetooth::{BluetoothManager, NativeBluetooth, NotificationStr
 use crate::native_hid::{NativeHid, NativeHidEvent};
 use crate::native_notification::DesktopNotifier;
 use crate::native_state::{
-    CompanionSnapshot, LocalRoutePolicy, NativeConnectionKind, NativePreferences, RouteDecision,
-    WiredHostLinkRegistration, firmware_host_name, load_preferences, os_computer_name,
-    retain_registered_local_host, save_preferences, standard_wired_present,
+    CompanionSnapshot, ComputerMetadataRegistration, LocalRoutePolicy, NativeConnectionKind,
+    NativePreferences, RouteDecision, WiredHostLinkRegistration, firmware_host_name,
+    load_preferences, local_computer_metadata, retain_registered_local_host, save_preferences,
+    standard_wired_present,
 };
 
 pub enum ActorCommand {
@@ -83,18 +85,20 @@ pub struct CompanionActor {
     host_names: [Option<String>; 4],
     dual_s3: bool,
     computer_target_links: bool,
-    reconnect_requested: bool,
+    reconnect_deadline: Option<tokio::time::Instant>,
+    reconnect_backoff: ReconnectBackoff,
     request_deadline: Option<tokio::time::Instant>,
     response_read_deadline: Option<tokio::time::Instant>,
     status: Option<ManagementStatus>,
     output_status: Option<ManagementOutputTargetStatus>,
     host_name_sources: [u8; 4],
     host_info_loaded: [bool; 4],
-    computer_name: String,
+    computer_metadata: LocalComputerMetadata,
     local_ble_host: Option<HostId>,
     local_wired_present: bool,
     host_name_write_attempted: Option<HostId>,
     wired_host_link: WiredHostLinkRegistration,
+    computer_metadata_registration: ComputerMetadataRegistration,
     route_policy: LocalRoutePolicy,
     route_switch_pending: bool,
     auto_notification: Option<AutoRouteNotification>,
@@ -116,6 +120,34 @@ enum AutoRouteNotification {
 
 const REQUEST_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
 const RESPONSE_READ_FALLBACK_DELAY: core::time::Duration = core::time::Duration::from_millis(250);
+const RECONNECT_BACKOFF_STEPS: [core::time::Duration; 5] = [
+    core::time::Duration::from_secs(2),
+    core::time::Duration::from_secs(5),
+    core::time::Duration::from_secs(15),
+    core::time::Duration::from_secs(30),
+    core::time::Duration::from_secs(60),
+];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ReconnectBackoff {
+    failures: usize,
+}
+
+impl ReconnectBackoff {
+    const fn new() -> Self {
+        Self { failures: 0 }
+    }
+
+    fn record_failure(&mut self) -> core::time::Duration {
+        let index = self.failures.min(RECONNECT_BACKOFF_STEPS.len() - 1);
+        self.failures = self.failures.saturating_add(1);
+        RECONNECT_BACKOFF_STEPS[index]
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+    }
+}
 
 impl CompanionActor {
     pub fn new(app: tauri::AppHandle, commands: mpsc::Receiver<ActorCommand>) -> Self {
@@ -137,18 +169,20 @@ impl CompanionActor {
             host_names: core::array::from_fn(|_| None),
             dual_s3: false,
             computer_target_links: false,
-            reconnect_requested: false,
+            reconnect_deadline: None,
+            reconnect_backoff: ReconnectBackoff::new(),
             request_deadline: None,
             response_read_deadline: None,
             status: None,
             output_status: None,
             host_name_sources: [0; 4],
             host_info_loaded: [false; 4],
-            computer_name: os_computer_name(),
+            computer_metadata: local_computer_metadata(),
             local_ble_host: None,
             local_wired_present: false,
             host_name_write_attempted: None,
             wired_host_link: WiredHostLinkRegistration::default(),
+            computer_metadata_registration: ComputerMetadataRegistration::default(),
             route_policy: LocalRoutePolicy::default(),
             route_switch_pending: false,
             auto_notification: None,
@@ -166,11 +200,6 @@ impl CompanionActor {
     pub async fn run(mut self) {
         let mut maintenance = tokio::time::interval(core::time::Duration::from_secs(2));
         maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut reconnect = tokio::time::interval_at(
-            tokio::time::Instant::now() + core::time::Duration::from_secs(2),
-            core::time::Duration::from_secs(2),
-        );
-        reconnect.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut reconciliation = tokio::time::interval_at(
             tokio::time::Instant::now() + core::time::Duration::from_secs(30),
             core::time::Duration::from_secs(30),
@@ -208,9 +237,9 @@ impl CompanionActor {
                     if let Some(event) = hid_event { self.hid_event(event).await; }
                     else { self.disconnect(); }
                 },
-                _ = reconnect.tick(), if self.reconnect_requested => {
-                    self.reconnect_requested = false;
-                    if self.connect().await.is_err() { self.reconnect_requested = true; }
+                _ = async { tokio::time::sleep_until(self.reconnect_deadline.expect("guarded")).await }, if self.reconnect_deadline.is_some() => {
+                    self.reconnect_deadline = None;
+                    let _ = self.connect().await;
                 },
                 _ = async { tokio::time::sleep_until(self.request_deadline.expect("guarded")).await }, if self.request_deadline.is_some() => {
                     let _ = self.client.cancel();
@@ -241,6 +270,7 @@ impl CompanionActor {
                     if let Ok(present) = result && self.local_wired_present != present {
                         self.local_wired_present = present;
                         self.maybe_register_wired_host_link();
+                        self.maybe_sync_local_computer_metadata();
                         self.reconcile_local_route();
                         self.publish_snapshot();
                         self.start_next().await;
@@ -264,15 +294,21 @@ impl CompanionActor {
         if let Some(connection) = self.connection.as_ref() {
             return Ok(connection.label());
         }
-        let usb_result = tokio::task::spawn_blocking(NativeHid::connect)
-            .await
-            .map_err(|error| format!("USB discovery task failed: {error}"))?;
+        self.reconnect_deadline = None;
+        let usb_result = match tokio::task::spawn_blocking(NativeHid::connect).await {
+            Ok(result) => result,
+            Err(error) => {
+                let error = format!("USB discovery task failed: {error}");
+                self.schedule_reconnect();
+                return Err(error);
+            }
+        };
         let usb_error = match usb_result {
             Ok(mut connection) => {
                 let label = connection.label().to_string();
                 self.hid_events = connection.take_events();
                 self.connection = Some(Connection::Usb(connection));
-                self.reconnect_requested = false;
+                self.connection_established();
                 self.initialize_connection().await;
                 self.publish_snapshot();
                 return Ok(label);
@@ -280,7 +316,7 @@ impl CompanionActor {
             Err(error) => error,
         };
         if let Err(error) = self.connect_bluetooth().await {
-            self.reconnect_requested = true;
+            self.schedule_reconnect();
             self.publish_snapshot();
             return Err(format!("USB: {usb_error}; Bluetooth: {error}"));
         }
@@ -294,15 +330,33 @@ impl CompanionActor {
     }
 
     async fn connect_bluetooth(&mut self) -> Result<(), String> {
+        // The identity probe releases its response subscription before the
+        // long-lived Bluetooth connection subscribes to the same characteristic.
+        if let Some(probe) = self.ble_identity_probe.take() {
+            let _ = probe.await;
+        }
         let mut connection = NativeBluetooth::connect(&self.bluetooth).await?;
         self.notifications = connection.notifications.take();
         self.connection = Some(Connection::Bluetooth(connection));
-        self.reconnect_requested = false;
+        self.connection_established();
         Ok(())
+    }
+
+    fn connection_established(&mut self) {
+        self.reconnect_deadline = None;
+        self.reconnect_backoff.reset();
+    }
+
+    fn schedule_reconnect(&mut self) {
+        if self.reconnect_deadline.is_none() {
+            self.reconnect_deadline =
+                Some(tokio::time::Instant::now() + self.reconnect_backoff.record_failure());
+        }
     }
 
     async fn initialize_connection(&mut self) {
         self.wired_host_link.reset();
+        self.computer_metadata_registration.reset();
         self.computer_target_links = false;
         self.queue_internal(ManagementCommand::GetClientSession)
             .await;
@@ -334,9 +388,7 @@ impl CompanionActor {
             device_revision: self.device_revision,
             connection_kind,
             connection_label,
-            computer_name: self.computer_name.clone(),
-            local_ble_host: self.local_ble_host.map(|host| host.0),
-            local_wired: self.local_wired(),
+            computer: (&self.local_computer()).into(),
             notifications_enabled: self.preferences.notifications_enabled,
             notification_prompt_seen: self.preferences.notification_prompt_seen,
             autostart_enabled: self.autostart_enabled,
@@ -354,9 +406,7 @@ impl CompanionActor {
                 status: self.status,
                 output: self.output_status,
                 host_names: &self.host_names,
-                local_ble_host: self.local_ble_host,
-                local_wired: self.local_wired(),
-                computer_name: &self.computer_name,
+                computer: &self.local_computer(),
             },
         );
     }
@@ -373,6 +423,13 @@ impl CompanionActor {
         LocalComputerIdentity {
             ble_host: self.local_ble_host,
             wired: self.local_wired(),
+        }
+    }
+
+    fn local_computer(&self) -> LocalComputer {
+        LocalComputer {
+            metadata: self.computer_metadata.clone(),
+            identity: self.local_computer_identity(),
         }
     }
 
@@ -404,7 +461,7 @@ impl CompanionActor {
         self.connection = Some(Connection::Usb(connection));
         self.notifications = None;
         self.session.disconnected();
-        self.reconnect_requested = false;
+        self.connection_established();
         self.initialize_connection().await;
         self.publish_snapshot();
     }
@@ -418,6 +475,7 @@ impl CompanionActor {
         self.host_name_write_attempted = None;
         self.maybe_write_local_host_name();
         self.maybe_register_wired_host_link();
+        self.maybe_sync_local_computer_metadata();
         self.reconcile_local_route();
         self.publish_snapshot();
     }
@@ -431,6 +489,7 @@ impl CompanionActor {
         self.session.set_local_host(None);
         self.host_name_write_attempted = None;
         self.wired_host_link.reset();
+        self.computer_metadata_registration.reset();
         if let Some(index) = forgotten
             .0
             .checked_sub(1)
@@ -509,7 +568,7 @@ impl CompanionActor {
             return;
         }
         self.host_name_write_attempted = Some(host);
-        if let Some(name) = firmware_host_name(&self.computer_name) {
+        if let Some(name) = firmware_host_name(&self.computer_metadata.name) {
             let (send, _receive) = oneshot::channel();
             self.queued.push_back((
                 ManagementCommand::SetHostName {
@@ -536,6 +595,26 @@ impl CompanionActor {
             },
             send,
         ));
+    }
+
+    fn maybe_sync_local_computer_metadata(&mut self) {
+        let computer = self.local_computer();
+        for target in self
+            .computer_metadata_registration
+            .pending_platform_targets(&computer)
+            .into_iter()
+            .flatten()
+        {
+            let (send, _receive) = oneshot::channel();
+            self.queued.push_back((
+                ManagementCommand::SetSetting {
+                    id: SettingId::DestinationPlatform,
+                    target: SettingTarget::Destination(target),
+                    value: computer.metadata.platform as i32,
+                },
+                send,
+            ));
+        }
     }
 
     fn reconcile_local_route(&mut self) {
@@ -757,6 +836,7 @@ impl CompanionActor {
                 let notification = self.session.observe_output_status(status);
                 self.notify_target_change(notification);
                 self.reconcile_local_route();
+                self.maybe_sync_local_computer_metadata();
                 self.publish_snapshot();
             }
             ManagementResponsePayload::Schema(schema) => {
@@ -766,6 +846,7 @@ impl CompanionActor {
                     & hidshift::MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS
                     != 0;
                 self.maybe_register_wired_host_link();
+                self.maybe_sync_local_computer_metadata();
             }
             ManagementResponsePayload::HostInfo(info) => {
                 if let Some(index) = info
@@ -809,7 +890,7 @@ impl CompanionActor {
         let body = target_change_notification_body(
             notification,
             Some(self.local_computer_identity()),
-            &self.computer_name,
+            &self.computer_metadata.name,
             |host| self.host_label(host),
         );
         self.show_notification(body);
@@ -845,12 +926,15 @@ impl CompanionActor {
             let _ = reply.send(Err("disconnected".into()));
         }
         reject_requests(&mut self.queued, "disconnected");
-        self.reconnect_requested |= was_connected;
+        if was_connected {
+            self.schedule_reconnect();
+        }
         self.status = None;
         self.output_status = None;
         self.route_switch_pending = false;
         self.auto_notification = None;
         self.wired_host_link.reset();
+        self.computer_metadata_registration.reset();
         self.publish_snapshot();
     }
 }
@@ -997,5 +1081,33 @@ mod tests {
             ),
             "入力先を「有線USB」へ切り替えました"
         );
+    }
+
+    #[test]
+    fn reconnect_backoff_escalates_caps_and_resets_after_progress() {
+        let mut backoff = ReconnectBackoff::new();
+
+        assert_eq!(backoff.record_failure(), core::time::Duration::from_secs(2));
+        assert_eq!(backoff.record_failure(), core::time::Duration::from_secs(5));
+        assert_eq!(
+            backoff.record_failure(),
+            core::time::Duration::from_secs(15)
+        );
+        assert_eq!(
+            backoff.record_failure(),
+            core::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            backoff.record_failure(),
+            core::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            backoff.record_failure(),
+            core::time::Duration::from_secs(60)
+        );
+
+        backoff.reset();
+
+        assert_eq!(backoff.record_failure(), core::time::Duration::from_secs(2));
     }
 }

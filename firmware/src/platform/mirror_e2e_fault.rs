@@ -1,12 +1,16 @@
+use core::cell::Cell;
+
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
-use portable_atomic::{AtomicU32, AtomicU64, Ordering};
+use portable_atomic::{AtomicU32, Ordering};
 
 static TX_CRC_FAILURES_REMAINING: AtomicU32 = AtomicU32::new(0);
 static LAST_CORRUPTED_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static TX_CRC_FAILURES_INJECTED: AtomicU32 = AtomicU32::new(0);
 static TX_CRC_RETRANSMISSIONS_OBSERVED: AtomicU32 = AtomicU32::new(0);
-static LINK_MUTE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+// Xtensa's emulated 64-bit atomics pull in a shared 4 KiB lock table.
+static LINK_MUTE_UNTIL_MS: critical_section::Mutex<Cell<u64>> =
+    critical_section::Mutex::new(Cell::new(0));
 static LINK_MUTE_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,12 +25,12 @@ pub fn request_tx_crc_failures(count: u32) {
 }
 
 pub fn request_link_mute(now_ms: u64, duration_ms: u32) {
-    LINK_MUTE_UNTIL_MS.store(now_ms + u64::from(duration_ms), Ordering::Relaxed);
+    set_mute_deadline(now_ms + u64::from(duration_ms));
     LINK_MUTE_CHANGED.signal(());
 }
 
 pub fn mute_until(now_ms: u64) -> Option<u64> {
-    let deadline = LINK_MUTE_UNTIL_MS.load(Ordering::Relaxed);
+    let deadline = critical_section::with(|cs| LINK_MUTE_UNTIL_MS.borrow(cs).get());
     (deadline > now_ms).then_some(deadline)
 }
 
@@ -73,8 +77,12 @@ pub fn reset() {
     LAST_CORRUPTED_SEQUENCE.store(0, Ordering::Relaxed);
     TX_CRC_FAILURES_INJECTED.store(0, Ordering::Relaxed);
     TX_CRC_RETRANSMISSIONS_OBSERVED.store(0, Ordering::Relaxed);
-    LINK_MUTE_UNTIL_MS.store(0, Ordering::Relaxed);
+    set_mute_deadline(0);
     LINK_MUTE_CHANGED.signal(());
+}
+
+fn set_mute_deadline(deadline: u64) {
+    critical_section::with(|cs| LINK_MUTE_UNTIL_MS.borrow(cs).set(deadline));
 }
 
 fn consume_one(counter: &AtomicU32) -> bool {

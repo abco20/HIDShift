@@ -2,11 +2,13 @@ use std::rc::Rc;
 
 use gloo_timers::future::TimeoutFuture;
 use hidshift::{
-    MANAGEMENT_EVENT_LEN, MANAGEMENT_EVENT_UUID, MANAGEMENT_HID_REQUEST_REPORT_ID,
-    MANAGEMENT_HID_USAGE, MANAGEMENT_HID_USAGE_PAGE, MANAGEMENT_REQUEST_UUID,
-    MANAGEMENT_RESPONSE_LEN, MANAGEMENT_RESPONSE_UUID, MANAGEMENT_SERVICE_UUID,
+    HostId, HostPlatform, MANAGEMENT_EVENT_LEN, MANAGEMENT_EVENT_UUID,
+    MANAGEMENT_HID_REQUEST_REPORT_ID, MANAGEMENT_HID_USAGE, MANAGEMENT_HID_USAGE_PAGE,
+    MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_LEN, MANAGEMENT_RESPONSE_UUID,
+    MANAGEMENT_SERVICE_UUID,
 };
 use hidshift_client::{HidManagementFrame, PendingRequest, decode_hid_input, encode_hid_request};
+use hidshift_manager_ui::{LocalComputer, LocalComputerIdentity, LocalComputerMetadata};
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
@@ -23,9 +25,7 @@ pub struct NativeCompanionSnapshot {
     pub device_revision: u64,
     pub connected: bool,
     pub connection_label: String,
-    pub computer_name: String,
-    pub local_ble_host: Option<u8>,
-    pub local_wired: bool,
+    pub computer: LocalComputer,
     pub notifications_enabled: bool,
     pub notification_prompt_seen: bool,
     pub autostart_enabled: bool,
@@ -181,38 +181,48 @@ pub(crate) async fn listen_native_snapshots(
 }
 
 fn parse_native_snapshot(value: &JsValue) -> Result<NativeCompanionSnapshot, String> {
-    let string = |name: &str| {
-        Reflect::get(value, &name.into())
+    let string = |object: &JsValue, name: &str| {
+        Reflect::get(object, &name.into())
             .map_err(js_error)?
             .as_string()
             .ok_or_else(|| format!("missing native snapshot field {name}"))
     };
-    let boolean = |name: &str| {
-        Reflect::get(value, &name.into())
+    let boolean = |object: &JsValue, name: &str| {
+        Reflect::get(object, &name.into())
             .map_err(js_error)?
             .as_bool()
             .ok_or_else(|| format!("missing native snapshot field {name}"))
     };
-    let number = |name: &str| {
-        Reflect::get(value, &name.into())
+    let number = |object: &JsValue, name: &str| {
+        Reflect::get(object, &name.into())
             .map_err(js_error)?
             .as_f64()
             .map(|number| number as u64)
             .ok_or_else(|| format!("missing native snapshot field {name}"))
     };
-    let kind = string("connection_kind")?;
-    let local_ble = Reflect::get(value, &"local_ble_host".into()).map_err(js_error)?;
+    let kind = string(value, "connection_kind")?;
+    let computer = Reflect::get(value, &"computer".into()).map_err(js_error)?;
+    let platform = number(&computer, "platform")? as u8;
+    let local_ble = Reflect::get(&computer, &"ble_host".into()).map_err(js_error)?;
     Ok(NativeCompanionSnapshot {
-        revision: number("revision")?,
-        device_revision: number("device_revision")?,
+        revision: number(value, "revision")?,
+        device_revision: number(value, "device_revision")?,
         connected: kind != "searching",
-        connection_label: string("connection_label")?,
-        computer_name: string("computer_name")?,
-        local_ble_host: local_ble.as_f64().map(|value| value as u8),
-        local_wired: boolean("local_wired")?,
-        notifications_enabled: boolean("notifications_enabled")?,
-        notification_prompt_seen: boolean("notification_prompt_seen")?,
-        autostart_enabled: boolean("autostart_enabled")?,
+        connection_label: string(value, "connection_label")?,
+        computer: LocalComputer {
+            metadata: LocalComputerMetadata {
+                name: string(&computer, "name")?,
+                platform: HostPlatform::from_u8(platform)
+                    .ok_or_else(|| format!("invalid native computer platform {platform}"))?,
+            },
+            identity: LocalComputerIdentity {
+                ble_host: local_ble.as_f64().map(|value| HostId(value as u8)),
+                wired: boolean(&computer, "wired")?,
+            },
+        },
+        notifications_enabled: boolean(value, "notifications_enabled")?,
+        notification_prompt_seen: boolean(value, "notification_prompt_seen")?,
+        autostart_enabled: boolean(value, "autostart_enabled")?,
     })
 }
 

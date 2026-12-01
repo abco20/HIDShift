@@ -5,14 +5,14 @@ use hidshift::{
     ManagementDiagnostics, ManagementEvent, ManagementHistoryEvent, ManagementHostTiming,
     ManagementMirrorCandidate, ManagementOutputTarget, ManagementOutputTargetStatus,
     ManagementResponse, ManagementResponsePayload, ManagementResult, ManagementSchema,
-    ManagementStatus, MirrorCandidateId, SETTING_DESCRIPTORS, SettingDescriptor, SettingScope,
-    SettingTarget,
+    ManagementStatus, MirrorCandidateId, OutputTarget, SETTING_DESCRIPTORS, SettingDescriptor,
+    SettingScope, SettingTarget,
 };
 use leptos::prelude::*;
 use send_wrapper::SendWrapper;
 use wasm_bindgen_futures::spawn_local;
 
-use hidshift_manager_ui::{LocalComputerIdentity, target_belongs_to_local_computer};
+use hidshift_manager_ui::target_belongs_to_local_computer;
 
 use crate::browser_client::{BrowserClient, BrowserClientError};
 use crate::command_effect::{CommandEffect, immediate_command_effect};
@@ -349,10 +349,7 @@ impl AppState {
             let result = state.load_summary().await;
             if result.is_ok() {
                 let native = state.native.get_untracked();
-                let local = native.as_ref().map(|snapshot| LocalComputerIdentity {
-                    ble_host: snapshot.local_ble_host.map(HostId),
-                    wired: snapshot.local_wired,
-                });
+                let local = native.as_ref().map(|snapshot| snapshot.computer.identity);
                 let active = state
                     .output_status
                     .get_untracked()
@@ -361,10 +358,10 @@ impl AppState {
                     Some(target) if target_belongs_to_local_computer(target, local) => native
                         .as_ref()
                         .map(|snapshot| {
-                            if snapshot.computer_name.is_empty() {
+                            if snapshot.computer.metadata.name.is_empty() {
                                 "このPC".to_owned()
                             } else {
-                                format!("このPC · {}", snapshot.computer_name)
+                                format!("このPC · {}", snapshot.computer.metadata.name)
                             }
                         })
                         .unwrap_or_else(|| "このPC".to_owned()),
@@ -502,6 +499,7 @@ impl AppState {
         let Some(status) = self.status.get_untracked() else {
             return Ok(());
         };
+        let mut values = Vec::new();
         for index in 0..status.host_count.min(4) as usize {
             if !status.hosts[index].known {
                 continue;
@@ -514,7 +512,30 @@ impl AppState {
             if let ManagementResponsePayload::HostTiming(timing) = response.payload {
                 self.timings.update(|timings| timings[index] = Some(timing));
             }
+            let target = SettingTarget::Destination(OutputTarget::Ble(HostId((index + 1) as u8)));
+            for descriptor in SETTING_DESCRIPTORS
+                .iter()
+                .filter(|item| item.scope == SettingScope::Destination)
+            {
+                if let Some(value) = self.get_setting(descriptor, target).await? {
+                    values.push(value);
+                }
+            }
         }
+        if self.output_status.get_untracked().is_some() {
+            for descriptor in SETTING_DESCRIPTORS
+                .iter()
+                .filter(|item| item.scope == SettingScope::Destination)
+            {
+                if let Some(value) = self
+                    .get_setting(descriptor, SettingTarget::Destination(OutputTarget::Wired))
+                    .await?
+                {
+                    values.push(value);
+                }
+            }
+        }
+        self.settings.set(values);
         Ok(())
     }
 
@@ -610,6 +631,7 @@ impl AppState {
                     }
                 }
                 SettingScope::Input => {}
+                SettingScope::Destination => {}
             }
         }
         self.settings.set(values);

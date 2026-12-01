@@ -47,6 +47,8 @@ pub mod input;
 pub mod input_profile;
 #[cfg(feature = "dual-s3-wired")]
 pub mod interchip;
+#[path = "domain/key_mapping.rs"]
+pub mod key_mapping;
 pub mod management;
 #[cfg(feature = "dual-s3-wired")]
 pub mod mirror;
@@ -68,10 +70,11 @@ pub use ble::{
     cccd_notify_enabled,
 };
 pub use ble_connection::{
-    BLE_PAIRING_BACKOFF_STEPS_MS, BleBondRevocations, BleConnectionEntry, BleConnectionParameters,
-    BleConnectionSlot, BleConnectionSlotError, BleConnectionSlots, BleConnectionTiming,
-    BleInputGate, BlePairingBackoff, BlePairingBackoffEntry, BlePeerIdentity,
-    connection_timing_update_required, low_latency_ble_connection_timing,
+    BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD, BLE_PAIRING_BACKOFF_STEPS_MS, BleBondRevocations,
+    BleConnectionEntry, BleConnectionParameters, BleConnectionSlot, BleConnectionSlotError,
+    BleConnectionSlots, BleConnectionTiming, BleConnectionTimingGate, BleInputGate,
+    BleNotifyFailureAction, BleNotifyHealth, BlePairingBackoff, BlePairingBackoffEntry,
+    BlePeerIdentity, connection_timing_update_required, low_latency_ble_connection_timing,
     resolve_host_id as resolve_ble_host_id, restrict_advertising_to_bonded_peers,
 };
 pub use ble_notify::{
@@ -108,6 +111,12 @@ pub use input::{
 pub use input_profile::{
     INPUT_PROFILE_CAPACITY, InputIdentity, InputProfile, InputProfileError, InputProfileId,
     InputProfileRegistry,
+};
+pub use key_mapping::{
+    CHORD_REMAP_CAPACITY, CONSUMER_REMAP_CAPACITY, ChordRemap, ConsumerRemap,
+    DestinationMappingSettings, HostKeyboardLayout, HostPlatform, KEY_REMAP_CAPACITY, KeyChord,
+    KeyRemap, ModifierPreset, PhysicalKeyboardLayout, SourceMappingSettings,
+    transform_for_destination,
 };
 pub use management::frame::{
     FRAME_CAPACITY, FRAME_CRC_LEN, FRAME_HEADER_LEN, FRAME_PAYLOAD_CAPACITY, FRAME_VERSION, Frame,

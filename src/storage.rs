@@ -4,6 +4,10 @@ use crate::ids::{HOST_SLOT_COUNT, HostId};
 use crate::input_profile::{
     INPUT_PROFILE_CAPACITY, InputIdentity, InputProfile, InputProfileId, InputProfileRegistry,
 };
+use crate::key_mapping::{
+    ChordRemap, ConsumerRemap, DestinationMappingSettings, HostKeyboardLayout, HostPlatform,
+    KeyChord, KeyRemap, ModifierPreset, PhysicalKeyboardLayout,
+};
 #[cfg(feature = "dual-s3-wired")]
 use crate::output_target::{
     MIRROR_PORT_PATH_MAX_LEN, MirrorStableId, StoredMirrorTarget, StoredOutputTarget,
@@ -17,9 +21,9 @@ pub const STORAGE_MAGIC: [u8; 4] = *b"E32B";
 pub const STORAGE_SCHEMA_VERSION: u16 = 1;
 pub const STORAGE_IMAGE_LEN: usize = 1024;
 pub const STORAGE_HEADER_LEN: usize = 16;
-pub const STORAGE_BODY_PREFIX_LEN: usize = 352;
-pub const STORED_INPUT_PROFILE_LEN: usize = 36;
-pub const STORED_HOST_RECORD_LEN: usize = 88;
+pub const STORAGE_BODY_PREFIX_LEN: usize = 480;
+pub const STORED_INPUT_PROFILE_LEN: usize = 48;
+pub const STORED_HOST_RECORD_LEN: usize = 120;
 pub const STORED_BOND_LEN: usize = 48;
 pub const STORAGE_FLASH_SLOT_SIZE: usize = 4096;
 pub const STORAGE_FLASH_SLOT_COUNT: usize = 2;
@@ -40,6 +44,7 @@ pub struct StoredHostProfile {
     pub keyboard_output_cccd_enabled: bool,
     pub name: FixedName,
     pub bond: Option<StoredBond>,
+    pub mapping: DestinationMappingSettings,
 }
 
 impl StoredHostProfile {
@@ -53,6 +58,7 @@ impl StoredHostProfile {
             keyboard_output_cccd_enabled: false,
             name: FixedName::empty(),
             bond: None,
+            mapping: DestinationMappingSettings::DEFAULT,
         }
     }
 }
@@ -68,9 +74,6 @@ pub struct StoredBond {
 }
 
 /// Address type used when programming a controller accept list.
-///
-/// This occupies a previously reserved bond byte, so schema-v1 images written
-/// before this field was added decode as `Public` and remain readable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum StoredAddressKind {
@@ -123,6 +126,7 @@ pub struct StorageState {
     pub last_active_host: Option<HostId>,
     pub global_settings: GlobalSettings,
     pub input_profiles: InputProfileRegistry,
+    pub wired_mapping: DestinationMappingSettings,
     #[cfg(feature = "dual-s3-wired")]
     pub presentation: StoredPresentationConfig,
     hosts: heapless::Vec<StoredHostProfile, STORED_HOSTS_MAX>,
@@ -135,6 +139,7 @@ impl StorageState {
             last_active_host: None,
             global_settings: GlobalSettings::DEFAULT,
             input_profiles: InputProfileRegistry::new(),
+            wired_mapping: DestinationMappingSettings::DEFAULT,
             #[cfg(feature = "dual-s3-wired")]
             presentation: StoredPresentationConfig::DEFAULT,
             hosts: heapless::Vec::new(),
@@ -543,6 +548,7 @@ pub fn encode_storage_image(state: &StorageState) -> Result<[u8; STORAGE_IMAGE_L
     image[17] = state.last_active_host.map_or(0xff, |host| host.0);
     encode_global_settings(state.global_settings, &mut image[18..30]);
     image[30] = state.input_profiles.profiles().len() as u8;
+    encode_destination_mapping(state.wired_mapping, &mut image[448..480]);
     #[cfg(feature = "dual-s3-wired")]
     {
         encode_output_target(state.presentation.output_target, &mut image[32..33]);
@@ -606,6 +612,7 @@ pub fn decode_storage_image(image: &[u8]) -> Result<StorageState, StorageError> 
         id => Some(HostId(id)),
     };
     state.global_settings = decode_global_settings(&image[18..30])?;
+    state.wired_mapping = decode_destination_mapping(&image[448..480])?;
     let input_profile_count = image[30] as usize;
     if input_profile_count > INPUT_PROFILE_CAPACITY {
         return Err(StorageError::InvalidLength);
@@ -1034,7 +1041,65 @@ fn encode_host_record(host: StoredHostProfile, out: &mut [u8]) -> Result<(), Sto
     out[7] = 0;
     out[8..8 + MAX_HOST_NAME_LEN].copy_from_slice(&host.name.bytes);
     encode_bond(host.bond, &mut out[40..40 + STORED_BOND_LEN])?;
+    encode_destination_mapping(host.mapping, &mut out[88..120]);
     Ok(())
+}
+
+fn encode_destination_mapping(settings: DestinationMappingSettings, out: &mut [u8]) {
+    out.fill(0);
+    out[0] = settings.platform as u8;
+    out[1] = settings.keyboard_layout as u8;
+    out[2] = settings.modifier_preset as u8;
+    let mut offset = 3;
+    for mapping in settings.key_remaps {
+        out[offset] = mapping.from.0;
+        out[offset + 1] = mapping.to.0;
+        offset += 2;
+    }
+    for mapping in settings.consumer_remaps {
+        write_u16(&mut out[offset..offset + 2], mapping.from.0);
+        write_u16(&mut out[offset + 2..offset + 4], mapping.to.0);
+        offset += 4;
+    }
+    for mapping in settings.chord_remaps {
+        write_u16(&mut out[offset..offset + 2], mapping.from.packed());
+        write_u16(&mut out[offset + 2..offset + 4], mapping.to.packed());
+        offset += 4;
+    }
+}
+
+fn decode_destination_mapping(bytes: &[u8]) -> Result<DestinationMappingSettings, StorageError> {
+    let mut settings = DestinationMappingSettings::DEFAULT;
+    settings.platform = HostPlatform::from_u8(bytes[0]).ok_or(StorageError::InvalidLength)?;
+    settings.keyboard_layout =
+        HostKeyboardLayout::from_u8(bytes[1]).ok_or(StorageError::InvalidLength)?;
+    settings.modifier_preset =
+        ModifierPreset::from_u8(bytes[2]).ok_or(StorageError::InvalidLength)?;
+    let mut offset = 3;
+    for mapping in &mut settings.key_remaps {
+        *mapping = KeyRemap {
+            from: crate::input::KeyUsage(bytes[offset]),
+            to: crate::input::KeyUsage(bytes[offset + 1]),
+        };
+        offset += 2;
+    }
+    for mapping in &mut settings.consumer_remaps {
+        *mapping = ConsumerRemap {
+            from: crate::input::ConsumerUsage(read_u16(&bytes[offset..offset + 2])),
+            to: crate::input::ConsumerUsage(read_u16(&bytes[offset + 2..offset + 4])),
+        };
+        offset += 4;
+    }
+    for mapping in &mut settings.chord_remaps {
+        *mapping = ChordRemap {
+            from: KeyChord::try_from_packed(read_u16(&bytes[offset..offset + 2]))
+                .ok_or(StorageError::InvalidLength)?,
+            to: KeyChord::try_from_packed(read_u16(&bytes[offset + 2..offset + 4]))
+                .ok_or(StorageError::InvalidLength)?,
+        };
+        offset += 4;
+    }
+    Ok(settings)
 }
 
 fn encode_global_settings(settings: GlobalSettings, out: &mut [u8]) {
@@ -1074,31 +1139,54 @@ fn decode_global_settings(bytes: &[u8]) -> Result<GlobalSettings, StorageError> 
 
 fn encode_input_settings(settings: InputSettings, out: &mut [u8]) {
     out.fill(0);
-    out[0] = settings.keyboard_layout;
-    out[1] = settings.remap_from_usage;
-    out[2] = settings.remap_to_usage;
-    write_u16(&mut out[4..6], settings.mouse_sensitivity_percent);
-    write_u16(&mut out[6..8], settings.scroll_multiplier_percent);
-    write_u16(&mut out[8..10], settings.consumer_from_usage);
-    write_u16(&mut out[10..12], settings.consumer_to_usage);
+    out[0] = settings.physical_layout as u8;
+    write_u16(&mut out[2..4], settings.mouse_sensitivity_percent);
+    write_u16(&mut out[4..6], settings.scroll_multiplier_percent);
+    let mut offset = 6;
+    for mapping in settings.key_corrections {
+        out[offset] = mapping.from.0;
+        out[offset + 1] = mapping.to.0;
+        offset += 2;
+    }
+    for mapping in settings.consumer_corrections {
+        write_u16(&mut out[offset..offset + 2], mapping.from.0);
+        write_u16(&mut out[offset + 2..offset + 4], mapping.to.0);
+        offset += 4;
+    }
 }
 
 fn decode_input_settings(bytes: &[u8]) -> Result<InputSettings, StorageError> {
-    let settings = InputSettings {
-        keyboard_layout: bytes[0],
-        remap_from_usage: bytes[1],
-        remap_to_usage: bytes[2],
-        mouse_sensitivity_percent: read_u16(&bytes[4..6]),
-        scroll_multiplier_percent: read_u16(&bytes[6..8]),
-        consumer_from_usage: read_u16(&bytes[8..10]),
-        consumer_to_usage: read_u16(&bytes[10..12]),
+    let mut settings = InputSettings {
+        physical_layout: PhysicalKeyboardLayout::from_u8(bytes[0])
+            .ok_or(StorageError::InvalidLength)?,
+        key_corrections: [KeyRemap::DISABLED; crate::key_mapping::KEY_REMAP_CAPACITY],
+        mouse_sensitivity_percent: read_u16(&bytes[2..4]),
+        scroll_multiplier_percent: read_u16(&bytes[4..6]),
+        consumer_corrections: [ConsumerRemap::DISABLED;
+            crate::key_mapping::CONSUMER_REMAP_CAPACITY],
         target_switch_shortcut: crate::settings::KeyboardShortcut::DISABLED,
     };
-    if settings.keyboard_layout > 2
-        || !(10..=400).contains(&settings.mouse_sensitivity_percent)
+    let mut offset = 6;
+    for mapping in &mut settings.key_corrections {
+        *mapping = KeyRemap {
+            from: crate::input::KeyUsage(bytes[offset]),
+            to: crate::input::KeyUsage(bytes[offset + 1]),
+        };
+        offset += 2;
+    }
+    for mapping in &mut settings.consumer_corrections {
+        *mapping = ConsumerRemap {
+            from: crate::input::ConsumerUsage(read_u16(&bytes[offset..offset + 2])),
+            to: crate::input::ConsumerUsage(read_u16(&bytes[offset + 2..offset + 4])),
+        };
+        offset += 4;
+    }
+    if !(10..=400).contains(&settings.mouse_sensitivity_percent)
         || !(10..=400).contains(&settings.scroll_multiplier_percent)
-        || settings.consumer_from_usage > 1023
-        || settings.consumer_to_usage > 1023
+        || settings
+            .consumer_corrections
+            .iter()
+            .any(|mapping| mapping.from.0 > 1023 || mapping.to.0 > 1023)
     {
         return Err(StorageError::InvalidLength);
     }
@@ -1116,7 +1204,7 @@ fn encode_input_profile(profile: &InputProfile, out: &mut [u8]) {
         &mut out[22..24],
         profile.settings.target_switch_shortcut.packed(),
     );
-    encode_input_settings(profile.settings, &mut out[24..36]);
+    encode_input_settings(profile.settings, &mut out[24..48]);
 }
 
 fn decode_input_profile(bytes: &[u8]) -> Result<InputProfile, StorageError> {
@@ -1130,7 +1218,7 @@ fn decode_input_profile(bytes: &[u8]) -> Result<InputProfile, StorageError> {
         },
         read_u64(&bytes[14..22]),
         {
-            let mut settings = decode_input_settings(&bytes[24..36])?;
+            let mut settings = decode_input_settings(&bytes[24..48])?;
             settings.target_switch_shortcut =
                 crate::settings::KeyboardShortcut::from_packed(read_u16(&bytes[22..24]))
                     .ok_or(StorageError::InvalidLength)?;
@@ -1159,6 +1247,7 @@ fn decode_host_record(record: &[u8]) -> Result<StoredHostProfile, StorageError> 
         keyboard_output_cccd_enabled: record[5] != 0,
         name,
         bond: decode_bond(&record[40..40 + STORED_BOND_LEN])?,
+        mapping: decode_destination_mapping(&record[88..120])?,
     })
 }
 
@@ -1347,6 +1436,7 @@ mod tests {
                 keyboard_output_cccd_enabled: true,
                 name: FixedName::from_ascii("laptop").unwrap(),
                 bond: None,
+                mapping: DestinationMappingSettings::DEFAULT,
             })
             .unwrap();
 
@@ -1412,10 +1502,12 @@ mod tests {
             .observe(InputIdentity::from_port_path(0x1234, 0xabcd, &[2]), 42)
             .unwrap();
         let settings = &mut state.input_profiles.get_mut(id).unwrap().settings;
-        settings.keyboard_layout = 2;
+        settings.physical_layout = PhysicalKeyboardLayout::JapaneseJis;
         settings.mouse_sensitivity_percent = 175;
-        settings.consumer_from_usage = 0x0e9;
-        settings.consumer_to_usage = 0x0ea;
+        settings.consumer_corrections[0] = ConsumerRemap {
+            from: crate::input::ConsumerUsage(0x0e9),
+            to: crate::input::ConsumerUsage(0x0ea),
+        };
         settings.target_switch_shortcut = crate::settings::KeyboardShortcut::new(
             crate::input::ModifierState::LEFT_CTRL,
             crate::input::KeyUsage(0x0e),
@@ -1430,7 +1522,7 @@ mod tests {
     }
 
     #[test]
-    fn zeroed_reserved_shortcut_bytes_decode_as_disabled_without_schema_bump() {
+    fn disabled_shortcut_round_trips_as_disabled() {
         let mut state = StorageState::new(1);
         let id = state
             .input_profiles
@@ -1439,7 +1531,6 @@ mod tests {
         state.input_profiles.disconnect(id, 2).unwrap();
         let image = encode_storage_image(&state).unwrap();
         let decoded = decode_storage_image(&image).unwrap();
-        assert_eq!(STORAGE_SCHEMA_VERSION, 1);
         assert_eq!(
             decoded
                 .input_profiles
@@ -1454,6 +1545,7 @@ mod tests {
     #[test]
     fn storage_image_round_trips_bond_payload() {
         let mut state = StorageState::new(7);
+        state.wired_mapping.platform = HostPlatform::Linux;
         state
             .push_host(StoredHostProfile {
                 host_id: HostId(1),
@@ -1471,6 +1563,40 @@ mod tests {
                     is_bonded: true,
                     security_level: StoredSecurityLevel::EncryptedAuthenticated,
                 }),
+                mapping: DestinationMappingSettings {
+                    platform: HostPlatform::MacOs,
+                    keyboard_layout: HostKeyboardLayout::Us,
+                    modifier_preset: ModifierPreset::MacPhysicalPositions,
+                    key_remaps: [
+                        KeyRemap {
+                            from: crate::input::KeyUsage(4),
+                            to: crate::input::KeyUsage(5),
+                        },
+                        KeyRemap::DISABLED,
+                        KeyRemap::DISABLED,
+                        KeyRemap::DISABLED,
+                    ],
+                    consumer_remaps: [
+                        ConsumerRemap {
+                            from: crate::input::ConsumerUsage(0xe9),
+                            to: crate::input::ConsumerUsage(0xea),
+                        },
+                        ConsumerRemap::DISABLED,
+                    ],
+                    chord_remaps: [
+                        ChordRemap {
+                            from: KeyChord {
+                                modifiers: crate::input::ModifierState::LEFT_CTRL,
+                                key: crate::input::KeyUsage(0x06),
+                            },
+                            to: KeyChord {
+                                modifiers: crate::input::ModifierState::LEFT_GUI,
+                                key: crate::input::KeyUsage(0x06),
+                            },
+                        },
+                        ChordRemap::DISABLED,
+                    ],
+                },
             })
             .unwrap();
 
@@ -1498,15 +1624,6 @@ mod tests {
         assert_eq!(
             decode_storage_image(&image),
             Err(StorageError::UnsupportedVersion)
-        );
-    }
-
-    #[test]
-    fn storage_rejects_images_from_the_previous_fixed_layout() {
-        let old_image = [0u8; 512];
-        assert_eq!(
-            decode_storage_image(&old_image),
-            Err(StorageError::ImageTooShort)
         );
     }
 

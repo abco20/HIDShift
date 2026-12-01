@@ -2,8 +2,9 @@ pub mod frame;
 
 use crate::ids::HostId;
 use crate::input_profile::InputProfileId;
+use crate::output_target::OutputTarget;
 #[cfg(feature = "dual-s3-wired")]
-use crate::output_target::{OutputTarget, OutputTargetAvailability, UsbPresentation};
+use crate::output_target::{OutputTargetAvailability, UsbPresentation};
 use crate::settings::{SettingId, SettingTarget};
 use crate::storage::StorageHealth;
 
@@ -1132,6 +1133,14 @@ fn encode_setting_target(bytes: &mut [u8], target: SettingTarget) {
             bytes[0] = 1;
             bytes[1] = profile.get();
         }
+        SettingTarget::Destination(OutputTarget::Wired) => {
+            bytes[0] = 2;
+            bytes[1] = 0;
+        }
+        SettingTarget::Destination(OutputTarget::Ble(host)) => {
+            bytes[0] = 2;
+            bytes[1] = host.0;
+        }
     }
 }
 
@@ -1141,6 +1150,10 @@ fn decode_setting_target(scope: u8, target: u8) -> Result<SettingTarget, Managem
         (1, 1..=8) => Ok(SettingTarget::Input(
             InputProfileId::new(target).ok_or(ManagementProtocolError::InvalidArgument)?,
         )),
+        (2, 0) => Ok(SettingTarget::Destination(OutputTarget::Wired)),
+        (2, 1..=4) => Ok(SettingTarget::Destination(OutputTarget::Ble(HostId(
+            target,
+        )))),
         _ => Err(ManagementProtocolError::InvalidArgument),
     }
 }
@@ -1232,6 +1245,11 @@ mod tests {
                 id: SettingId::MouseSensitivityPercent,
                 target: SettingTarget::Input(InputProfileId::new(2).unwrap()),
                 value: 175,
+            },
+            ManagementCommand::SetSetting {
+                id: SettingId::DestinationKeyboardLayout,
+                target: SettingTarget::Destination(OutputTarget::Ble(HostId(2))),
+                value: 1,
             },
         ] {
             let request = ManagementRequest {

@@ -1,7 +1,5 @@
-use hidshift::{HostId, ManagementOutputTargetStatus, ManagementStatus};
-use hidshift_manager_ui::{
-    DestinationId, DestinationRoute, LocalComputerIdentity, ready_destinations,
-};
+use hidshift::{ManagementOutputTargetStatus, ManagementStatus};
+use hidshift_manager_ui::{DestinationId, DestinationRoute, LocalComputer, ready_destinations};
 use tauri::menu::{Menu, MenuItem};
 
 pub struct TraySnapshot<'a> {
@@ -9,9 +7,7 @@ pub struct TraySnapshot<'a> {
     pub status: Option<ManagementStatus>,
     pub output: Option<ManagementOutputTargetStatus>,
     pub host_names: &'a [Option<String>; 4],
-    pub local_ble_host: Option<HostId>,
-    pub local_wired: bool,
-    pub computer_name: &'a str,
+    pub computer: &'a LocalComputer,
 }
 
 pub fn update(app: &tauri::AppHandle, state: TraySnapshot<'_>) {
@@ -28,16 +24,7 @@ pub fn update(app: &tauri::AppHandle, state: TraySnapshot<'_>) {
     if let Some(status) = state.status {
         let names =
             core::array::from_fn(|index| state.host_names[index].clone().unwrap_or_default());
-        for destination in ready_destinations(
-            status,
-            state.output,
-            &names,
-            Some(LocalComputerIdentity {
-                ble_host: state.local_ble_host,
-                wired: state.local_wired,
-            }),
-            state.computer_name,
-        ) {
+        for destination in ready_destinations(status, state.output, &names, Some(state.computer)) {
             let (id, route) = match destination.id {
                 DestinationId::ThisComputer => {
                     ("target-this-computer".into(), destination.preferred_route())

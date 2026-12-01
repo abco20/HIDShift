@@ -6,7 +6,7 @@ use btleplug::api::{
     Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
 };
 use btleplug::platform::{Manager, Peripheral};
-use futures_util::{Stream, StreamExt};
+use futures_util::Stream;
 use hidshift::{
     HostId, MANAGEMENT_EVENT_UUID, MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_UUID,
     MANAGEMENT_SERVICE_UUID, ManagementCommand, ManagementResponsePayload,
@@ -53,6 +53,28 @@ pub struct NativeBluetooth {
 
 impl NativeBluetooth {
     pub async fn connect(manager: &BluetoothManager) -> Result<Self, String> {
+        let mut connection = Self::connect_transport(manager).await?;
+        let event = characteristic(&connection.peripheral, MANAGEMENT_EVENT_UUID)?;
+        let notifications = connection
+            .peripheral
+            .notifications()
+            .await
+            .map_err(|error| error.to_string())?;
+        connection
+            .peripheral
+            .subscribe(&connection.response)
+            .await
+            .map_err(|error| error.to_string())?;
+        connection
+            .peripheral
+            .subscribe(&event)
+            .await
+            .map_err(|error| error.to_string())?;
+        connection.notifications = Some(Box::pin(notifications));
+        Ok(connection)
+    }
+
+    async fn connect_transport(manager: &BluetoothManager) -> Result<Self, String> {
         let adapter = manager
             .get()
             .await?
@@ -109,73 +131,73 @@ impl NativeBluetooth {
             .map_err(|error| error.to_string())?;
         let request = characteristic(&peripheral, MANAGEMENT_REQUEST_UUID)?;
         let response = characteristic(&peripheral, MANAGEMENT_RESPONSE_UUID)?;
-        let event = characteristic(&peripheral, MANAGEMENT_EVENT_UUID)?;
-        let notifications = peripheral
-            .notifications()
-            .await
-            .map_err(|error| error.to_string())?;
-        peripheral
-            .subscribe(&response)
-            .await
-            .map_err(|error| error.to_string())?;
-        peripheral
-            .subscribe(&event)
-            .await
-            .map_err(|error| error.to_string())?;
         Ok(Self {
             peripheral,
             request,
             response,
-            notifications: Some(Box::pin(notifications)),
+            notifications: None,
         })
     }
 
     pub async fn probe_local_host(manager: BluetoothManager) -> Result<Option<HostId>, String> {
-        let mut connection = Self::connect(&manager).await?;
-        let mut notifications = connection
-            .notifications
-            .take()
-            .ok_or("Bluetooth notification stream missing")?;
-        let mut client = ManagementClient::new(0xa0);
-        let pending = client
-            .begin(ManagementCommand::GetClientSession)
-            .map_err(|error| format!("{error:?}"))?;
+        // The Linux btleplug backend's notification stream currently panics
+        // while asynchronously removing D-Bus match rules when a short-lived
+        // stream is dropped. The identity probe only needs one response, so
+        // subscribe for CCCD state and read the response value instead of
+        // creating a notification stream.
+        let connection = Self::connect_transport(&manager).await?;
         connection
             .peripheral
-            .write(
-                &connection.request,
-                &pending.encode(),
-                WriteType::WithResponse,
-            )
+            .subscribe(&connection.response)
             .await
             .map_err(|error| error.to_string())?;
-        let deadline = tokio::time::Instant::now() + core::time::Duration::from_secs(3);
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err("Bluetooth identity request timed out".into());
-            }
-            match tokio::time::timeout(remaining, notifications.next()).await {
-                Ok(Some(notification)) if notification.uuid == connection.response.uuid => {
-                    if let Ok(Some(response)) = client.accept_notification(&notification.value) {
-                        return Ok(client_session_host(response.payload));
-                    }
-                }
-                Ok(Some(_)) => {}
-                Ok(None) => return Err("Bluetooth notification stream ended".into()),
-                Err(_) => {
-                    let bytes = connection
-                        .peripheral
-                        .read(&connection.response)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    return match client.accept_notification(&bytes) {
-                        Ok(Some(response)) => Ok(client_session_host(response.payload)),
-                        _ => Err("Bluetooth identity response missing".into()),
-                    };
-                }
+        let result = probe_local_host_by_readback(
+            &connection.peripheral,
+            &connection.request,
+            &connection.response,
+        )
+        .await;
+        let unsubscribe = connection
+            .peripheral
+            .unsubscribe(&connection.response)
+            .await
+            .map_err(|error| error.to_string());
+        match (result, unsubscribe) {
+            (Ok(host), _) => Ok(host),
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(unsubscribe_error)) => {
+                Err(format!("{error}; unsubscribe failed: {unsubscribe_error}"))
             }
         }
+    }
+}
+
+async fn probe_local_host_by_readback(
+    peripheral: &Peripheral,
+    request: &Characteristic,
+    response: &Characteristic,
+) -> Result<Option<HostId>, String> {
+    let mut client = ManagementClient::new(0xa0);
+    let pending = client
+        .begin(ManagementCommand::GetClientSession)
+        .map_err(|error| format!("{error:?}"))?;
+    peripheral
+        .write(request, &pending.encode(), WriteType::WithResponse)
+        .await
+        .map_err(|error| error.to_string())?;
+    let deadline = tokio::time::Instant::now() + core::time::Duration::from_secs(3);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("Bluetooth identity request timed out".into());
+        }
+        let bytes = peripheral
+            .read(response)
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Ok(Some(response)) = client.accept_notification(&bytes) {
+            return Ok(client_session_host(response.payload));
+        }
+        tokio::time::sleep(core::time::Duration::from_millis(50)).await;
     }
 }
 
