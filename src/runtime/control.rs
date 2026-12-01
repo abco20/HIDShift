@@ -1,8 +1,8 @@
-//! Capacity and persistence checks for control-plane batches.
+//! Validation and dispatch for control-plane inputs.
 
 use super::*;
-use crate::bridge::ControlDemand;
-use crate::management::{ManagementCommand, ManagementDestination};
+use crate::ble::bridge_events_from_ble_host_event;
+use crate::management::ManagementCommand;
 use crate::settings::{SettingId, SettingTarget, validate_setting_value};
 
 impl DataPlaneOutput {
@@ -403,5 +403,264 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             _ => {}
         }
         Ok(demand)
+    }
+}
+
+impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_INTERFACES> {
+    pub(super) fn handle_validated_input<
+        const COMMANDS: usize,
+        const ACTIONS: usize,
+        const EVENTS: usize,
+    >(
+        &mut self,
+        input: RuntimeInput<'_>,
+        commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
+    ) -> Result<(), RuntimeError> {
+        let result = self.apply_control::<COMMANDS, ACTIONS, EVENTS>(input, commands);
+        self.sync_data_plane();
+        result?;
+        self.reconcile_usb_host_power(commands)
+    }
+
+    fn apply_control<const COMMANDS: usize, const ACTIONS: usize, const EVENTS: usize>(
+        &mut self,
+        input: RuntimeInput<'_>,
+        commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
+    ) -> Result<(), RuntimeError> {
+        match input {
+            RuntimeInput::Realtime(_)
+            | RuntimeInput::BridgeEvent(BridgeEvent::InputFrame(
+                crate::input::InputFrame::Standard(_),
+            )) => {
+                unreachable!("realtime input uses the data plane")
+            }
+            RuntimeInput::BridgeEvent(BridgeEvent::InputFrame(
+                crate::input::InputFrame::Vendor(_),
+            )) => {
+                commands.clear();
+                self.bridge.data_plane_mut().ignore_vendor_frame();
+                Ok(())
+            }
+            RuntimeInput::BridgeEvent(event) => {
+                let event = match event {
+                    BridgeEvent::WiredAvailabilityChanged {
+                        availability: OutputTargetAvailability::Ready,
+                    } if self.mirror.presentation_transition_pending => {
+                        BridgeEvent::WiredAvailabilityChanged {
+                            availability: OutputTargetAvailability::ConnectedNotReady,
+                        }
+                    }
+                    event => event,
+                };
+                self.handle_bridge_event::<COMMANDS, ACTIONS>(event, commands)
+            }
+            RuntimeInput::ButtonIntent { intent, now_ms } => {
+                self.handle_button_intent::<COMMANDS, ACTIONS>(intent, now_ms, commands)
+            }
+            RuntimeInput::ManagementRequest {
+                destination,
+                request,
+                now_ms,
+            } => self.handle_management_request::<COMMANDS, ACTIONS>(
+                destination,
+                request,
+                now_ms,
+                commands,
+            ),
+            RuntimeInput::Tick { now_ms } => {
+                self.now_ms = now_ms;
+                self.diagnostics_state.diagnostics.uptime_seconds =
+                    now_ms.saturating_div(1000).min(u32::MAX as u64) as u32;
+                self.handle_tick::<COMMANDS, ACTIONS>(now_ms, commands)
+            }
+            RuntimeInput::BleHostEvent { host_id, event } => {
+                self.handle_ble_host_event::<COMMANDS, ACTIONS, EVENTS>(host_id, event, commands)
+            }
+            RuntimeInput::UsbHidInterfaceConnected {
+                interface_id,
+                device_id,
+                led_output,
+            } => self.register_usb_hid_interface::<COMMANDS, ACTIONS>(
+                interface_id,
+                device_id,
+                led_output,
+                commands,
+            ),
+            RuntimeInput::UsbHidInterfaceDisconnected { interface_id } => {
+                self.unregister_usb_device::<COMMANDS, ACTIONS>(interface_id, commands)
+            }
+            RuntimeInput::UsbDeviceMetadataUpdated {
+                device_id,
+                vendor_id,
+                product_id,
+                instance_hash,
+                name,
+                flags,
+            } => self.update_usb_device_metadata(
+                device_id,
+                InputIdentity {
+                    vendor_id,
+                    product_id,
+                    instance_hash,
+                },
+                name,
+                flags,
+                commands,
+            ),
+            RuntimeInput::HostNameDiscovered { host_id, name } => {
+                commands.clear();
+                self.bridge
+                    .set_discovered_host_name(host_id, name)
+                    .map_err(BridgeError::HostState)?;
+                Ok(())
+            }
+            RuntimeInput::DiagnosticsEvent(event) => {
+                commands.clear();
+                self.apply_diagnostics_event(event);
+                Ok(())
+            }
+            RuntimeInput::StorageHealthChanged(health) => {
+                commands.clear();
+                self.storage_health = health;
+                Ok(())
+            }
+            RuntimeInput::DeviceCommandRequested(command) => {
+                commands.clear();
+                push_command(commands, RuntimeCommand::DeviceCommand(command))
+            }
+            RuntimeInput::DeviceProfileResult(_)
+            | RuntimeInput::MirrorEndpointOut(_)
+            | RuntimeInput::MirrorControlRequest(_)
+            | RuntimeInput::MirrorControlCompleted(_)
+            | RuntimeInput::DeviceUsbState(_)
+            | RuntimeInput::MirrorCandidateRegistered { .. }
+            | RuntimeInput::MirrorSourceDisconnected { .. } => {
+                self.handle_mirror_input::<COMMANDS, ACTIONS>(input, commands)
+            }
+            #[cfg(feature = "hardware-e2e")]
+            RuntimeInput::SyntheticMirrorControlResponse(_) => {
+                self.handle_mirror_input::<COMMANDS, ACTIONS>(input, commands)
+            }
+            RuntimeInput::RestoreStorage(storage) => {
+                self.restore_storage_state::<COMMANDS>(storage, commands)
+            }
+        }
+    }
+
+    fn configured_button_intent(&self, intent: ButtonIntent) -> Option<ButtonIntent> {
+        match match intent {
+            ButtonIntent::NextConnectedTarget => self.global_settings.button_short_action,
+            ButtonIntent::EnterPairingMode => self.global_settings.button_long_action,
+            ButtonIntent::ClearActiveHostBond => self.global_settings.button_very_long_action,
+        } {
+            1 => Some(ButtonIntent::NextConnectedTarget),
+            2 => Some(ButtonIntent::EnterPairingMode),
+            3 => Some(ButtonIntent::ClearActiveHostBond),
+            _ => None,
+        }
+    }
+
+    fn handle_button_intent<const COMMANDS: usize, const ACTIONS: usize>(
+        &mut self,
+        intent: ButtonIntent,
+        now_ms: u64,
+        commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
+    ) -> Result<(), RuntimeError> {
+        let Some(intent) = self.configured_button_intent(intent) else {
+            commands.clear();
+            return Ok(());
+        };
+        match intent {
+            ButtonIntent::NextConnectedTarget => {
+                let Some(target) = self.bridge.next_ready_output_target() else {
+                    commands.clear();
+                    return Ok(());
+                };
+                self.pending_target_switch = None;
+                self.handle_bridge_event::<COMMANDS, ACTIONS>(
+                    BridgeEvent::SelectOutputTarget { target },
+                    commands,
+                )
+            }
+            ButtonIntent::EnterPairingMode => {
+                let Some(host_id) = self.bridge.state().hosts.pairing_candidate() else {
+                    commands.clear();
+                    return Ok(());
+                };
+                self.pairing_mode = Some(PairingModeState {
+                    host_id,
+                    deadline_ms: now_ms.saturating_add(PAIRING_MODE_TIMEOUT_MS),
+                });
+                self.handle_bridge_event::<COMMANDS, ACTIONS>(
+                    BridgeEvent::EnterPairingMode { host_id },
+                    commands,
+                )
+            }
+            ButtonIntent::ClearActiveHostBond => {
+                let Some(host_id) = self.bridge.state().hosts.active_target() else {
+                    commands.clear();
+                    return Ok(());
+                };
+                if self.pairing_mode.map(|state| state.host_id) == Some(host_id) {
+                    self.pairing_mode = None;
+                }
+                self.handle_bridge_event::<COMMANDS, ACTIONS>(
+                    BridgeEvent::ClearHost { host_id },
+                    commands,
+                )
+            }
+        }
+    }
+
+    fn handle_tick<const COMMANDS: usize, const ACTIONS: usize>(
+        &mut self,
+        now_ms: u64,
+        commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
+    ) -> Result<(), RuntimeError> {
+        commands.clear();
+        if let Some(pending) = self.pending_target_switch
+            && now_ms >= pending.deadline_ms
+        {
+            self.pending_target_switch = None;
+            self.handle_bridge_event_append::<COMMANDS, ACTIONS>(
+                BridgeEvent::SwitchTarget {
+                    target: pending.target,
+                },
+                commands,
+            )?;
+        }
+        if let Some(pairing_mode) = self.pairing_mode
+            && now_ms >= pairing_mode.deadline_ms
+        {
+            self.pairing_mode = None;
+            self.handle_bridge_event_append::<COMMANDS, ACTIONS>(
+                BridgeEvent::PairingModeExpired {
+                    host_id: pairing_mode.host_id,
+                },
+                commands,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn request_target_switch_append<const COMMANDS: usize, const ACTIONS: usize>(
+        &mut self,
+        target: HostId,
+        now_ms: u64,
+        commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
+    ) -> Result<(), RuntimeError> {
+        let delay_ms = self.global_settings.switch_release_delay_ms as u64;
+        if delay_ms == 0 {
+            self.pending_target_switch = None;
+            return self.handle_bridge_event_append::<COMMANDS, ACTIONS>(
+                BridgeEvent::SwitchTarget { target },
+                commands,
+            );
+        }
+        self.pending_target_switch = Some(PendingTargetSwitch {
+            target,
+            deadline_ms: now_ms.saturating_add(delay_ms),
+        });
+        Ok(())
     }
 }

@@ -1,4 +1,6 @@
-use super::*;
+use super::{Bridge, BridgeError, BridgeEvent};
+use crate::output_target::{OutputTarget, OutputTargetAvailability};
+use crate::reports::ReportKind;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ControlDemand {

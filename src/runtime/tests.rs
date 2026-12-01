@@ -11,7 +11,7 @@ use crate::management::{ManagementOutputTarget, ManagementUsbPresentationKind};
 use crate::output_target::StoredMirrorTarget;
 use crate::reports::{BleHidReport, BleKeyboard6KroReport, ReportKind};
 use crate::settings::{SettingId, SettingTarget};
-use crate::storage::{FixedName, StoredHostProfile};
+use crate::storage::{FixedName, StoragePersistPriority, StoredHostProfile};
 
 fn management_request(command: ManagementCommand, request_id: u8) -> RuntimeInput<'static> {
     RuntimeInput::ManagementRequest {

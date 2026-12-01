@@ -107,7 +107,8 @@ pub use management::frame::{
     encode_stream,
 };
 pub use management::{
-    MANAGEMENT_CAPABILITY_COMPANION_EVENTS, MANAGEMENT_EVENT_LEN, MANAGEMENT_EVENT_UUID,
+    MANAGEMENT_CAPABILITY_COMPANION_EVENTS, MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS,
+    MANAGEMENT_CAPABILITY_DUAL_S3_WIRED, MANAGEMENT_EVENT_LEN, MANAGEMENT_EVENT_UUID,
     MANAGEMENT_HID_EVENT_PACKET_LEN, MANAGEMENT_HID_EVENT_REPORT_ID,
     MANAGEMENT_HID_REQUEST_PACKET_LEN, MANAGEMENT_HID_REQUEST_REPORT_ID,
     MANAGEMENT_HID_RESPONSE_PACKET_LEN, MANAGEMENT_HID_RESPONSE_REPORT_ID, MANAGEMENT_HID_USAGE,
@@ -116,14 +117,10 @@ pub use management::{
     MANAGEMENT_RESPONSE_UUID, MANAGEMENT_SERIAL_EVENT_PREFIX, MANAGEMENT_SERVICE_UUID,
     ManagementClientSession, ManagementCommand, ManagementDestination, ManagementDiagnostics,
     ManagementEvent, ManagementHistoryEvent, ManagementHostInfo, ManagementHostName,
-    ManagementHostStatus, ManagementHostTiming, ManagementProtocolError, ManagementRequest,
-    ManagementResponse, ManagementResponsePayload, ManagementResult, ManagementSchema,
-    ManagementSetting, ManagementStatus, ManagementUsbDevice, ManagementUsbStatus,
-};
-pub use management::{
-    MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS, MANAGEMENT_CAPABILITY_DUAL_S3_WIRED,
-    ManagementMirrorCandidate, ManagementOutputTarget, ManagementOutputTargetStatus,
-    ManagementUsbPresentationKind,
+    ManagementHostStatus, ManagementHostTiming, ManagementMirrorCandidate, ManagementOutputTarget,
+    ManagementOutputTargetStatus, ManagementProtocolError, ManagementRequest, ManagementResponse,
+    ManagementResponsePayload, ManagementResult, ManagementSchema, ManagementSetting,
+    ManagementStatus, ManagementUsbDevice, ManagementUsbPresentationKind, ManagementUsbStatus,
 };
 pub use mirror::{
     CapturedMirrorProfile, MirrorCandidateError, MirrorCandidateMetadata, MirrorCandidateRegistry,
