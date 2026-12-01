@@ -2203,7 +2203,10 @@ mod tests {
     fn dut_flash_settings_match_production_flash_tasks() {
         let tasks = include_str!("../../../mise.toml");
         let settings = DUT_FLASH_SETTINGS.join(" ");
-        for task in ["[tasks.\"firmware:flash\"]", "[tasks.\"firmware:flash-dual\"]"] {
+        for task in [
+            "[tasks.\"firmware:flash\"]",
+            "[tasks.\"firmware:flash-dual\"]",
+        ] {
             let body = tasks
                 .split_once(task)
                 .and_then(|(_, rest)| rest.split("[tasks.").next())
