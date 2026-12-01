@@ -19,7 +19,7 @@ use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::native_bluetooth::{NativeBluetooth, NotificationStream};
+use crate::native_bluetooth::{BluetoothManager, NativeBluetooth, NotificationStream};
 use crate::native_hid::{NativeHid, NativeHidEvent};
 use crate::native_notification::DesktopNotifier;
 use crate::native_state::{
@@ -67,6 +67,7 @@ pub struct CompanionActor {
     commands: mpsc::Receiver<ActorCommand>,
     client: ManagementClient,
     session: ClientSessionTracker,
+    bluetooth: BluetoothManager,
     connection: Option<Connection>,
     notifications: Option<NotificationStream>,
     hid_events: Option<mpsc::UnboundedReceiver<NativeHidEvent>>,
@@ -120,6 +121,7 @@ impl CompanionActor {
             commands,
             client: ManagementClient::new(0),
             session: ClientSessionTracker::new(None),
+            bluetooth: BluetoothManager::default(),
             connection: None,
             notifications: None,
             hid_events: None,
@@ -285,7 +287,7 @@ impl CompanionActor {
     }
 
     async fn connect_bluetooth(&mut self) -> Result<(), String> {
-        let mut connection = NativeBluetooth::connect().await?;
+        let mut connection = NativeBluetooth::connect(&self.bluetooth).await?;
         self.notifications = connection.notifications.take();
         self.connection = Some(Connection::Bluetooth(connection));
         self.reconnect_requested = false;
@@ -381,7 +383,9 @@ impl CompanionActor {
         {
             self.identity_probe_due =
                 tokio::time::Instant::now() + core::time::Duration::from_secs(30);
-            self.ble_identity_probe = Some(tokio::spawn(NativeBluetooth::probe_local_host()));
+            self.ble_identity_probe = Some(tokio::spawn(NativeBluetooth::probe_local_host(
+                self.bluetooth.clone(),
+            )));
         }
     }
 
