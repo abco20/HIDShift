@@ -179,7 +179,7 @@ mod tests {
     #[test]
     fn converts_boot_report_bytes_to_internal_press_event() {
         let previous = BootKeyboardReport::empty();
-        let current = BootKeyboardReport::from_bytes([0, 0, 0x04, 0, 0, 0, 0, 0]);
+        let current = BootKeyboardReport::from_bytes([0, 0, 0x69, 0, 0, 0, 0, 0]);
         let mut events = BootKeyboardEvents::new();
 
         current.diff_into(&previous, &mut events).unwrap();
@@ -187,7 +187,7 @@ mod tests {
         assert_eq!(
             events.iter().collect::<Vec<_>>(),
             vec![InputEvent::Keyboard(KeyboardEvent::Press(
-                KeyCode::HidUsage(0x04)
+                KeyCode::HidUsage(0x69)
             ))]
         );
     }

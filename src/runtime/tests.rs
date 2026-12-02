@@ -2722,8 +2722,8 @@ fn button_intent_cycles_linked_wired_and_ble_routes_as_one_computer() {
     }
 }
 
-fn attach_input_profile(
-    runtime: &mut BridgeRuntime<2, 2>,
+fn attach_input_profile<const HOSTS: usize, const INTERFACES: usize>(
+    runtime: &mut BridgeRuntime<HOSTS, INTERFACES>,
     device_id: DeviceId,
     interface_id: InterfaceId,
     instance_hash: u64,
@@ -3390,6 +3390,189 @@ fn destination_platform_metadata_does_not_interrupt_current_input() {
             .iter()
             .any(|command| matches!(command, RuntimeCommand::PersistStorage { .. }))
     );
+}
+
+#[test]
+fn f14_shortcut_cycles_ready_targets_from_a_composite_usb_device() {
+    for (linked, targets) in [
+        (
+            None,
+            &[
+                OutputTarget::Ble(HostId(1)),
+                OutputTarget::Ble(HostId(2)),
+                OutputTarget::Wired,
+            ][..],
+        ),
+        (
+            Some(HostId(1)),
+            &[OutputTarget::Ble(HostId(2)), OutputTarget::Wired][..],
+        ),
+    ] {
+        exercise_usb_f14_shortcut(linked, targets, false);
+    }
+}
+
+#[test]
+fn f14_shortcut_works_on_the_first_press_after_a_destination_mapping_change() {
+    exercise_usb_f14_shortcut(None, &[OutputTarget::Ble(HostId(1))], true);
+}
+
+fn exercise_usb_f14_shortcut(
+    linked: Option<HostId>,
+    targets: &[OutputTarget],
+    change_mapping: bool,
+) {
+    use crate::usb_hid::{frame::decode_standard_input_frame, test_fixtures};
+
+    let mut runtime = DefaultBridgeRuntime::new(0);
+    let device_id = DeviceId(2);
+    let interface_id = InterfaceId(2);
+    attach_input_profile(&mut runtime, device_id, InterfaceId(1), 9, 0x04);
+    let profile = attach_input_profile(&mut runtime, device_id, interface_id, 9, 0x02);
+    attach_input_profile(&mut runtime, device_id, InterfaceId(3), 9, 0x08);
+    attach_input_profile(&mut runtime, DeviceId(3), InterfaceId(4), 10, 0x02);
+    let mut owner = crate::DefaultRuntimeOwner::from_runtime(runtime);
+    let wired_ready = || {
+        RuntimeInput::DeviceUsbState(crate::interchip::UsbState {
+            attached: true,
+            configured: true,
+            fallback_active: true,
+            healthy: true,
+            active_profile_hash: 0,
+            error_code: 0,
+        })
+    };
+    owner.process_input(wired_ready()).unwrap();
+    for host_id in [HostId(1), HostId(2)] {
+        for event in [
+            BridgeEvent::HostConnected { host_id },
+            BridgeEvent::HostSecurityChanged {
+                host_id,
+                encrypted: true,
+                bonded: true,
+                bond: None,
+            },
+            BridgeEvent::CccdChanged {
+                host_id,
+                report: ReportKind::Keyboard,
+                enabled: true,
+            },
+        ] {
+            owner
+                .process_input(RuntimeInput::BridgeEvent(event))
+                .unwrap();
+        }
+    }
+    owner
+        .process_input(management_request(
+            ManagementCommand::SetWiredHostLink { ble_host: linked },
+            1,
+        ))
+        .unwrap();
+    owner
+        .process_input(management_request(
+            ManagementCommand::SetSetting {
+                id: SettingId::TargetSwitchShortcut,
+                target: SettingTarget::Input(profile),
+                value: 0x69,
+            },
+            2,
+        ))
+        .unwrap();
+    assert_eq!(
+        management_response(owner.commands()).result,
+        ManagementResult::Ok
+    );
+    let descriptor = test_fixtures::composite_report_id_descriptor();
+    let report = |device_id, interface_id, key| {
+        let bytes = test_fixtures::keyboard_report(0, key, 0);
+        let standard =
+            decode_standard_input_frame::<8, 8>(device_id, interface_id, &descriptor, &bytes)
+                .unwrap();
+        RealtimeInput::RawEndpoint {
+            device_id,
+            interface_id,
+            report_id: Some(crate::ReportId(1)),
+            report: crate::interchip::RawEndpointReport::new(0x81, 1, &bytes).unwrap(),
+            standard: Some(standard),
+        }
+    };
+    owner
+        .process_realtime(report(DeviceId(3), InterfaceId(4), 0x69))
+        .unwrap();
+    assert_eq!(
+        owner.runtime().bridge.state().output_target.selected,
+        OutputTarget::Wired
+    );
+    owner
+        .process_realtime(report(DeviceId(3), InterfaceId(4), 0))
+        .unwrap();
+    if change_mapping {
+        owner
+            .process_input(management_request(
+                ManagementCommand::SetSetting {
+                    id: SettingId::DestinationKeyboardLayout,
+                    target: SettingTarget::Destination(OutputTarget::Wired),
+                    value: crate::key_mapping::HostKeyboardLayout::Us as i32,
+                },
+                3,
+            ))
+            .unwrap();
+    }
+
+    let input = |key| report(device_id, interface_id, key);
+    let mut previous = OutputTarget::Wired;
+    for &target in targets {
+        assert_eq!(
+            owner.runtime().bridge.state().output_target.active,
+            Some(previous)
+        );
+        owner.process_realtime(input(0x69)).unwrap();
+        assert_eq!(
+            owner.runtime().bridge.state().output_target.selected,
+            target
+        );
+        let queues = owner.queues();
+        match previous {
+            OutputTarget::Wired => assert!(queues.device.iter().any(|command| matches!(
+                command,
+                DeviceTaskCommand::StandardReport { reason: NotifyReason::TargetSwitchRelease, .. }
+            ))),
+            OutputTarget::Ble(host_id) => assert!(queues.ble.iter().any(|command| matches!(
+                command,
+                BleTaskCommand::Notify { host_id: old_host, reason: NotifyReason::TargetSwitchRelease, .. }
+                if *old_host == host_id
+            ))),
+        }
+        assert!(queues.ble.iter().all(|command| !matches!(
+            command,
+            BleTaskCommand::Notify { report: BleHidReport::Keyboard(report), .. }
+            if *report != BleKeyboard6KroReport::release()
+        )));
+        assert!(!queues.status.is_empty());
+        assert!(owner.pending_storage_snapshot().unwrap().is_some());
+        owner.process_input(wired_ready()).unwrap();
+        if change_mapping {
+            owner
+                .process_input(management_request(
+                    ManagementCommand::SetSetting {
+                        id: SettingId::DestinationKeyboardLayout,
+                        target: SettingTarget::Destination(OutputTarget::Wired),
+                        value: crate::key_mapping::HostKeyboardLayout::Passthrough as i32,
+                    },
+                    4,
+                ))
+                .unwrap();
+        }
+        owner.process_realtime(input(0x69)).unwrap();
+        assert_eq!(
+            owner.runtime().bridge.state().output_target.active,
+            Some(target)
+        );
+        assert!(owner.pending_storage_snapshot().unwrap().is_none());
+        owner.process_realtime(input(0)).unwrap();
+        previous = target;
+    }
 }
 
 #[test]

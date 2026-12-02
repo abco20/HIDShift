@@ -9,7 +9,7 @@ use crate::input::{
 };
 use crate::input_profile::InputDynamicState;
 use crate::interchip::RawEndpointReport;
-use crate::key_mapping::DestinationMappingSettings;
+use crate::key_mapping::{DestinationMappingSettings, transform_for_destination};
 use crate::output_target::OutputTarget;
 use crate::reports::{
     ConsumerReport, KEYBOARD_6KRO_KEY_CAPACITY, Keyboard6KroReport, MouseReport, ReportKind,
@@ -255,13 +255,19 @@ impl DataPlane {
             let mut state = self.transforms[slot];
             state.device = Some(frame.device_id);
             if state.suppress_keyboard
+                && let Some(keyboard) = &frame.keyboard
+            {
+                state.suppress_keyboard =
+                    !keyboard.modifiers.is_empty() || !keyboard.keys_down().is_empty();
+            }
+            // Observe the physical chord before suppressing reports for the destination.
+            shortcut_triggered = state
+                .dynamic
+                .capture_target_switch_shortcut(settings, &mut frame);
+            if state.suppress_keyboard
                 && let Some(keyboard) = &mut frame.keyboard
             {
-                if keyboard.modifiers.is_empty() && keyboard.keys_down().is_empty() {
-                    state.suppress_keyboard = false;
-                } else {
-                    *keyboard = KeyboardFrame::new(ModifierState::empty());
-                }
+                *keyboard = KeyboardFrame::new(ModifierState::empty());
             }
             if state.suppress_consumer
                 && let Some(consumer) = &mut frame.consumer
@@ -272,9 +278,10 @@ impl DataPlane {
                     consumer.active = None;
                 }
             }
-            shortcut_triggered = state
-                .dynamic
-                .apply_input(settings, &mut frame, &self.destination);
+            state.dynamic.transform(settings, &mut frame);
+            if frame.keyboard.is_some() || frame.consumer.is_some() {
+                transform_for_destination(settings, &self.destination, &mut frame);
+            }
             transforms = Some((slot, state));
         }
 

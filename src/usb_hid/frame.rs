@@ -224,6 +224,56 @@ mod tests {
     }
 
     #[test]
+    fn decodes_f14_from_a_numbered_nkro_report() {
+        let mut descriptor = HidReportDescriptor::<2>::new(true);
+        descriptor
+            .push(ReportField {
+                report_id: 1,
+                usage_page: USAGE_PAGE_KEYBOARD,
+                usage_min: 0x04,
+                usage_max: 0x73,
+                bit_offset: 0,
+                bit_size: 1,
+                count: 112,
+                flags: FIELD_FLAG_VARIABLE,
+                logical_min: 0,
+                logical_max: 1,
+            })
+            .unwrap();
+        descriptor
+            .push(ReportField {
+                report_id: 2,
+                usage_page: USAGE_PAGE_BUTTON,
+                usage_min: 1,
+                usage_max: 1,
+                bit_offset: 0,
+                bit_size: 1,
+                count: 1,
+                flags: FIELD_FLAG_VARIABLE,
+                logical_min: 0,
+                logical_max: 1,
+            })
+            .unwrap();
+
+        let mut report = [0; 15];
+        report[0] = 1;
+        let f14_bit = 0x69 - 0x04;
+        report[1 + f14_bit / 8] = 1 << (f14_bit % 8);
+        let frame =
+            decode_standard_input_frame::<2, 8>(DEVICE, INTERFACE, &descriptor, &report).unwrap();
+        assert_eq!(frame.keyboard.unwrap().keys_down(), &[KeyUsage(0x69)]);
+
+        let mouse =
+            decode_standard_input_frame::<2, 8>(DEVICE, INTERFACE, &descriptor, &[2, 1]).unwrap();
+        assert!(mouse.keyboard.is_none());
+
+        report[1 + f14_bit / 8] = 0;
+        let frame =
+            decode_standard_input_frame::<2, 8>(DEVICE, INTERFACE, &descriptor, &report).unwrap();
+        assert!(frame.keyboard.unwrap().keys_down().is_empty());
+    }
+
+    #[test]
     fn decodes_usb_report_and_drives_bridge_keyboard_notification() {
         let descriptor = keyboard_descriptor();
 

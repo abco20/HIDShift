@@ -190,43 +190,17 @@ impl<const N: usize> HidReportDescriptor<N> {
 
     pub fn report_domains(&self, report_id: u8) -> HidReportDomains {
         let mut domains = HidReportDomains::empty();
-
-        for field in self.fields() {
-            if field.report_id != report_id || field.is_constant() {
-                continue;
-            }
-
-            match field.usage_page {
-                USAGE_PAGE_KEYBOARD => domains.keyboard = true,
-                USAGE_PAGE_BUTTON => domains.mouse = true,
-                USAGE_PAGE_GENERIC_DESKTOP
-                    if field.index_of_usage(USAGE_X).is_some()
-                        || field.index_of_usage(USAGE_Y).is_some()
-                        || field.index_of_usage(USAGE_WHEEL).is_some() =>
-                {
-                    domains.mouse = true;
-                }
-                USAGE_PAGE_GENERIC_DESKTOP => {}
-                USAGE_PAGE_CONSUMER => {
-                    if field.is_variable()
-                        && field.usage_min == USAGE_AC_PAN
-                        && field.usage_max == USAGE_AC_PAN
-                        && field.count == 1
-                    {
-                        domains.mouse = true;
-                    }
-                    if field.usage_min != USAGE_AC_PAN
-                        || field.usage_max != USAGE_AC_PAN
-                        || field.count > 1
-                        || !field.is_variable()
-                    {
-                        domains.consumer = true;
-                    }
-                }
-                _ => {}
-            }
+        for field in self.fields().filter(|field| field.report_id == report_id) {
+            domains.include(field);
         }
+        domains
+    }
 
+    pub(crate) fn input_domains(&self) -> HidReportDomains {
+        let mut domains = HidReportDomains::empty();
+        for field in self.fields() {
+            domains.include(field);
+        }
         domains
     }
 
@@ -357,6 +331,36 @@ impl HidReportDomains {
             keyboard: false,
             mouse: false,
             consumer: false,
+        }
+    }
+
+    #[inline]
+    fn include(&mut self, field: ReportField) {
+        if field.is_constant() {
+            return;
+        }
+        match field.usage_page {
+            USAGE_PAGE_KEYBOARD => self.keyboard = true,
+            USAGE_PAGE_BUTTON => self.mouse = true,
+            USAGE_PAGE_GENERIC_DESKTOP
+                if field.index_of_usage(USAGE_X).is_some()
+                    || field.index_of_usage(USAGE_Y).is_some()
+                    || field.index_of_usage(USAGE_WHEEL).is_some() =>
+            {
+                self.mouse = true;
+            }
+            USAGE_PAGE_CONSUMER => {
+                if field.is_variable()
+                    && field.usage_min == USAGE_AC_PAN
+                    && field.usage_max == USAGE_AC_PAN
+                    && field.count == 1
+                {
+                    self.mouse = true;
+                } else {
+                    self.consumer = true;
+                }
+            }
+            _ => {}
         }
     }
 }

@@ -29,7 +29,6 @@
 *(.text.*esp_rtos*handle_interrupt* .literal.*esp_rtos*handle_interrupt*)
 *(.text.*__pender* .literal.*__pender*)
 
-*(.text.*input_profile*apply_input* .literal.*input_profile*apply_input*)
 *(.text.*input_profile*transform* .literal.*input_profile*transform*)
 *(.text.*key_mapping*transform_for_destination* .literal.*key_mapping*transform_for_destination*)
 *(.text.*WiredInput*try_send* .literal.*WiredInput*try_send*)

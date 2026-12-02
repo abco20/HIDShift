@@ -25,7 +25,9 @@ use hidshift::input::KeyboardLedState;
 use hidshift::runtime::RuntimeDiagnosticsEvent;
 use hidshift::runtime::message::ControlMessage;
 use hidshift::storage::FixedName;
-use hidshift::usb_hid::host_interface::find_hid_interfaces;
+use hidshift::usb_hid::host_interface::{
+    HidInterfaceInfo, find_hid_interfaces, select_hid_reader_slot,
+};
 use hidshift::usb_hid::host_runtime::UsbHidInterfaceRuntimeSession;
 use hidshift::usb_hid::topology::{DefaultUsbTopologyManager, UsbDeviceRoute};
 
@@ -251,13 +253,21 @@ where
     }
 
     for hid_info in hid_interfaces.iter().copied() {
-        let Some(slot_index) = active_slots.iter().position(Option::is_none) else {
+        let select_slot = |standard_input| {
+            let slots = active_slots
+                .iter()
+                .map(|slot| slot.as_ref().map(|slot| slot.standard_input));
+            select_hid_reader_slot(slots, standard_input)
+        };
+        let Some(provisional_slot) = select_slot(true) else {
             log::warn!(
-                "firmware: skipping USB HID interface={} to preserve host control channel",
+                "firmware: skipping USB HID device={} interface={} to reserve a control channel",
+                device_id.0,
                 hid_info.interface_number
             );
             continue;
         };
+        let replacing_raw = active_slots[provisional_slot].is_some();
         let interface_id = match topology.register_interface(device_id, hid_info.interface_number) {
             Ok(interface_id) => interface_id,
             Err(error) => {
@@ -272,6 +282,10 @@ where
             Ok(control) => control,
             Err(error) => {
                 log::warn!("firmware: usb hid control unsupported: {:?}", error);
+                if replacing_raw {
+                    let _ = topology.remove_interface(interface_id);
+                    continue;
+                }
                 return Err(());
             }
         };
@@ -307,73 +321,60 @@ where
             }
         }
 
-        let mut report_descriptor_buf = [0u8; REPORT_DESCRIPTOR_BUF_LEN];
-        let session = match fetch_report_descriptor_with_retries(
-            &mut control,
-            &mut report_descriptor_buf,
-            interface_id,
-        )
-        .await
-        {
-            Ok(len) => {
-                let report_descriptor =
-                    ReportDescriptor::<MAX_REPORT_FIELDS>::parse(&report_descriptor_buf[..len]);
-                let descriptor = match to_core_descriptor(&report_descriptor) {
-                    Ok(descriptor) => descriptor,
-                    Err(error) => {
-                        log::warn!(
-                            "firmware: usb descriptor capacity exceeded interface={} err={:?}",
-                            interface_id.0,
-                            error
-                        );
-                        return Err(());
-                    }
-                };
-                let source = match hidshift::UsbHidInterfaceSnapshot::new(
-                    device_id,
-                    interface_id,
-                    hid_info.interface_number,
-                    0,
-                    hid_info.interface_subclass,
-                    hid_info.interface_protocol,
-                    &report_descriptor_buf[..len],
-                ) {
-                    Ok(source) => source,
-                    Err(error) => {
-                        log::warn!(
-                            "firmware: usb source snapshot rejected interface={} err={:?}",
-                            interface_id.0,
-                            error
-                        );
-                        return Err(());
-                    }
-                };
-                match UsbHidInterfaceRuntimeSession::<MAX_REPORT_FIELDS, MAX_REPORT_EVENTS>::from_source_snapshot(
-                    source,
-                    descriptor,
-                    hid_info.boot_keyboard_led_fallback_allowed(),
-                ) {
-                    Ok(session) => session,
-                    Err(error) => {
-                        log::warn!(
-                            "firmware: usb descriptor unsupported interface={} err={:?}",
-                            interface_id.0,
-                            error
-                        );
-                        return Err(());
-                    }
-                }
+        let session = read_hid_session(&mut control, hid_info, device_id, interface_id).await;
+        drop(control);
+        let session = match session {
+            Ok(session) => session,
+            Err(()) if replacing_raw => {
+                let _ = topology.remove_interface(interface_id);
+                continue;
             }
+            Err(()) => return Err(()),
+        };
+        let device_kind_flags = session.device_kind_flags();
+        let standard_input = device_kind_flags != 0;
+        let Some(slot_index) = select_slot(standard_input) else {
+            log::debug!(
+                "firmware: skipping raw-only USB device={} interface={} to reserve a control channel",
+                device_id.0,
+                hid_info.interface_number
+            );
+            let _ = topology.remove_interface(interface_id);
+            continue;
+        };
+
+        // The descriptor control pipe has been released. Use that channel
+        // briefly so an allocation failure leaves the previous reader active.
+        let reader = match UsbHidReader::new(bus_handle, hid_info, enum_info) {
+            Ok(reader) => reader,
             Err(error) => {
                 log::warn!(
-                    "firmware: usb report descriptor read failed interface={} err={:?}",
-                    interface_id.0,
+                    "firmware: skipping USB HID device={} interface={} reader unavailable: {:?}",
+                    device_id.0,
+                    hid_info.interface_number,
                     error
                 );
-                return Err(());
+                let _ = topology.remove_interface(interface_id);
+                continue;
             }
         };
-        drop(control);
+
+        if let Some(previous) = &active_slots[slot_index] {
+            let previous_interface = previous.interface_id;
+            if let Some(index) = pending_readers
+                .iter()
+                .position(|(_, _, _, interface)| *interface == previous_interface)
+            {
+                pending_readers.remove(index);
+            }
+            log::info!(
+                "firmware: reclaiming raw-only USB interface={} for device={} interface={}",
+                previous_interface.0,
+                device_id.0,
+                interface_id.0
+            );
+            remove_interface_and_notify(sender, topology, active_slots, previous_interface).await;
+        }
 
         let led_output = if let Some(report) = session.led_output() {
             match report.build(KeyboardLedState::empty()) {
@@ -418,29 +419,16 @@ where
             false
         };
 
-        let reader = match UsbHidReader::new(bus_handle, hid_info, enum_info) {
-            Ok(reader) => reader,
-            Err(HidError::NoPipe) => {
-                log::warn!(
-                    "firmware: skipping USB HID interface={} because no host channel is available",
-                    hid_info.interface_number
-                );
-                let _ = topology.remove_interface(interface_id);
-                continue;
-            }
-            Err(error) => {
-                log::warn!("firmware: usb hid reader unsupported: {:?}", error);
-                return Err(());
-            }
-        };
         log::info!(
-            "firmware: usb runtime session ready device={} interface={} fields={} report_ids={} interval_ms={} out_ep=0x{:02x}",
+            "firmware: usb runtime session ready device={} interface={} number={} fields={} report_ids={} interval_ms={} out_ep=0x{:02x} flags=0x{:02x}",
             session.device_id().0,
             session.interface_id().0,
+            hid_info.interface_number,
             session.descriptor().len(),
             session.descriptor().has_report_ids,
             hid_info.interrupt_in_interval_ms,
-            hid_info.interrupt_out_ep
+            hid_info.interrupt_out_ep,
+            device_kind_flags
         );
         sender
             .send(ControlMessage::UsbHidInterfaceConnected {
@@ -456,11 +444,12 @@ where
                 product_id: enum_info.device_desc.product_id,
                 instance_hash: identity.instance_hash,
                 name: product_name,
-                flags: session.device_kind_flags(),
+                flags: device_kind_flags,
             })
             .await;
         active_slots[slot_index] = Some(ActiveUsbInterfaceSlot {
             interface_id,
+            standard_input,
             led_output,
             hid_info,
             enum_info: *enum_info,
@@ -527,6 +516,62 @@ where
     }
 
     Ok(())
+}
+
+async fn read_hid_session<'d>(
+    control: &mut UsbHidControl<'d, FirmwareBusHandle<'d>>,
+    hid_info: HidInterfaceInfo,
+    device_id: DeviceId,
+    interface_id: InterfaceId,
+) -> Result<UsbHidInterfaceRuntimeSession<MAX_REPORT_FIELDS, MAX_REPORT_EVENTS>, ()> {
+    let mut report_descriptor_buf = [0u8; REPORT_DESCRIPTOR_BUF_LEN];
+    let len =
+        fetch_report_descriptor_with_retries(control, &mut report_descriptor_buf, interface_id)
+            .await
+            .map_err(|error| {
+                log::warn!(
+                    "firmware: usb report descriptor read failed interface={} err={:?}",
+                    interface_id.0,
+                    error
+                );
+            })?;
+    let bytes = &report_descriptor_buf[..len];
+    let parsed = ReportDescriptor::<MAX_REPORT_FIELDS>::parse(bytes);
+    let descriptor = to_core_descriptor(&parsed).map_err(|error| {
+        log::warn!(
+            "firmware: usb descriptor capacity exceeded interface={} err={:?}",
+            interface_id.0,
+            error
+        );
+    })?;
+    let source = hidshift::UsbHidInterfaceSnapshot::new(
+        device_id,
+        interface_id,
+        hid_info.interface_number,
+        0,
+        hid_info.interface_subclass,
+        hid_info.interface_protocol,
+        bytes,
+    )
+    .map_err(|error| {
+        log::warn!(
+            "firmware: usb source snapshot rejected interface={} err={:?}",
+            interface_id.0,
+            error
+        );
+    })?;
+    UsbHidInterfaceRuntimeSession::from_source_snapshot(
+        source,
+        descriptor,
+        hid_info.boot_keyboard_led_fallback_allowed(),
+    )
+    .map_err(|error| {
+        log::warn!(
+            "firmware: usb descriptor unsupported interface={} err={:?}",
+            interface_id.0,
+            error
+        );
+    })
 }
 
 async fn fetch_report_descriptor_with_retries<'d>(
@@ -625,6 +670,11 @@ async fn remove_interface_and_notify<'d>(
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
     interface_id: InterfaceId,
 ) {
+    let mirror_source = active_slots
+        .iter()
+        .flatten()
+        .find(|slot| slot.interface_id == interface_id && slot.mirror_session.is_some())
+        .map(|slot| slot.session.device_id());
     if let Err(error) = topology.remove_interface(interface_id) {
         log::warn!(
             "firmware: usb topology interface remove failed interface={} err={:?}",
@@ -638,6 +688,19 @@ async fn remove_interface_and_notify<'d>(
     {
         sender
             .send(ControlMessage::UsbHidInterfaceDisconnected { interface_id })
+            .await;
+    }
+    if let Some(device_id) = mirror_source {
+        // Exact mirroring requires a reader for every interrupt IN interface.
+        for slot in active_slots
+            .iter_mut()
+            .flatten()
+            .filter(|slot| slot.session.device_id() == device_id)
+        {
+            slot.mirror_session = None;
+        }
+        sender
+            .send(ControlMessage::MirrorSourceDisconnected { device_id })
             .await;
     }
 }

@@ -66,6 +66,7 @@ type FirmwareBusHandle<'d> = embassy_usb_host::BusHandle<'d, OtgHostAllocator<'d
 
 struct ActiveUsbInterfaceSlot<'d> {
     interface_id: InterfaceId,
+    standard_input: bool,
     led_output: bool,
     hid_info: HidInterfaceInfo,
     enum_info: embassy_usb_host::handler::EnumerationInfo,
@@ -75,7 +76,7 @@ struct ActiveUsbInterfaceSlot<'d> {
     mirror_session: Option<u32>,
 }
 
-// The USB task polls several nested futures while retaining up to eight HID
+// The USB task polls several nested futures while retaining multiple HID
 // sessions. Keep its long-lived state out of the executor's thread stack; the
 // ESP32-S3 USB host path otherwise needs more stack than the shared executor
 // task has available during its first poll.

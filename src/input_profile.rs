@@ -1,7 +1,6 @@
 use heapless::Vec;
 
 use crate::input::{KeyboardFrame, StandardInputFrame};
-use crate::key_mapping::{DestinationMappingSettings, transform_for_destination};
 use crate::settings::InputSettings;
 
 pub const INPUT_PROFILE_CAPACITY: usize = 8;
@@ -140,20 +139,6 @@ impl InputDynamicState {
         shortcut_armed: true,
     };
 
-    pub(crate) fn apply_input(
-        &mut self,
-        settings: &InputSettings,
-        frame: &mut StandardInputFrame,
-        destination: &DestinationMappingSettings,
-    ) -> bool {
-        let shortcut = self.capture_target_switch_shortcut(settings, frame);
-        self.transform(settings, frame);
-        if frame.keyboard.is_some() || frame.consumer.is_some() {
-            transform_for_destination(settings, destination, frame);
-        }
-        shortcut
-    }
-
     /// Applies stateful device-owned pointer transforms before input aggregation.
     pub fn transform(&mut self, settings: &InputSettings, frame: &mut StandardInputFrame) {
         if let Some(mouse) = frame.mouse.as_mut() {
@@ -219,21 +204,6 @@ impl InputDynamicState {
             *keyboard = filtered;
         }
         triggered
-    }
-
-    pub fn target_switch_shortcut_would_trigger(
-        &self,
-        settings: &InputSettings,
-        frame: &StandardInputFrame,
-    ) -> bool {
-        let shortcut = settings.target_switch_shortcut;
-        let Some(keyboard) = frame.keyboard.as_ref() else {
-            return false;
-        };
-        self.shortcut_armed
-            && shortcut.is_enabled()
-            && keyboard.modifiers == shortcut.modifiers
-            && keyboard.keys_down() == [shortcut.key]
     }
 }
 

@@ -217,6 +217,9 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 let _ = devices.push(interface.device_id);
             }
         }
+        self.bridge
+            .data_plane_mut()
+            .reset_device_transforms(&devices);
         self.reset_input_devices::<COMMANDS, ACTIONS>(&devices, commands)
     }
 
@@ -238,9 +241,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         devices: &[DeviceId],
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
-        self.bridge
-            .data_plane_mut()
-            .reset_device_transforms(devices);
         let mut actions = heapless::Vec::<BridgeAction, ACTIONS>::new();
         self.bridge.reset_input_devices(devices, &mut actions)?;
         for action in actions {
