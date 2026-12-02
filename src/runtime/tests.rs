@@ -3430,7 +3430,7 @@ fn exercise_usb_f14_shortcut(
     attach_input_profile(&mut runtime, device_id, InterfaceId(1), 9, 0x04);
     let profile = attach_input_profile(&mut runtime, device_id, interface_id, 9, 0x02);
     attach_input_profile(&mut runtime, device_id, InterfaceId(3), 9, 0x08);
-    attach_input_profile(&mut runtime, DeviceId(3), InterfaceId(4), 10, 0x02);
+    let other_profile = attach_input_profile(&mut runtime, DeviceId(3), InterfaceId(4), 10, 0x02);
     let mut owner = crate::DefaultRuntimeOwner::from_runtime(runtime);
     let wired_ready = || {
         RuntimeInput::DeviceUsbState(crate::interchip::UsbState {
@@ -3469,22 +3469,18 @@ fn exercise_usb_f14_shortcut(
             1,
         ))
         .unwrap();
-    owner
-        .process_input(management_request(
+    let set_f14 = |profile, request_id| {
+        management_request(
             ManagementCommand::SetSetting {
                 id: SettingId::TargetSwitchShortcut,
                 target: SettingTarget::Input(profile),
                 value: 0x69,
             },
-            2,
-        ))
-        .unwrap();
-    assert_eq!(
-        management_response(owner.commands()).result,
-        ManagementResult::Ok
-    );
+            request_id,
+        )
+    };
     let descriptor = test_fixtures::composite_report_id_descriptor();
-    let report = |device_id, interface_id, key| {
+    let input = |key| {
         let bytes = test_fixtures::keyboard_report(0, key, 0);
         let standard =
             decode_standard_input_frame::<8, 8>(device_id, interface_id, &descriptor, &bytes)
@@ -3497,16 +3493,22 @@ fn exercise_usb_f14_shortcut(
             standard: Some(standard),
         }
     };
-    owner
-        .process_realtime(report(DeviceId(3), InterfaceId(4), 0x69))
-        .unwrap();
+    owner.process_input(set_f14(other_profile, 2)).unwrap();
+    assert_eq!(
+        management_response(owner.commands()).result,
+        ManagementResult::Ok
+    );
+    owner.process_realtime(input(0x69)).unwrap();
     assert_eq!(
         owner.runtime().bridge.state().output_target.selected,
         OutputTarget::Wired
     );
-    owner
-        .process_realtime(report(DeviceId(3), InterfaceId(4), 0))
-        .unwrap();
+    owner.process_realtime(input(0)).unwrap();
+    owner.process_input(set_f14(profile, 3)).unwrap();
+    assert_eq!(
+        management_response(owner.commands()).result,
+        ManagementResult::Ok
+    );
     if change_mapping {
         owner
             .process_input(management_request(
@@ -3515,12 +3517,11 @@ fn exercise_usb_f14_shortcut(
                     target: SettingTarget::Destination(OutputTarget::Wired),
                     value: crate::key_mapping::HostKeyboardLayout::Us as i32,
                 },
-                3,
+                4,
             ))
             .unwrap();
     }
 
-    let input = |key| report(device_id, interface_id, key);
     let mut previous = OutputTarget::Wired;
     for &target in targets {
         assert_eq!(
@@ -3560,7 +3561,7 @@ fn exercise_usb_f14_shortcut(
                         target: SettingTarget::Destination(OutputTarget::Wired),
                         value: crate::key_mapping::HostKeyboardLayout::Passthrough as i32,
                     },
-                    4,
+                    5,
                 ))
                 .unwrap();
         }

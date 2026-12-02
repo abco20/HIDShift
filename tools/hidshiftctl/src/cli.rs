@@ -257,7 +257,8 @@ enum SettingsArgs {
     /// 設定値を表示
     Get {
         key: String,
-        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
+        /// `input list` の profile 番号
+        #[arg(long, value_name = "PROFILE_ID", value_parser = clap::value_parser!(u8).range(1..=8))]
         input: Option<u8>,
         #[arg(long, conflicts_with = "input", value_name = "wired|1..4")]
         destination: Option<String>,
@@ -266,7 +267,8 @@ enum SettingsArgs {
     Set {
         key: String,
         value: String,
-        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
+        /// `input list` の profile 番号
+        #[arg(long, value_name = "PROFILE_ID", value_parser = clap::value_parser!(u8).range(1..=8))]
         input: Option<u8>,
         #[arg(long, conflicts_with = "input", value_name = "wired|1..4")]
         destination: Option<String>,

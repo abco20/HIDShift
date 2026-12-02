@@ -3,8 +3,8 @@ use std::io::{self, Write};
 
 use hidshift::{
     HostId, ManagementCommand, ManagementHostStatus, ManagementOutputTarget, ManagementResponse,
-    ManagementResponsePayload, ManagementResult, ManagementSetting, MirrorCandidateId,
-    SettingScope, SettingTarget, setting_by_key,
+    ManagementResponsePayload, ManagementResult, ManagementSetting, ManagementUsbDevice,
+    MirrorCandidateId, SettingScope, SettingTarget, setting_by_key,
 };
 
 use crate::settings::{choice_cli_name, list_settings, unknown_setting_message};
@@ -257,35 +257,37 @@ pub(super) async fn print_devices(
             }
         }
         let device = first.ok_or("USB device response did not include metadata")?;
-        println!(
-            "usb[{}]: {} ({:04x}:{:04x}) device={}{}{}{}",
-            index,
-            if name.is_empty() {
-                "unknown".into()
-            } else {
-                String::from_utf8_lossy(&name).into_owned()
-            },
-            device.vendor_id,
-            device.product_id,
-            device.device_id,
-            if device.flags & 0x02 != 0 {
-                " keyboard"
-            } else {
-                ""
-            },
-            if device.flags & 0x04 != 0 {
-                " mouse"
-            } else {
-                ""
-            },
-            if device.flags & 0x08 != 0 {
-                " consumer"
-            } else {
-                ""
-            },
-        );
+        println!("{}", format_input_device(device, &name));
     }
     Ok(())
+}
+
+fn format_input_device(device: ManagementUsbDevice, name: &[u8]) -> String {
+    let name = String::from_utf8_lossy(if name.is_empty() { b"unknown" } else { name });
+    format!(
+        "usb[{}]: {} ({:04x}:{:04x}) device={} profile={}{}{}{}",
+        device.index,
+        name,
+        device.vendor_id,
+        device.product_id,
+        device.device_id,
+        device.input_profile_id.get(),
+        if device.flags & 0x02 != 0 {
+            " keyboard"
+        } else {
+            ""
+        },
+        if device.flags & 0x04 != 0 {
+            " mouse"
+        } else {
+            ""
+        },
+        if device.flags & 0x08 != 0 {
+            " consumer"
+        } else {
+            ""
+        },
+    )
 }
 
 pub(super) async fn print_mirror_candidates(
@@ -456,6 +458,26 @@ fn display_slot(status: ManagementHostStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_list_identifies_the_settings_profile_for_each_device() {
+        let device = ManagementUsbDevice {
+            index: 0,
+            device_id: 2,
+            flags: 0x0b,
+            vendor_id: 0x0853,
+            product_id: 0x0151,
+            input_profile_id: hidshift::InputProfileId::new(5).unwrap(),
+            name_len: 4,
+            name_offset: 0,
+            name_chunk_len: 4,
+            name_chunk: *b"REAL",
+        };
+        assert_eq!(
+            format_input_device(device, b"REALFORCE 91 JP"),
+            "usb[0]: REALFORCE 91 JP (0853:0151) device=2 profile=5 keyboard consumer"
+        );
+    }
 
     #[test]
     fn broken_stdout_pipe_is_a_normal_cli_termination() {

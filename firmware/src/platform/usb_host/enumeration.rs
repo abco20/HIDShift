@@ -321,7 +321,8 @@ where
             }
         }
 
-        let session = read_hid_session(&mut control, hid_info, device_id, interface_id).await;
+        let session =
+            read_hid_session(&mut control, hid_info, device_id, interface_id, identity).await;
         drop(control);
         let session = match session {
             Ok(session) => session,
@@ -523,6 +524,7 @@ async fn read_hid_session<'d>(
     hid_info: HidInterfaceInfo,
     device_id: DeviceId,
     interface_id: InterfaceId,
+    identity: hidshift::InputIdentity,
 ) -> Result<UsbHidInterfaceRuntimeSession<MAX_REPORT_FIELDS, MAX_REPORT_EVENTS>, ()> {
     let mut report_descriptor_buf = [0u8; REPORT_DESCRIPTOR_BUF_LEN];
     let len =
@@ -537,13 +539,18 @@ async fn read_hid_session<'d>(
             })?;
     let bytes = &report_descriptor_buf[..len];
     let parsed = ReportDescriptor::<MAX_REPORT_FIELDS>::parse(bytes);
-    let descriptor = to_core_descriptor(&parsed).map_err(|error| {
+    let mut descriptor = to_core_descriptor(&parsed).map_err(|error| {
         log::warn!(
             "firmware: usb descriptor capacity exceeded interface={} err={:?}",
             interface_id.0,
             error
         );
     })?;
+    descriptor.apply_input_quirks(
+        identity.vendor_id,
+        identity.product_id,
+        hid_info.interface_number,
+    );
     let source = hidshift::UsbHidInterfaceSnapshot::new(
         device_id,
         interface_id,

@@ -184,6 +184,32 @@ impl<const N: usize> HidReportDescriptor<N> {
         self.fields[..self.len].iter().filter_map(|field| *field)
     }
 
+    /// Corrects known device-specific declarations in the parsed input layout.
+    pub fn apply_input_quirks(&mut self, vendor_id: u16, product_id: u16, interface_number: u8) {
+        if (vendor_id, product_id, interface_number) != (0x0853, 0x0151, 1) {
+            return;
+        }
+
+        // REALFORCE 91 JP describes its keyboard bitmap as an array.
+        const REALFORCE_BITMAP: ReportField = ReportField {
+            report_id: 2,
+            usage_page: USAGE_PAGE_KEYBOARD,
+            usage_min: 0,
+            usage_max: 0xe7,
+            bit_offset: 8,
+            bit_size: 1,
+            count: 0xe8,
+            flags: 0,
+            logical_min: 0,
+            logical_max: 1,
+        };
+        for field in self.fields[..self.len].iter_mut().flatten() {
+            if *field == REALFORCE_BITMAP {
+                field.flags = FIELD_FLAG_VARIABLE;
+            }
+        }
+    }
+
     pub fn report_id_for<'a>(&self, report: &'a [u8]) -> Result<(u8, &'a [u8]), HidReportError> {
         self.matching_payload(report)
     }

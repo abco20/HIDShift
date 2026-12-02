@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use embassy_usb_host::class::hid::ReportDescriptor as EmbassyReportDescriptor;
 use hidreport::{Field, Report, ReportDescriptor};
+use hidshift::usb_hid::frame::decode_standard_input_frame;
 use hidshift::usb_hid::output::{KeyboardLedOutputError, KeyboardLedOutputReport};
 use hidshift::usb_hid::report::HidReportDescriptor;
+use hidshift::{DeviceId, InterfaceId, KeyUsage};
 
 // Keep fixture coverage aligned with the fixed capacities used by production firmware.
 const EMBASSY_FIELDS_MAX: usize = 48;
@@ -70,6 +72,60 @@ impl DescriptorSummary {
     fn has_supported_domain(&self) -> bool {
         self.keyboard || self.mouse || self.consumer
     }
+}
+
+#[test]
+fn realforce_nkro_descriptor_decodes_f14_with_device_quirk() {
+    // Captured from USB interface 1 on a REALFORCE 91 JP (0853:0151).
+    let bytes = [
+        0x05, 0x01, 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75,
+        0x01, 0x95, 0x07, 0x09, 0xcd, 0x09, 0xb7, 0x09, 0xb6, 0x09, 0xb5, 0x09, 0xe2, 0x09, 0xea,
+        0x09, 0xe9, 0x81, 0x02, 0x95, 0x01, 0x75, 0x01, 0x81, 0x01, 0xc0, 0x05, 0x01, 0x09, 0x06,
+        0xa1, 0x01, 0x85, 0x02, 0x05, 0x07, 0x95, 0x01, 0x75, 0x08, 0x81, 0x03, 0x95, 0xe8, 0x75,
+        0x01, 0x15, 0x00, 0x25, 0x01, 0x05, 0x07, 0x19, 0x00, 0x29, 0xe7, 0x81, 0x00, 0xc0, 0x05,
+        0x01, 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x06,
+        0x75, 0x01, 0x0a, 0x23, 0x02, 0x0a, 0x8a, 0x01, 0x0a, 0x92, 0x01, 0x0a, 0x83, 0x01, 0x0a,
+        0x94, 0x01, 0x0a, 0x2a, 0x02, 0x81, 0x02, 0x95, 0x02, 0x75, 0x01, 0x81, 0x01, 0xc0,
+    ];
+    let embassy = EmbassyReportDescriptor::<EMBASSY_FIELDS_MAX>::parse(&bytes);
+    let original = to_core_descriptor::<EMBASSY_FIELDS_MAX, CORE_FIELDS_MAX>(&embassy);
+    let mut descriptor = original;
+    descriptor.apply_input_quirks(0x0853, 0x0151, 0);
+    descriptor.apply_input_quirks(0x0853, 0x0152, 1);
+    assert_eq!(descriptor, original);
+    descriptor.apply_input_quirks(0x0853, 0x0151, 1);
+    assert!(
+        descriptor
+            .fields()
+            .filter(|field| field.report_id != 2)
+            .eq(original.fields().filter(|field| field.report_id != 2))
+    );
+
+    let mut report = [0; 31];
+    report[0] = 2;
+    report[2 + 0x69 / 8] = 1 << (0x69 % 8);
+    let keyboard = decode_standard_input_frame::<CORE_FIELDS_MAX, 8>(
+        DeviceId(2),
+        InterfaceId(2),
+        &descriptor,
+        &report,
+    )
+    .unwrap()
+    .keyboard
+    .unwrap();
+    assert_eq!(keyboard.keys_down(), &[KeyUsage(0x69)]);
+
+    report[2 + 0x69 / 8] = 0;
+    let keyboard = decode_standard_input_frame::<CORE_FIELDS_MAX, 8>(
+        DeviceId(2),
+        InterfaceId(2),
+        &descriptor,
+        &report,
+    )
+    .unwrap()
+    .keyboard
+    .unwrap();
+    assert!(keyboard.keys_down().is_empty());
 }
 
 #[test]
