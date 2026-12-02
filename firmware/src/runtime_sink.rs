@@ -3,8 +3,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::{Channel, Sender, TrySendError};
 use embassy_sync::signal::Signal;
 use hidshift::DefaultRuntimeOwner;
-use hidshift::RUNTIME_HOSTS_MAX;
-use hidshift::mouse_accumulator::MouseReportAccumulator;
+use hidshift::ble::notify_queue::BleInputNotification;
 use hidshift::reports::BleHidReport;
 use hidshift::runtime::{
     BleCommandLane, BleTaskCommand, DeviceTaskCommand, ManagementTaskResponse,
@@ -14,7 +13,7 @@ use hidshift::runtime::{
 };
 use static_cell::{ConstStaticCell, StaticCell};
 
-use crate::notification_queue::{self, Notification};
+use crate::notification_queue;
 use crate::platform::mirror_uart::{
     WiredInput, WiredInputSender, device_link_session, send_in_device_session,
 };
@@ -39,7 +38,6 @@ pub(crate) fn init() -> &'static mut ChannelTaskSink {
         usb: crate::USB_COMMAND_CHANNEL.sender(),
         device: crate::DEVICE_COMMAND_CHANNEL.sender(),
         wired_input: crate::WIRED_INPUT_CHANNEL.sender(),
-        mouse: MouseReportAccumulator::new(),
         pending_usb: PENDING_USB_COMMANDS.take(),
         status_updates_dropped: 0,
     })
@@ -128,36 +126,29 @@ pub(crate) struct ChannelTaskSink {
         DeviceTaskCommand,
         RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY,
     >,
-    mouse: MouseReportAccumulator<RUNTIME_HOSTS_MAX>,
     pending_usb: &'static mut [Option<UsbHostTaskCommand>; RUNTIME_USB_COMMAND_QUEUE_CAPACITY],
     status_updates_dropped: u32,
 }
 
 impl ChannelTaskSink {
     pub(crate) fn metrics(&self, ingress_depth: usize) -> RuntimeTransportMetrics {
+        let (ble_notify_depth, mouse) = notification_queue::metrics();
         RuntimeTransportMetrics {
             runtime_input_depth: ingress_depth,
             ble_control_depth: self.ble_control.len(),
-            ble_notify_depth: notification_queue::len(),
+            ble_notify_depth,
             usb_depth: self.usb.len(),
             storage_depth: usize::from(storage_task::storage_pending()),
             status_depth: REPLIES.len() + usize::from(STATUS.signaled()),
-            mouse: self.mouse.stats(),
+            mouse,
             status_updates_dropped: self.status_updates_dropped,
         }
-    }
-
-    pub(crate) fn discard_ble_input(&mut self, host_id: hidshift::HostId) {
-        notification_queue::invalidate(host_id);
-        self.mouse.discard(host_id);
     }
 
     #[inline(never)]
     pub(crate) async fn dispatch(&mut self, owner: &DefaultRuntimeOwner, trace: InputTrace) {
         let queues = owner.default_queues();
-        self.flush_mouse_accumulator();
         for command in queues.ble.iter().copied() {
-            telemetry::ble_queued(command);
             if let Err(error) = self.send_ble_with_policy(command).await {
                 log::debug!("firmware: BLE queue {:?}", error);
             }
@@ -225,11 +216,6 @@ impl ChannelTaskSink {
         }
     }
 
-    pub(crate) fn flush_pending(&mut self) {
-        self.flush_mouse_accumulator();
-        self.flush_usb_commands();
-    }
-
     async fn send_ble_with_policy(
         &mut self,
         command: BleTaskCommand,
@@ -241,24 +227,19 @@ impl ChannelTaskSink {
         } = command
         {
             if command.lane() == BleCommandLane::Control {
-                self.discard_ble_input(host_id);
+                notification_queue::invalidate(host_id);
+                telemetry::ble_queued();
                 self.ble_control.send(command).await;
                 return Ok(());
             }
-            let notification = Notification::new(host_id, report, reason);
-            if let BleHidReport::Mouse(report) = report {
-                if reason == hidshift::NotifyReason::Input && self.mouse.push(host_id, report) {
-                    self.flush_mouse_accumulator();
-                    return Ok(());
-                }
-                // Preserve button edges behind movement queued with the
-                // previous button state, including movement already in FIFO.
-                self.flush_mouse_accumulator_ordered(host_id).await;
-                let _ = self.mouse.set_buttons(host_id, report.buttons());
-                notification_queue::send(notification).await;
-                return Ok(());
-            }
-            return if command.class() == hidshift::CommandClass::Critical {
+            let notification = BleInputNotification {
+                host_id,
+                report,
+                reason,
+            };
+            return if matches!(report, BleHidReport::Mouse(_))
+                || command.class() == hidshift::CommandClass::Critical
+            {
                 notification_queue::send(notification).await;
                 Ok(())
             } else if notification_queue::try_send(notification) {
@@ -273,37 +254,6 @@ impl ChannelTaskSink {
             let _ = self.ble_control.try_send(command);
         }
         Ok(())
-    }
-
-    async fn flush_mouse_accumulator_ordered(&mut self, host_id: hidshift::HostId) {
-        while let Some(report) = self.mouse.take_next(host_id) {
-            notification_queue::send(Notification::new(
-                host_id,
-                BleHidReport::Mouse(report),
-                hidshift::NotifyReason::Input,
-            ))
-            .await;
-        }
-    }
-
-    fn flush_mouse_accumulator(&mut self) {
-        for host in 1..=RUNTIME_HOSTS_MAX as u8 {
-            if notification_queue::free_capacity() == 0 {
-                break;
-            }
-            let host_id = hidshift::HostId(host);
-            let Some(report) = self.mouse.take_next(host_id) else {
-                continue;
-            };
-            if !notification_queue::try_send(Notification::new(
-                host_id,
-                BleHidReport::Mouse(report),
-                hidshift::NotifyReason::Input,
-            )) {
-                let _ = self.mouse.push(host_id, report);
-                break;
-            }
-        }
     }
 
     async fn send_usb_with_policy(
@@ -328,7 +278,7 @@ impl ChannelTaskSink {
         Ok(())
     }
 
-    fn flush_usb_commands(&mut self) {
+    pub(crate) fn flush_usb_commands(&mut self) {
         for pending in self.pending_usb.iter_mut() {
             if self.usb.free_capacity() == 0 {
                 break;

@@ -4,6 +4,24 @@ use crate::reports::{
 };
 use crate::runtime::BleTaskCommand;
 
+/// Budget for HCI submission, including one negotiated idle window and one
+/// additional event for credit return. Cap it to keep GATT and route releases
+/// responsive if the controller stops making progress.
+pub const fn hid_notify_timeout_ms(interval_us: u32, peripheral_latency: u16) -> u64 {
+    const MIN_TIMEOUT_MS: u64 = 30;
+    const MAX_TIMEOUT_MS: u64 = 180;
+    let credit_wait_ms = interval_us
+        .saturating_mul(peripheral_latency as u32 + 2)
+        .div_ceil(1_000) as u64;
+    if credit_wait_ms < MIN_TIMEOUT_MS {
+        MIN_TIMEOUT_MS
+    } else if credit_wait_ms > MAX_TIMEOUT_MS {
+        MAX_TIMEOUT_MS
+    } else {
+        credit_wait_ms
+    }
+}
+
 pub trait BleNotificationSink {
     type Error;
 
@@ -121,6 +139,15 @@ fn notification_array<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notify_deadline_allows_credit_return_on_a_slower_connection() {
+        assert_eq!(hid_notify_timeout_ms(7_500, 0), 30);
+        assert_eq!(hid_notify_timeout_ms(15_000, 4), 90);
+        assert_eq!(hid_notify_timeout_ms(30_000, 4), 180);
+        assert_eq!(hid_notify_timeout_ms(7_500, 19), 158);
+        assert_eq!(hid_notify_timeout_ms(100_000, 30), 180);
+    }
     use crate::bridge::NotifyReason;
     use crate::ids::HostId;
     use crate::reports::{BleConsumerReport, BleKeyboard6KroReport};

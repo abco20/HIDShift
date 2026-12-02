@@ -1,88 +1,125 @@
-//! Ordered HID notifications with a per-host cutoff at routing boundaries.
-use core::sync::atomic::{AtomicU32, Ordering};
+//! Cross-core handoff of ordered HID reports from the runtime to the BLE task.
+use core::cell::RefCell;
+use core::future::poll_fn;
+use core::task::Poll;
 
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::Channel;
-use hidshift::reports::BleHidReport;
+use embassy_sync::waitqueue::WakerRegistration;
+use hidshift::HostId;
+use hidshift::ble::notify_queue::{
+    BleInputNotification, BleNotificationQueue, MouseAccumulatorStats,
+};
 use hidshift::runtime::{
     BleTaskCommand, RUNTIME_BLE_NOTIFY_COMMAND_QUEUE_CAPACITY, RUNTIME_HOSTS_MAX,
 };
-use hidshift::{HostId, NotifyReason};
 
-static GENERATIONS: [AtomicU32; RUNTIME_HOSTS_MAX] =
-    [const { AtomicU32::new(0) }; RUNTIME_HOSTS_MAX];
-static QUEUE: Channel<
-    CriticalSectionRawMutex,
-    Notification,
-    RUNTIME_BLE_NOTIFY_COMMAND_QUEUE_CAPACITY,
-> = Channel::new();
+use crate::telemetry;
 
-#[derive(Clone, Copy)]
-pub(crate) struct Notification {
-    host_id: HostId,
-    report: BleHidReport,
-    reason: NotifyReason,
-    generation: u32,
+struct State {
+    queue: BleNotificationQueue<RUNTIME_BLE_NOTIFY_COMMAND_QUEUE_CAPACITY>,
+    generations: [u32; RUNTIME_HOSTS_MAX],
+    receiver: WakerRegistration,
+    sender: WakerRegistration,
 }
 
-impl Notification {
-    pub(crate) fn new(host_id: HostId, report: BleHidReport, reason: NotifyReason) -> Self {
-        Self {
-            host_id,
-            report,
-            reason,
-            generation: generation(host_id),
+impl State {
+    fn push(&mut self, notification: BleInputNotification) -> bool {
+        let depth = self.queue.len();
+        if self.queue.push(notification).is_err() {
+            return false;
         }
-    }
-
-    fn current(self) -> Option<BleTaskCommand> {
-        (generation(self.host_id) == self.generation).then_some(BleTaskCommand::Notify {
-            host_id: self.host_id,
-            report: self.report,
-            reason: self.reason,
-        })
+        if self.queue.len() > depth {
+            telemetry::ble_queued();
+        }
+        self.receiver.wake();
+        true
     }
 }
 
-fn generation_counter(host_id: HostId) -> Option<&'static AtomicU32> {
-    GENERATIONS.get(usize::from(host_id.0).wrapping_sub(1))
+static STATE: critical_section::Mutex<RefCell<State>> =
+    critical_section::Mutex::new(RefCell::new(State {
+        queue: BleNotificationQueue::new(),
+        generations: [0; RUNTIME_HOSTS_MAX],
+        receiver: WakerRegistration::new(),
+        sender: WakerRegistration::new(),
+    }));
+
+fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    critical_section::with(|cs| f(&mut STATE.borrow_ref_mut(cs)))
 }
 
-fn generation(host_id: HostId) -> u32 {
-    generation_counter(host_id).map_or(0, |counter| counter.load(Ordering::Acquire))
+fn host_index(host_id: HostId) -> usize {
+    usize::from(host_id.0).wrapping_sub(1)
 }
 
 pub(crate) fn invalidate(host_id: HostId) {
-    if let Some(counter) = generation_counter(host_id) {
-        counter.fetch_add(1, Ordering::AcqRel);
-    }
+    with_state(|state| {
+        if let Some(generation) = state.generations.get_mut(host_index(host_id)) {
+            *generation = generation.wrapping_add(1);
+        }
+        state.queue.discard(host_id);
+        state.sender.wake();
+    });
 }
 
-pub(crate) fn len() -> usize {
-    QUEUE.len()
+pub(crate) fn metrics() -> (usize, MouseAccumulatorStats) {
+    with_state(|state| (state.queue.len(), state.queue.stats()))
 }
 
-pub(crate) fn free_capacity() -> usize {
-    QUEUE.free_capacity()
+pub(crate) async fn send(notification: BleInputNotification) {
+    let mut generation = None;
+    poll_fn(|cx| {
+        with_state(|state| {
+            let current = state
+                .generations
+                .get(host_index(notification.host_id))
+                .copied();
+            // A route change or disconnect may invalidate a report while the
+            // producer is suspended waiting for an ordered slot to open.
+            if *generation.get_or_insert(current) != current {
+                return Poll::Ready(());
+            }
+            if state.push(notification) {
+                Poll::Ready(())
+            } else {
+                state.sender.register(cx.waker());
+                Poll::Pending
+            }
+        })
+    })
+    .await
 }
 
-pub(crate) async fn send(notification: Notification) {
-    QUEUE.send(notification).await;
-}
-
-pub(crate) fn try_send(notification: Notification) -> bool {
-    QUEUE.try_send(notification).is_ok()
+pub(crate) fn try_send(notification: BleInputNotification) -> bool {
+    with_state(|state| state.push(notification))
 }
 
 pub(crate) async fn ready() {
-    QUEUE.ready_to_receive().await
+    poll_fn(|cx| {
+        with_state(|state| {
+            if state.queue.is_empty() {
+                state.receiver.register(cx.waker());
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+    })
+    .await
 }
 
 pub(crate) fn try_receive() -> Option<BleTaskCommand> {
-    while let Ok(notification) = QUEUE.try_receive() {
-        if let Some(command) = notification.current() {
-            return Some(command);
+    with_state(|state| {
+        let depth = state.queue.len();
+        let notification = state.queue.pop()?;
+        if state.queue.len() < depth {
+            state.sender.wake();
+        } else {
+            telemetry::ble_report_split();
         }
-    }
-    None
+        Some(BleTaskCommand::Notify {
+            host_id: notification.host_id,
+            report: notification.report,
+            reason: notification.reason,
+        })
+    })
 }

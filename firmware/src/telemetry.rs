@@ -1,6 +1,4 @@
 //! Hardware E2E observation points. Production hooks compile away.
-use hidshift::runtime::BleTaskCommand;
-
 #[cfg(feature = "hardware-e2e")]
 mod stamps;
 
@@ -52,11 +50,15 @@ pub(crate) fn runtime_dispatched(_started: u64, _trace: &mut InputTrace) {
 }
 
 #[inline(always)]
-pub(crate) fn ble_queued(_command: BleTaskCommand) {
+pub(crate) fn ble_queued() {
     #[cfg(feature = "hardware-e2e")]
-    if matches!(_command, BleTaskCommand::Notify { .. }) {
-        stamps::record_ble_queued(embassy_time::Instant::now().as_micros());
-    }
+    stamps::record_ble_queued(embassy_time::Instant::now().as_micros());
+}
+
+#[inline(always)]
+pub(crate) fn ble_report_split() {
+    #[cfg(feature = "hardware-e2e")]
+    stamps::count_ble_report();
 }
 
 #[cfg(feature = "hardware-e2e")]

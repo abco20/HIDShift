@@ -213,7 +213,7 @@ fn transport_metrics_keep_ble_lanes_and_actual_channels_distinct() {
         usb_depth: 4,
         storage_depth: 5,
         status_depth: 6,
-        mouse: crate::mouse_accumulator::MouseAccumulatorStats {
+        mouse: crate::ble::notify_queue::MouseAccumulatorStats {
             reports_coalesced: 7,
             movement_saturated: 8,
         },

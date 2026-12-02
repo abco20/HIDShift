@@ -378,15 +378,13 @@ impl DataPlane {
             let buttons_changed = self.input.mouse.buttons != mouse_state.buttons;
             if buttons_changed || mouse.movement != MouseMovement::neutral() {
                 if self.ready.contains(ReportKind::Mouse) {
-                    let released_buttons =
-                        self.input.mouse.buttons.bits() & !mouse_state.buttons.bits() != 0;
                     reports
                         .push((
                             StandardHidReport::Mouse(MouseReport::from_frame(
                                 visible_buttons,
                                 mouse.movement,
                             )),
-                            if released_buttons || buttons_changed {
+                            if buttons_changed {
                                 NotifyReason::InputEdge
                             } else {
                                 NotifyReason::Input

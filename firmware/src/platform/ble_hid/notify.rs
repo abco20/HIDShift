@@ -1,11 +1,12 @@
 use super::connection::{BleConnectionTaskSlot, disconnect_connection_slot};
 use super::gatt::Server;
-use super::{BLE_CONNECTIONS_MAX, BLE_NOTIFY_TIMEOUT_MS, MANAGEMENT_NOTIFY_TIMEOUT_MS};
+use super::{BLE_CONNECTIONS_MAX, MANAGEMENT_NOTIFY_TIMEOUT_MS};
 use crate::{notification_queue, telemetry};
 use embassy_futures::select::select;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Receiver;
 use embassy_time::{Duration, with_timeout};
+use hidshift::ble::notify::hid_notify_timeout_ms;
 use hidshift::ids::HostId;
 use hidshift::runtime::message::ControlMessage;
 use hidshift::runtime::{
@@ -110,8 +111,13 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
                 else {
                     return;
                 };
+                let params = conn.raw().params();
+                let timeout_ms = hid_notify_timeout_ms(
+                    params.conn_interval.as_micros() as u32,
+                    params.peripheral_latency,
+                );
                 with_timeout(
-                    Duration::from_millis(BLE_NOTIFY_TIMEOUT_MS),
+                    Duration::from_millis(timeout_ms),
                     send_ble_hid_report(stack, server, conn, report),
                 )
                 .await

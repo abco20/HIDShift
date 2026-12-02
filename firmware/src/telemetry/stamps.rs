@@ -83,8 +83,12 @@ pub fn record_runtime_dispatch(now_us: u64) {
 }
 
 pub fn record_ble_queued(now_us: u64) {
-    BLE_QUEUED_COUNT.fetch_add(1, Ordering::Relaxed);
+    count_ble_report();
     BLE_QUEUED_US.store(timestamp32(now_us), Ordering::Relaxed);
+}
+
+pub(super) fn count_ble_report() {
+    BLE_QUEUED_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn record_ble_receive(now_us: u64) {

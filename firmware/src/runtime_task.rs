@@ -78,11 +78,11 @@ fn apply_next_control(owner: &mut DefaultRuntimeOwner, sink: &mut ChannelTaskSin
             host_id,
             event: RuntimeBleHostEvent::Disconnected,
         } => {
-            sink.discard_ble_input(*host_id);
+            crate::notification_queue::invalidate(*host_id);
         }
         _ => {}
     }
-    sink.flush_pending();
+    sink.flush_usb_commands();
     owner.observe_transport_metrics(sink.metrics(CONTROL.len() + REALTIME.len()));
     log::trace!("firmware: runtime control {:?}", message);
     if let Err(error) = owner.process_input(message.as_runtime_input()) {

@@ -1,5 +1,6 @@
 pub mod connection;
 pub mod notify;
+pub mod notify_queue;
 pub mod runtime;
 
 use crate::bridge::{BridgeEvent, keyboard_led_event_from_ble_output};

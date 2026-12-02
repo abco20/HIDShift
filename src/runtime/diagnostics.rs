@@ -1,5 +1,5 @@
+use crate::ble::notify_queue::MouseAccumulatorStats;
 use crate::ids::HostId;
-use crate::mouse_accumulator::MouseAccumulatorStats;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeDiagnosticsEvent {

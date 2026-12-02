@@ -43,7 +43,6 @@ pub mod interchip;
 pub mod key_mapping;
 pub mod management;
 pub mod mirror;
-pub mod mouse_accumulator;
 pub mod output_target;
 pub mod remote_wakeup;
 pub mod reports;
