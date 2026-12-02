@@ -4,16 +4,16 @@ use super::mirror_profile::{
 };
 use super::reader::{READER_SLOTS, UsbInputDecoder, UsbReaderFailure, usb_interface_reader_task};
 use super::{
-    ActiveUsbInterfaceSlot, BLE_QUIESCE_HANDSHAKE_TIMEOUT_MS, FirmwareBusHandle,
-    HID_REPORT_DESCRIPTOR_TIMEOUT_MS, MAX_ACTIVE_USB_INTERFACES, MAX_HUB_PORTS, MAX_REPORT_EVENTS,
-    MAX_REPORT_FIELDS, REPORT_DESCRIPTOR_BUF_LEN, USB_LED_WRITE_TIMEOUT_MS,
+    ActiveUsbInterfaceSlot, FirmwareBusHandle, HID_REPORT_DESCRIPTOR_TIMEOUT_MS,
+    MAX_ACTIVE_USB_INTERFACES, MAX_HUB_PORTS, MAX_REPORT_EVENTS, MAX_REPORT_FIELDS,
+    REPORT_DESCRIPTOR_BUF_LEN, USB_LED_WRITE_TIMEOUT_MS,
 };
 use crate::platform::mirror_uart::{DeviceCommandSender, device_link_session};
 use crate::platform::usb_output_transport::UsbKeyboardLedWriter;
 use crate::platform::usb_transport::{UsbHidControl, UsbHidReader};
 use core::marker::PhantomData;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::{Channel, Receiver, Sender};
+use embassy_sync::channel::{Channel, Sender};
 use embassy_time::{Duration, Timer, with_timeout};
 use embassy_usb_driver::Speed;
 use embassy_usb_driver::host::{DeviceEvent, PipeError};
@@ -180,42 +180,6 @@ pub(super) async fn handle_usb_reader_failure<'d>(
         .flatten()
         .any(|slot| slot.session.device_id() == device_id))
     .then_some(device_id)
-}
-
-pub(super) async fn quiesce_ble_for_usb_enumeration(
-    ble_quiesce_request: Sender<'static, CriticalSectionRawMutex, (), 1>,
-    ble_quiesce_ready: Receiver<'static, CriticalSectionRawMutex, (), 1>,
-) {
-    log::debug!("firmware: usb requesting ble quiesce for hub enumeration");
-    if with_timeout(
-        Duration::from_millis(BLE_QUIESCE_HANDSHAKE_TIMEOUT_MS),
-        async {
-            ble_quiesce_request.send(()).await;
-            ble_quiesce_ready.receive().await;
-        },
-    )
-    .await
-    .is_err()
-    {
-        log::error!("firmware: USB BLE quiesce handshake timed out; rebooting");
-        esp_hal::system::software_reset();
-    }
-    log::debug!("firmware: usb ble quiesce ready for hub enumeration");
-}
-
-pub(super) async fn resume_ble_after_usb_enumeration(
-    ble_quiesce_done: Sender<'static, CriticalSectionRawMutex, (), 1>,
-) {
-    if with_timeout(
-        Duration::from_millis(BLE_QUIESCE_HANDSHAKE_TIMEOUT_MS),
-        ble_quiesce_done.send(()),
-    )
-    .await
-    .is_err()
-    {
-        log::error!("firmware: USB BLE resume handshake timed out; rebooting");
-        esp_hal::system::software_reset();
-    }
 }
 
 pub(super) async fn attach_hid_interfaces_for_device<'d>(

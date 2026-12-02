@@ -11,7 +11,10 @@ use crate::management::{ManagementOutputTarget, ManagementUsbPresentationKind};
 use crate::output_target::StoredMirrorTarget;
 use crate::reports::{BleHidReport, BleKeyboard6KroReport, ReportKind};
 use crate::settings::{SettingId, SettingTarget};
-use crate::storage::{FixedName, StoragePersistPriority, StoredHostProfile};
+use crate::storage::{
+    FixedName, StoragePersistPriority, StoragePersistence, StorageTaskAction, StorageTaskPolicy,
+    StoredHostProfile,
+};
 
 fn management_request(command: ManagementCommand, request_id: u8) -> RuntimeInput<'static> {
     RuntimeInput::ManagementRequest {
@@ -2740,6 +2743,86 @@ fn attach_input_profile(
         )
         .unwrap();
     runtime.input_profile_for_device(device_id).unwrap()
+}
+
+#[test]
+fn usb_mouse_replug_keeps_connected_hosts_and_defers_profile_persistence() {
+    let mut runtime = BridgeRuntime::<2, 2>::new(0);
+    let mut commands = heapless::Vec::<RuntimeCommand, 16>::new();
+    for host_id in [HostId(1), HostId(2)] {
+        runtime
+            .handle_event::<16, 16>(BridgeEvent::HostConnected { host_id }, &mut commands)
+            .unwrap();
+    }
+    let mut persistence = StoragePersistence::new(1_000, 5_000);
+    let policy = StorageTaskPolicy {
+        active_ble_retry_ms: 1_000,
+        critical_force_quiesce_ms: 5_000,
+    };
+
+    let attach_mouse = |device_id, interface_id| {
+        [
+            RuntimeInput::UsbHidInterfaceConnected {
+                interface_id,
+                device_id,
+                led_output: None,
+            },
+            RuntimeInput::UsbDeviceMetadataUpdated {
+                device_id,
+                vendor_id: 0x275d,
+                product_id: 0x0a29,
+                instance_hash: 7,
+                name: FixedName::empty(),
+                flags: 0x04,
+            },
+        ]
+    };
+    let [attach, identify] = attach_mouse(DeviceId(2), InterfaceId(1));
+    let [reattach, reidentify] = attach_mouse(DeviceId(3), InterfaceId(2));
+    let detach = RuntimeInput::UsbHidInterfaceDisconnected {
+        interface_id: InterfaceId(1),
+    };
+    for (input, expected_priority) in [
+        (attach, None),
+        (identify, Some(StoragePersistPriority::Lazy)),
+        (detach, Some(StoragePersistPriority::Lazy)),
+        (reattach, None),
+        (reidentify, None),
+    ] {
+        runtime
+            .handle_input::<16, 16, 2>(input, &mut commands)
+            .unwrap();
+        let mut staged = commands.iter().filter_map(|command| match command {
+            RuntimeCommand::PersistStorage { priority } => Some(*priority),
+            _ => None,
+        });
+        let priority = staged.next();
+        assert_eq!(priority, expected_priority);
+        assert!(staged.next().is_none());
+        if let Some(priority) = priority {
+            persistence.stage(runtime.storage_state().unwrap(), priority, 0);
+        }
+    }
+
+    let host_count = runtime
+        .bridge()
+        .state()
+        .hosts
+        .hosts()
+        .iter()
+        .flatten()
+        .filter(|host| host.connected)
+        .count();
+    assert_eq!(host_count, 2);
+    assert_eq!(runtime.input_profiles.profiles().len(), 1);
+    assert_eq!(
+        policy.evaluate(&persistence, 15_000, host_count),
+        StorageTaskAction::DeferForActiveBle { delay_ms: 1_000 }
+    );
+    assert_eq!(
+        policy.evaluate(&persistence, 15_000, 0),
+        StorageTaskAction::QuiesceAndPersist { forced: false }
+    );
 }
 
 #[test]

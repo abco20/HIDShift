@@ -9,7 +9,7 @@ use bt_hci::controller::ControllerCmdSync;
 use connection::accept_ble_connections;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use embassy_futures::join::join;
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::{Receiver, Sender};
 use embassy_sync::signal::Signal;
@@ -42,7 +42,6 @@ const HCI_CONNECTION_TERMINATED_BY_LOCAL_HOST: u8 = 0x16;
 const MANAGEMENT_NOTIFY_TIMEOUT_MS: u64 = 1_000;
 const RUNTIME_BARRIER_TIMEOUT_MS: u64 = 2_000;
 const STORAGE_QUIESCE_OPERATION_TIMEOUT_MS: u64 = 10_000;
-const USB_QUIESCE_OPERATION_TIMEOUT_MS: u64 = 30_000;
 const MANAGEMENT_SERVICE_UUID_LE: [u8; 16] = [
     0x01, 0x00, 0x3a, 0x4f, 0x6d, 0x5b, 0x4b, 0x9f, 0x0d, 0x4f, 0x15, 0x1b, 0x00, 0x00, 0x51, 0x7f,
 ];
@@ -92,9 +91,6 @@ pub async fn ble_host_event_task(
     quiesce_request: Receiver<'static, CriticalSectionRawMutex, (), 1>,
     quiesce_ready: Sender<'static, CriticalSectionRawMutex, Option<StorageState>, 1>,
     quiesce_done: Receiver<'static, CriticalSectionRawMutex, (), 1>,
-    usb_quiesce_request: Receiver<'static, CriticalSectionRawMutex, (), 1>,
-    usb_quiesce_ready: Sender<'static, CriticalSectionRawMutex, (), 1>,
-    usb_quiesce_done: Receiver<'static, CriticalSectionRawMutex, (), 1>,
     runtime_barrier_request: Sender<'static, CriticalSectionRawMutex, usize, 1>,
     runtime_barrier_done: Receiver<'static, CriticalSectionRawMutex, BleRuntimeSnapshot, 1>,
     runtime_barrier_resume: Sender<'static, CriticalSectionRawMutex, (), 1>,
@@ -143,7 +139,7 @@ pub async fn ble_host_event_task(
         };
         let controller: ExternalController<_, 20> = ExternalController::new(connector);
 
-        match select3(
+        if let Either::Second(()) = select(
             run_ble_host_events(
                 controller,
                 &mut trng,
@@ -155,67 +151,35 @@ pub async fn ble_host_event_task(
                 &mut pairing_backoff,
             ),
             quiesce_request.receive(),
-            usb_quiesce_request.receive(),
         )
         .await
         {
-            Either3::First(()) => {}
-            Either3::Second(()) => {
-                notification_queue::clear();
-                let snapshot = disconnect_runtime_hosts_before_quiesce(
-                    runtime_barrier_request,
-                    runtime_barrier_done,
-                    control_receiver,
-                )
-                .await;
-                if let Some(storage) = snapshot.storage.clone() {
-                    current_storage = Some(storage);
-                }
-                pairable_host = snapshot.pairable_host;
-                log::info!("firmware: ble quiesced for flash write");
-                if with_timeout(
-                    Duration::from_millis(STORAGE_QUIESCE_OPERATION_TIMEOUT_MS),
-                    async {
-                        quiesce_ready.send(snapshot.storage).await;
-                        quiesce_done.receive().await;
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    log::error!("firmware: storage quiesce operation timed out; rebooting");
-                    esp_hal::system::software_reset();
-                }
-                resume_runtime_or_reset(runtime_barrier_resume).await;
+            notification_queue::clear();
+            let snapshot = disconnect_runtime_hosts_before_quiesce(
+                runtime_barrier_request,
+                runtime_barrier_done,
+                control_receiver,
+            )
+            .await;
+            if let Some(storage) = snapshot.storage.clone() {
+                current_storage = Some(storage);
             }
-            Either3::Third(()) => {
-                notification_queue::clear();
-                let snapshot = disconnect_runtime_hosts_before_quiesce(
-                    runtime_barrier_request,
-                    runtime_barrier_done,
-                    control_receiver,
-                )
-                .await;
-                if let Some(storage) = snapshot.storage {
-                    current_storage = Some(storage);
-                }
-                pairable_host = snapshot.pairable_host;
-                log::info!("firmware: ble quiesced for usb enumeration");
-                if with_timeout(
-                    Duration::from_millis(USB_QUIESCE_OPERATION_TIMEOUT_MS),
-                    async {
-                        usb_quiesce_ready.send(()).await;
-                        usb_quiesce_done.receive().await;
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    log::error!("firmware: USB quiesce operation timed out; rebooting");
-                    esp_hal::system::software_reset();
-                }
-                resume_runtime_or_reset(runtime_barrier_resume).await;
+            pairable_host = snapshot.pairable_host;
+            log::info!("firmware: ble quiesced for flash write");
+            if with_timeout(
+                Duration::from_millis(STORAGE_QUIESCE_OPERATION_TIMEOUT_MS),
+                async {
+                    quiesce_ready.send(snapshot.storage).await;
+                    quiesce_done.receive().await;
+                },
+            )
+            .await
+            .is_err()
+            {
+                log::error!("firmware: storage quiesce operation timed out; rebooting");
+                esp_hal::system::software_reset();
             }
+            resume_runtime_or_reset(runtime_barrier_resume).await;
         }
     }
 }

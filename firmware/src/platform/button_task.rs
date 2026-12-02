@@ -71,11 +71,9 @@ pub async fn control_task(
         let now = Instant::now();
         if now >= next_tick {
             next_tick = now + Duration::from_millis(TARGET_BUTTON_TICK_MS);
-            // Runtime ownership is deliberately paused while BLE is quiesced for USB
-            // enumeration or flash writes. Coalesce periodic deadline hints to at most
-            // one queued message so they cannot consume capacity needed by the operation
-            // which will resume the runtime. Dropping ticks is safe: deadlines are
-            // absolute and the next accepted tick evaluates them again.
+            // Flash writes pause the runtime. Coalesce ticks so they cannot consume
+            // the control queue while it is paused. The next tick evaluates the
+            // same absolute deadlines.
             if tick_pending.try_mark_pending()
                 && sender
                     .try_send(ControlMessage::Tick {

@@ -12,7 +12,7 @@ use core::pin::pin;
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::{Receiver, Sender};
+use embassy_sync::channel::Receiver;
 use embassy_time::{Duration, Timer, with_timeout};
 use embassy_usb_host::{BusRoute, BusState};
 use embassy_usb_synopsys_otg::PhyType;
@@ -21,9 +21,8 @@ use embassy_usb_synopsys_otg::host::{
 };
 use enumeration::{
     HubAttachmentError, USB_ROOT_EVENT_QUEUE, UsbRootTaskEvent, attach_hid_interfaces_for_device,
-    handle_hub_device_enumerated, handle_usb_reader_failure, quiesce_ble_for_usb_enumeration,
-    remove_device_and_notify, remove_hub_child, resume_ble_after_usb_enumeration,
-    usb_root_event_task,
+    handle_hub_device_enumerated, handle_usb_reader_failure, remove_device_and_notify,
+    remove_hub_child, usb_root_event_task,
 };
 use esp_hal::otg_fs::Usb;
 use esp_hal::peripherals::Interrupt;
@@ -59,7 +58,6 @@ const USB_ROOT_ENUMERATION_TIMEOUT_MS: u64 = 5_000;
 const HID_REPORT_DESCRIPTOR_TIMEOUT_MS: u64 = 2_000;
 const USB_CONTROL_REQUEST_TIMEOUT_MS: u64 = 500;
 const USB_LED_WRITE_TIMEOUT_MS: u64 = 20;
-const BLE_QUIESCE_HANDSHAKE_TIMEOUT_MS: u64 = 2_000;
 
 static HOST_STATE: HostStateStorage<HOST_CHANNELS> = HostStateStorage::new();
 static BUS_STATE: BusState = BusState::new();
@@ -105,9 +103,6 @@ pub async fn usb_input_task(
     usb0: esp_hal::peripherals::USB0<'static>,
     usb_dp: esp_hal::peripherals::GPIO20<'static>,
     usb_dm: esp_hal::peripherals::GPIO19<'static>,
-    ble_quiesce_request: Sender<'static, CriticalSectionRawMutex, (), 1>,
-    ble_quiesce_ready: Receiver<'static, CriticalSectionRawMutex, (), 1>,
-    ble_quiesce_done: Sender<'static, CriticalSectionRawMutex, (), 1>,
 ) {
     log::info!("firmware: usb input task boot");
     log::info!("firmware: waiting for USB HID device on OTG");
@@ -300,10 +295,7 @@ pub async fn usb_input_task(
                             port,
                         )
                         .await;
-                        quiesce_ble_for_usb_enumeration(ble_quiesce_request, ble_quiesce_ready)
-                            .await;
                         let result = hub.enumerate_port_with_retries(config_buf, port).await;
-                        resume_ble_after_usb_enumeration(ble_quiesce_done).await;
                         if let Ok(root_event) = root_event_receiver.try_receive() {
                             if let Ok((child_info, _)) = result {
                                 bus_handle.free_address(child_info.device_address);

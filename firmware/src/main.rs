@@ -69,9 +69,6 @@ static BLE_QUIESCE_REQUEST_CHANNEL: Channel<CriticalSectionRawMutex, (), 1> = Ch
 static BLE_QUIESCE_READY_CHANNEL: Channel<CriticalSectionRawMutex, Option<StorageState>, 1> =
     Channel::new();
 static BLE_QUIESCE_DONE_CHANNEL: Channel<CriticalSectionRawMutex, (), 1> = Channel::new();
-static USB_BLE_QUIESCE_REQUEST_CHANNEL: Channel<CriticalSectionRawMutex, (), 1> = Channel::new();
-static USB_BLE_QUIESCE_READY_CHANNEL: Channel<CriticalSectionRawMutex, (), 1> = Channel::new();
-static USB_BLE_QUIESCE_DONE_CHANNEL: Channel<CriticalSectionRawMutex, (), 1> = Channel::new();
 static BLE_RUNTIME_BARRIER_REQUEST_CHANNEL: Channel<CriticalSectionRawMutex, usize, 1> =
     Channel::new();
 static BLE_RUNTIME_BARRIER_DONE_CHANNEL: Channel<CriticalSectionRawMutex, BleRuntimeSnapshot, 1> =
@@ -243,9 +240,6 @@ fn spawn_ble(spawner: &Spawner, resources: BleTaskResources) {
             BLE_QUIESCE_REQUEST_CHANNEL.receiver(),
             BLE_QUIESCE_READY_CHANNEL.sender(),
             BLE_QUIESCE_DONE_CHANNEL.receiver(),
-            USB_BLE_QUIESCE_REQUEST_CHANNEL.receiver(),
-            USB_BLE_QUIESCE_READY_CHANNEL.sender(),
-            USB_BLE_QUIESCE_DONE_CHANNEL.receiver(),
             BLE_RUNTIME_BARRIER_REQUEST_CHANNEL.sender(),
             BLE_RUNTIME_BARRIER_DONE_CHANNEL.receiver(),
             BLE_RUNTIME_BARRIER_RESUME_CHANNEL.sender(),
@@ -311,9 +305,6 @@ fn start_wired_core(resources: WiredCoreResources) {
                     usb0,
                     gpio20,
                     gpio19,
-                    USB_BLE_QUIESCE_REQUEST_CHANNEL.sender(),
-                    USB_BLE_QUIESCE_READY_CHANNEL.receiver(),
-                    USB_BLE_QUIESCE_DONE_CHANNEL.sender(),
                 ),
                 "usb-input",
             );
