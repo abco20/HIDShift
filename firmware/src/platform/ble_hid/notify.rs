@@ -101,14 +101,8 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
             }
         }
         BleTaskCommand::ActivateInput { .. } => {}
-        BleTaskCommand::Notify { .. } => {
-            let critical_release = !matches!(
-                command,
-                BleTaskCommand::Notify {
-                    reason: hidshift::NotifyReason::Input,
-                    ..
-                }
-            );
+        BleTaskCommand::Notify { report, reason, .. } => {
+            let critical_release = reason != hidshift::NotifyReason::Input;
             let notify_result = {
                 let Some(conn) = connection_slots
                     .get(slot_index)
@@ -118,13 +112,18 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
                 };
                 with_timeout(
                     Duration::from_millis(BLE_NOTIFY_TIMEOUT_MS),
-                    dispatch_ble_command_to_slot(stack, server, conn, command),
+                    send_ble_hid_report(stack, server, conn, report),
                 )
                 .await
             };
             let failed = match notify_result {
                 Ok(true) => false,
                 Ok(false) => {
+                    log::warn!(
+                        "firmware: ble notify failed host={} reason={:?}",
+                        host_id.0,
+                        reason
+                    );
                     let _ = sender.try_send(ControlMessage::DiagnosticsEvent(
                         RuntimeDiagnosticsEvent::BleNotifyFailed,
                     ));
@@ -157,37 +156,44 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
                     .await;
             }
         }
-        BleTaskCommand::ManagementResponse { .. } => {
-            let Some(conn) = connection_slots
-                .get(slot_index)
-                .and_then(|slot| slot.conn.as_ref())
-            else {
+        BleTaskCommand::ManagementResponse { response, .. } => {
+            let slot = &mut connection_slots[slot_index];
+            let Some(conn) = slot.conn.as_ref() else {
                 return;
             };
-            if with_timeout(
+            let bytes = slot.management_response.store(response);
+            match with_timeout(
                 Duration::from_millis(MANAGEMENT_NOTIFY_TIMEOUT_MS),
-                dispatch_ble_command_to_slot(stack, server, conn, command),
+                server.management.response.notify_value(conn, bytes),
             )
             .await
-            .is_err()
             {
-                log::warn!(
-                    "firmware: management response notify timeout host={}",
-                    host_id.0
-                );
-                let _ = sender.try_send(ControlMessage::DiagnosticsEvent(
-                    RuntimeDiagnosticsEvent::BleManagementNotifyTimedOut,
-                ));
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::warn!(
+                    "firmware: management response notify failed host={} err={:?}",
+                    host_id.0,
+                    error
+                ),
+                Err(_) => {
+                    log::warn!(
+                        "firmware: management response notify timeout host={}",
+                        host_id.0
+                    );
+                    let _ = sender.try_send(ControlMessage::DiagnosticsEvent(
+                        RuntimeDiagnosticsEvent::BleManagementNotifyTimedOut,
+                    ));
+                }
             }
         }
-        BleTaskCommand::ManagementEvent { .. } => {
-            let Some(conn) = connection_slots
-                .get(slot_index)
-                .and_then(|slot| slot.conn.as_ref())
-            else {
+        BleTaskCommand::ManagementEvent { event, .. } => {
+            let Some(conn) = connection_slots[slot_index].conn.as_ref() else {
                 return;
             };
-            let _ = dispatch_ble_command_to_slot(stack, server, conn, command).await;
+            let _ = with_timeout(
+                Duration::from_millis(MANAGEMENT_NOTIFY_TIMEOUT_MS),
+                server.management.event.notify_value(conn, &event.encode()),
+            )
+            .await;
         }
     }
 }
@@ -244,72 +250,6 @@ pub(super) fn log_ble_command_without_connection(command: BleTaskCommand) {
             );
         }
         BleTaskCommand::ManagementEvent { .. } => {}
-    }
-}
-
-async fn dispatch_ble_command_to_slot<C, P>(
-    stack: &Stack<'_, C, P>,
-    server: &Server<'_>,
-    conn: &GattConnection<'_, '_, P>,
-    command: BleTaskCommand,
-) -> bool
-where
-    C: Controller,
-    P: PacketPool,
-{
-    match command {
-        BleTaskCommand::Notify {
-            host_id,
-            report,
-            reason,
-        } => {
-            if !send_ble_hid_report(stack, server, conn, report).await {
-                log::warn!(
-                    "firmware: ble notify failed host={} reason={:?}",
-                    host_id.0,
-                    reason
-                );
-                return false;
-            }
-            true
-        }
-        BleTaskCommand::AllowPairing { host_id } => {
-            log::info!("firmware: pairing enabled for host={}", host_id.0);
-            true
-        }
-        BleTaskCommand::RejectPairing { host_id } => {
-            log::info!("firmware: pairing disabled for host={}", host_id.0);
-            true
-        }
-        BleTaskCommand::ClearBond { host_id, .. } => {
-            log::info!("firmware: clear bond requested for host={}", host_id.0);
-            true
-        }
-        BleTaskCommand::ActivateInput { host_id } => {
-            log::debug!("firmware: input activated for host={}", host_id.0);
-            true
-        }
-        BleTaskCommand::ManagementResponse { host_id, response } => {
-            let success = server
-                .management
-                .response
-                .notify(conn, &response.encode())
-                .await
-                .is_ok();
-            if !success {
-                log::warn!(
-                    "firmware: management response notify failed host={}",
-                    host_id.0
-                );
-            }
-            success
-        }
-        BleTaskCommand::ManagementEvent { event, .. } => server
-            .management
-            .event
-            .notify(conn, &event.encode())
-            .await
-            .is_ok(),
     }
 }
 

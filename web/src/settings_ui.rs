@@ -48,7 +48,15 @@ pub(crate) fn TargetSettings(
     let status = Memo::new(move |_| status_state.setting_section(target, flags));
     let notice_state = state.clone();
     view! {
-        {move || section_status(notice_state.connected.get(), status.get(), locale)}
+        {move || {
+            if notice_state.connected.get() && notice_state.settings_schema_mismatched() {
+                return view! { <p class="hint">{text(locale,
+                    "本体とアプリの設定形式が異なります。対応するバージョンに更新してください。",
+                    "The device and app use different settings schemas. Update them to compatible versions.",
+                )}</p> }.into_any();
+            }
+            section_status(notice_state.connected.get(), status.get(), locale).into_any()
+        }}
         <Show when=move || status.get() == SectionState::Loaded>
             {setting_groups(state.clone(), target, flags, locale)}
         </Show>

@@ -1,9 +1,8 @@
 use super::advertising::{
     BleConnectionAdmission, admit_ble_connection, advertise_ble, advertise_if_slot_available,
-    configure_ble_accept_list, connection_peer_identity, is_pairing_candidate,
-    reject_ble_connection,
+    configure_ble_accept_list, is_pairing_candidate, reject_ble_connection,
 };
-use super::gatt::{ConnectionProgress, Server, process_gatt_event};
+use super::gatt::{ConnectionProgress, GattPublications, Server, process_gatt_event};
 use super::notify::try_receive_ble_command;
 use super::notify::{
     dispatch_ble_command_to_connected_slot, log_ble_command_without_connection, receive_ble_command,
@@ -16,13 +15,13 @@ use crate::{notification_queue, telemetry};
 use bt_hci::cmd::le::{LeAddDeviceToFilterAcceptList, LeClearFilterAcceptList};
 use bt_hci::controller::ControllerCmdSync;
 use core::fmt::Write;
-use core::future::pending;
+use core::future::{pending, poll_fn};
 use core::sync::atomic::Ordering;
 use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::Receiver;
+use embassy_sync::channel::{Receiver, TrySendError};
 use embassy_time::{Duration, Instant, with_timeout};
-use hidshift::ble::runtime::{connected_message, disconnected_message};
+use hidshift::ble::runtime::{BleManagementReadback, connected_message, disconnected_message};
 use hidshift::ids::HostId;
 use hidshift::runtime::message::ControlMessage;
 use hidshift::runtime::{
@@ -32,7 +31,7 @@ use hidshift::runtime::{
 use hidshift::storage::{FixedName, StorageState};
 use hidshift::{
     BleBondRevocations, BleConnectionSlots, BleConnectionTimingGate, BleInputGate, BleNotifyHealth,
-    BlePairingBackoff, BlePeerIdentity, resolve_ble_host_id,
+    BlePairingBackoff, BlePeerIdentity,
 };
 use trouble_host::prelude::*;
 
@@ -270,10 +269,10 @@ pub(super) async fn accept_ble_connections<'values, 'server, C>(
                     server,
                     sender,
                     control_receiver,
-                    Some(conn),
-                    None,
-                    None,
-                    None,
+                    conn,
+                    host_id,
+                    peer,
+                    pairing_candidate,
                     restored_state,
                     &mut control,
                 )
@@ -301,35 +300,46 @@ async fn manage_ble_connections<'values, 'server, C>(
         BleTaskCommand,
         RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY,
     >,
-    slot0: Option<GattConnection<'values, 'server, DefaultPacketPool>>,
-    slot1: Option<GattConnection<'values, 'server, DefaultPacketPool>>,
-    slot2: Option<GattConnection<'values, 'server, DefaultPacketPool>>,
-    slot3: Option<GattConnection<'values, 'server, DefaultPacketPool>>,
+    first_conn: GattConnection<'values, 'server, DefaultPacketPool>,
+    first_host: HostId,
+    first_peer: BlePeerIdentity,
+    first_pairing_candidate: bool,
     restored_state: Option<&StorageState>,
     control: &mut BleControlState<'_>,
 ) where
     C: Controller,
 {
     let mut slots = BleConnectionSlots::<BLE_CONNECTIONS_MAX>::new();
-    let mut connection_slots = [
-        BleConnectionTaskSlot::new(slot0),
-        BleConnectionTaskSlot::new(slot1),
-        BleConnectionTaskSlot::new(slot2),
-        BleConnectionTaskSlot::new(slot3),
-    ];
-    for slot in 0..connection_slots.len() {
-        let pairing_candidate = initialize_ble_slot(
-            &mut slots,
-            slot,
-            connection_slots[slot].conn.as_ref(),
-            restored_state,
-            control,
-        );
-        connection_slots[slot].pairing_candidate = pairing_candidate;
+    let mut connection_slots = core::array::from_fn(|_| BleConnectionTaskSlot::new());
+    // Reuse the admission decision. Resolving again against the boot storage
+    // can map a revoked peer back to its old host slot.
+    if let Err(err) = slots.set_connected(0, first_host, first_peer) {
+        log::error!("firmware: ble slot state error {:?}", err);
+        first_conn.raw().disconnect();
+        report_ble_disconnected(first_host, HCI_CONNECTION_TERMINATED_BY_LOCAL_HOST, sender).await;
+        return;
     }
+    assign_connection_to_slot(
+        &mut connection_slots,
+        0,
+        first_conn,
+        first_pairing_candidate,
+    );
 
+    let mut publications = GattPublications::new();
     'connections: loop {
         if slots.connected_count() == 0 {
+            while !publications.is_empty() {
+                if let Either::Second(command) = select(
+                    flush_gatt_publications(&mut publications, sender),
+                    receive_ble_command(control_receiver),
+                )
+                .await
+                {
+                    control.apply_command(command);
+                    log_ble_command_without_connection(command);
+                }
+            }
             break;
         }
 
@@ -354,7 +364,7 @@ async fn manage_ble_connections<'values, 'server, C>(
         loop {
             match select4(
                 control_receiver.ready_to_receive(),
-                process_slot_events(&mut connection_slots, &slots, server, sender),
+                next_slot_event(&connection_slots, &mut publications, sender),
                 notification_queue::ready(),
                 advertising.as_mut(),
             )
@@ -423,7 +433,28 @@ async fn manage_ble_connections<'values, 'server, C>(
                     continue 'connections;
                 }
                 Either4::Second(slot_event) => {
-                    let (slot, progress) = slot_event;
+                    let (slot, event) = slot_event;
+                    let (Some(host_id), Some(entry)) =
+                        (slots.host_for_slot(slot), connection_slots.get_mut(slot))
+                    else {
+                        continue;
+                    };
+                    let Some(conn) = entry.conn.as_ref() else {
+                        continue;
+                    };
+                    // Only waiting for an event participates in select. ATT replies
+                    // and processing must survive other slots or commands waking.
+                    let progress = process_gatt_event(
+                        event,
+                        slot,
+                        host_id,
+                        conn,
+                        server,
+                        &mut publications,
+                        &mut entry.encryption_reported,
+                        &mut entry.management_response,
+                    )
+                    .await;
                     match progress {
                         ConnectionProgress::Stay => {}
                         ConnectionProgress::SecurityEstablished { bond_ready } => {
@@ -527,117 +558,69 @@ pub(super) struct BleConnectionTaskSlot<'values, 'server> {
     pairing_failure_recorded: bool,
     connection_timing: BleConnectionTimingGate,
     pub(super) notify_health: BleNotifyHealth,
+    pub(super) management_response: BleManagementReadback,
 }
 
 impl<'values, 'server> BleConnectionTaskSlot<'values, 'server> {
-    const fn new(conn: Option<GattConnection<'values, 'server, DefaultPacketPool>>) -> Self {
+    const fn new() -> Self {
         Self {
-            conn,
+            conn: None,
             encryption_reported: false,
             pairing_candidate: false,
             pairing_failure_recorded: false,
             connection_timing: BleConnectionTimingGate::new(),
             notify_health: BleNotifyHealth::new(),
+            management_response: BleManagementReadback::new(),
         }
     }
 }
 
-fn initialize_ble_slot<P>(
-    slots: &mut BleConnectionSlots<BLE_CONNECTIONS_MAX>,
-    slot: usize,
-    conn: Option<&GattConnection<'_, '_, P>>,
-    restored_state: Option<&StorageState>,
-    control: &BleControlState<'_>,
-) -> bool
-where
-    P: PacketPool,
-{
-    let Some(conn) = conn else {
-        return false;
-    };
-    let peer_identity = connection_peer_identity(conn);
-    let Some(host_id) = resolve_ble_host_id(restored_state, peer_identity, control.pairing_host())
-    else {
-        log::info!(
-            "firmware: skipping slot init for unknown peer address={:02X?}",
-            peer_identity.peer_address
-        );
-        return false;
-    };
-    if let Err(err) = slots.set_connected(slot, host_id, peer_identity) {
-        log::error!("firmware: ble slot state error {:?}", err);
-    }
-    is_pairing_candidate(restored_state, control, peer_identity)
-}
-
-async fn process_slot_event<P>(
-    slot: usize,
-    host_id: Option<HostId>,
-    conn: Option<&GattConnection<'_, '_, P>>,
-    server: &Server<'_>,
+async fn flush_gatt_publications(
+    publications: &mut GattPublications,
     sender: crate::runtime_task::ControlSender,
-    encryption_reported: &mut bool,
-) -> (usize, ConnectionProgress)
-where
-    P: PacketPool,
-{
-    match (host_id, conn) {
-        (Some(host_id), Some(conn)) => (
-            slot,
-            process_gatt_event(slot, host_id, conn, server, sender, encryption_reported).await,
-        ),
-        _ => pending().await,
+) {
+    // Keep the head until the send completes. If the runtime is blocked on
+    // outbound BLE work, command dispatch can still drain that work.
+    while !publications.is_empty() {
+        poll_fn(|cx| sender.poll_ready_to_send(cx)).await;
+        if let Some(message) = publications.pop_front()
+            && let Err(TrySendError::Full(message)) = sender.try_send(message)
+        {
+            let _ = publications.push_front(message);
+        }
     }
 }
 
-async fn process_slot_events<'values, 'server>(
-    connection_slots: &mut [BleConnectionTaskSlot<'values, 'server>; BLE_CONNECTIONS_MAX],
-    slots: &BleConnectionSlots<BLE_CONNECTIONS_MAX>,
-    server: &Server<'_>,
+async fn next_connection_event<'values, 'server>(
+    slot: &BleConnectionTaskSlot<'values, 'server>,
+) -> GattConnectionEvent<'values, 'server, DefaultPacketPool> {
+    match slot.conn.as_ref() {
+        Some(conn) => conn.next().await,
+        None => pending().await,
+    }
+}
+
+async fn next_slot_event<'values, 'server>(
+    slots: &[BleConnectionTaskSlot<'values, 'server>; BLE_CONNECTIONS_MAX],
+    publications: &mut GattPublications,
     sender: crate::runtime_task::ControlSender,
-) -> (usize, ConnectionProgress) {
-    let (slot0_ref, rest) = connection_slots.split_at_mut(1);
-    let (slot1_ref, rest) = rest.split_at_mut(1);
-    let (slot2_ref, slot3_ref) = rest.split_at_mut(1);
-
-    let slot0 = process_slot_event(
-        0,
-        slots.host_for_slot(0),
-        slot0_ref[0].conn.as_ref(),
-        server,
-        sender,
-        &mut slot0_ref[0].encryption_reported,
-    );
-    let slot1 = process_slot_event(
-        1,
-        slots.host_for_slot(1),
-        slot1_ref[0].conn.as_ref(),
-        server,
-        sender,
-        &mut slot1_ref[0].encryption_reported,
-    );
-    let slot2 = process_slot_event(
-        2,
-        slots.host_for_slot(2),
-        slot2_ref[0].conn.as_ref(),
-        server,
-        sender,
-        &mut slot2_ref[0].encryption_reported,
-    );
-    let slot3 = process_slot_event(
-        3,
-        slots.host_for_slot(3),
-        slot3_ref[0].conn.as_ref(),
-        server,
-        sender,
-        &mut slot3_ref[0].encryption_reported,
-    );
-
-    match select4(slot0, slot1, slot2, slot3).await {
-        Either4::First(event)
-        | Either4::Second(event)
-        | Either4::Third(event)
-        | Either4::Fourth(event) => event,
+) -> (
+    usize,
+    GattConnectionEvent<'values, 'server, DefaultPacketPool>,
+) {
+    flush_gatt_publications(publications, sender).await;
+    match select4(
+        next_connection_event(&slots[0]),
+        next_connection_event(&slots[1]),
+        next_connection_event(&slots[2]),
+        next_connection_event(&slots[3]),
+    )
+    .await
+    {
+        Either4::First(event) => (0, event),
+        Either4::Second(event) => (1, event),
+        Either4::Third(event) => (2, event),
+        Either4::Fourth(event) => (3, event),
     }
 }
 
@@ -654,6 +637,7 @@ fn assign_connection_to_slot<'values, 'server>(
         entry.pairing_failure_recorded = false;
         entry.connection_timing = BleConnectionTimingGate::new();
         entry.notify_health = BleNotifyHealth::new();
+        entry.management_response.clear();
     }
 }
 
@@ -668,6 +652,7 @@ fn clear_connection_slot<'values, 'server>(
         entry.pairing_failure_recorded = false;
         entry.connection_timing = BleConnectionTimingGate::new();
         entry.notify_health = BleNotifyHealth::new();
+        entry.management_response.clear();
     }
 }
 
@@ -903,15 +888,20 @@ fn decrement_active_ble_connections() -> usize {
     }
 }
 
+pub(super) fn record_ble_disconnected(host_id: HostId) -> usize {
+    notification_queue::invalidate(host_id);
+    telemetry::ble_disconnected();
+    let active = decrement_active_ble_connections();
+    mark_host_disconnected(host_id);
+    active
+}
+
 pub(super) async fn report_ble_disconnected(
     host_id: HostId,
     reason: u8,
     sender: crate::runtime_task::ControlSender,
 ) -> usize {
-    notification_queue::invalidate(host_id);
-    telemetry::ble_disconnected();
-    let active = decrement_active_ble_connections();
-    mark_host_disconnected(host_id);
+    let active = record_ble_disconnected(host_id);
     sender.send(disconnected_message(host_id)).await;
     sender
         .send(ControlMessage::DiagnosticsEvent(

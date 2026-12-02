@@ -939,10 +939,18 @@ impl<T: AsGatt + ?Sized> Characteristic<T> {
     ///
     /// If the characteristic does not support notifications, an error is returned.
     pub async fn notify<P: PacketPool>(&self, connection: &GattConnection<'_, '_, P>, value: &T) -> Result<(), Error> {
+        connection.server.set(self.handle, value.as_gatt())?;
+        self.notify_value(connection, value).await
+    }
+
+    /// Notify a subscribed connection without updating the shared attribute value.
+    pub async fn notify_value<P: PacketPool>(
+        &self,
+        connection: &GattConnection<'_, '_, P>,
+        value: &T,
+    ) -> Result<(), Error> {
         let value = value.as_gatt();
         let server = connection.server;
-        server.set(self.handle, value)?;
-
         let cccd_handle = self.cccd_handle.ok_or(Error::NotFound)?;
         let connection = connection.raw();
         if !server.should_notify(connection, cccd_handle) {

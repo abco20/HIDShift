@@ -246,9 +246,17 @@ impl AppState {
         let disconnect_state = self.clone();
         let connection_id = self.client.connection_id();
         spawn_local(async move {
-            let on_bytes = Rc::new(move |bytes: &[u8]| bytes_client.receive(bytes));
+            let on_bytes = Rc::new(move |bytes: &[u8]| {
+                if bytes_client.connection_id() == connection_id {
+                    bytes_client.receive(bytes);
+                }
+            });
             let event_state = state.clone();
-            let on_event = Rc::new(move |bytes: &[u8]| event_state.handle_management_event(bytes));
+            let on_event = Rc::new(move |bytes: &[u8]| {
+                if event_state.client.connection_id() == connection_id {
+                    event_state.handle_management_event(bytes);
+                }
+            });
             let on_disconnect = Rc::new(move |reason: String| {
                 if disconnect_state.client.connection_id() != connection_id {
                     return;

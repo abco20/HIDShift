@@ -195,3 +195,47 @@ test("settings load in batches for visible targets and paired edits can be undon
   expect(globalReads.map((request) => request.slice(4, 7))).toEqual([[0, 0, 0]]);
   expect((await requests()).filter((request) => request[2] === 0x0c)).toHaveLength(0);
 });
+
+test("an older settings schema leaves destination status available", async ({ page }) => {
+  const requests: number[] = [];
+  await page.exposeFunction("recordManagementOpcode", (opcode: number) => requests.push(opcode));
+  await page.addInitScript(() => {
+    const device = Object.assign(new EventTarget(), {
+      async open() {},
+      async sendReport(_reportId: number, bytes: Uint8Array) {
+        const [, requestId, opcode] = bytes;
+        await (window as any).recordManagementOpcode(opcode);
+        const response = new Uint8Array(20);
+        response.set([1, requestId, 0]);
+        switch (opcode) {
+          case 0x01: // Status.
+            response.set([1, 11, 0, 0, 4], 3);
+            break;
+          case 0x0b: // Older settings schema with dual-S3 support.
+            response.set([6, 8, 1, 0, 43, 16, 4, 1, 0, 0, 0, 0, 3, 0, 1], 3);
+            break;
+          case 0x10: // Output target status.
+            response.set([9, 14, 0, 0, 0, 0], 3);
+            break;
+          default:
+            throw new Error(`Unexpected management opcode ${opcode}`);
+        }
+        device.dispatchEvent(Object.assign(new Event("inputreport"), {
+          reportId: 0x11,
+          data: new DataView(response.buffer),
+        }));
+      },
+    });
+    Object.defineProperty(navigator, "hid", {
+      value: Object.assign(new EventTarget(), {
+        async requestDevice() { return [device]; },
+      }),
+    });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connect with USB HID" }).click();
+  await expect.poll(() => requests).toContain(0x10);
+  await page.locator(".nav-button:visible").getByText("Settings", { exact: true }).click();
+  await expect(page.getByText("The device and app use different settings schemas.", { exact: false })).toBeVisible();
+  expect(requests).not.toContain(0x17);
+});

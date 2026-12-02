@@ -185,21 +185,33 @@ impl PendingRequest {
                 actual: response.request_id,
             });
         }
-        if let ManagementCommand::GetSettingsBatch {
-            target,
-            start_index,
-        } = self.request.command
-            && response.result == ManagementResult::Ok
-            && !matches!(response.payload,
-                ManagementResponsePayload::SettingsBatch(page)
-                    if page.target() == target && page.start_index() == start_index
-            )
+        if response.result == ManagementResult::Ok
+            && !self.matches_success_payload(response.payload)
         {
             return Err(ClientError::Protocol(
                 ManagementProtocolError::InvalidArgument,
             ));
         }
         Ok(response)
+    }
+
+    fn matches_success_payload(self, payload: ManagementResponsePayload) -> bool {
+        match self.request.command {
+            ManagementCommand::GetClientSession => {
+                matches!(payload, ManagementResponsePayload::ClientSession(_))
+            }
+            ManagementCommand::GetSchema => matches!(payload, ManagementResponsePayload::Schema(_)),
+            ManagementCommand::GetStatus => matches!(payload, ManagementResponsePayload::Status(_)),
+            ManagementCommand::GetSettingsBatch {
+                target,
+                start_index,
+            } => matches!(
+                payload,
+                ManagementResponsePayload::SettingsBatch(page)
+                    if page.target() == target && page.start_index() == start_index
+            ),
+            _ => true,
+        }
     }
 }
 
@@ -481,6 +493,56 @@ mod tests {
         );
         assert!(client.is_pending());
         assert!(client.accept(&response(7)).is_ok());
+    }
+
+    #[test]
+    fn successful_session_schema_and_status_reads_require_the_expected_payload() {
+        let mut client = ManagementClient::new(7);
+        let payloads = [
+            (
+                ManagementCommand::GetClientSession,
+                ManagementResponsePayload::ClientSession(hidshift::ManagementClientSession {
+                    host_id: Some(HostId(2)),
+                }),
+            ),
+            (
+                ManagementCommand::GetSchema,
+                ManagementResponsePayload::Schema(hidshift::ManagementSchema {
+                    version: 1,
+                    setting_count: 0,
+                    history_capacity: 16,
+                    usb_capacity: 16,
+                    hash: 0,
+                    firmware_major: 0,
+                    firmware_minor: 0,
+                    firmware_patch: 0,
+                    capabilities: 0,
+                }),
+            ),
+            (
+                ManagementCommand::GetStatus,
+                ManagementResponsePayload::Status(ManagementStatus::empty(4)),
+            ),
+        ];
+        for (command, expected) in payloads {
+            let request_id = client.begin(command).unwrap().request().request_id;
+            let wrong = ManagementResponse {
+                request_id,
+                result: ManagementResult::Ok,
+                payload: ManagementResponsePayload::None,
+            };
+            assert_eq!(
+                client.accept(&wrong.encode()),
+                Err(ClientError::Protocol(
+                    ManagementProtocolError::InvalidArgument
+                )),
+            );
+            let correct = ManagementResponse {
+                payload: expected,
+                ..wrong
+            };
+            assert_eq!(client.accept(&correct.encode()), Ok(correct));
+        }
     }
 
     #[test]

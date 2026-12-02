@@ -1,6 +1,5 @@
 use btleplug::api::{Peripheral as _, WriteType};
 use hidshift::{MANAGEMENT_EVENT_UUID, MANAGEMENT_RESPONSE_UUID, ManagementClientSession};
-use hidshift_client::ClientError;
 use uuid::Uuid;
 
 use super::*;
@@ -48,53 +47,58 @@ impl CompanionActor {
                 let _ = request.reply.send(Ok(response));
                 continue;
             }
-            if let Some(Connection::Usb(connection)) = self.connection.as_mut() {
-                let result = connection.request(&mut self.client, command);
-                match result {
-                    Ok(response) => {
-                        self.observe_response(command, response);
-                        let _ = request.reply.send(Ok(response));
-                    }
-                    Err(error) => {
-                        let _ = request.reply.send(Err(error));
-                        self.disconnect();
-                        return;
-                    }
-                }
-                continue;
-            }
-
-            let Some(Connection::Bluetooth(connection)) = self.connection.as_ref() else {
-                // Reject everything: a request left queued here blocks
-                // `promote_usb`, so the actor could never reconnect.
+            let Some(connection) = self.connection.as_ref() else {
                 let _ = request.reply.send(Err("disconnected".into()));
                 reject_requests(&mut self.queued, "disconnected");
                 return;
             };
-            match self.client.begin(command) {
-                Ok(pending) => match connection
-                    .peripheral
-                    .write(
-                        &connection.request,
-                        &pending.encode(),
-                        WriteType::WithResponse,
+            let pending = match self.client.begin(command) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    self.reply_to_request(request, Err(format!("{error:?}")));
+                    continue;
+                }
+            };
+            let deadline = tokio::time::Instant::now()
+                + match connection {
+                    Connection::Usb(_) => USB_REQUEST_TIMEOUT,
+                    Connection::Bluetooth(_) => REQUEST_TIMEOUT,
+                };
+            let result = match connection {
+                Connection::Usb(connection) => connection.send(pending),
+                Connection::Bluetooth(connection) => {
+                    let result = tokio::time::timeout_at(
+                        deadline,
+                        connection.peripheral.write(
+                            &connection.request,
+                            &pending.encode(),
+                            WriteType::WithResponse,
+                        ),
                     )
-                    .await
-                {
-                    Ok(()) => {
-                        self.current_request = Some(request);
-                        self.request_deadline = Some(tokio::time::Instant::now() + REQUEST_TIMEOUT);
+                    .await;
+                    match result {
+                        Ok(result) => result.map_err(|error| error.to_string()),
+                        Err(_) => Err("Bluetooth management write timed out".into()),
+                    }
+                }
+            };
+            match result {
+                Ok(()) => {
+                    self.current_request = Some(request);
+                    self.request_deadline = Some(deadline);
+                    if matches!(connection, Connection::Bluetooth(_)) {
                         self.response_read_deadline =
                             Some(tokio::time::Instant::now() + RESPONSE_READ_FALLBACK_DELAY);
+                    }
+                    return;
+                }
+                Err(error) => {
+                    self.client.cancel();
+                    self.reply_to_request(request, Err(error));
+                    if self.usb_connected() {
+                        self.disconnect();
                         return;
                     }
-                    Err(error) => {
-                        let _ = self.client.cancel();
-                        let _ = request.reply.send(Err(error.to_string()));
-                    }
-                },
-                Err(error) => {
-                    let _ = request.reply.send(Err(format!("{error:?}")));
                 }
             }
         }
@@ -113,20 +117,29 @@ impl CompanionActor {
             Ok(uuid) => uuid,
             Err(_) => return,
         };
-        let Ok(Some(response)) = accept_response_notification(
-            &mut self.client,
-            notification.uuid,
-            response_uuid,
-            &notification.value,
-        ) else {
+        if notification.uuid == response_uuid {
+            self.accept_response(&notification.value).await;
+        }
+    }
+
+    async fn accept_response(&mut self, bytes: &[u8]) {
+        if self.current_request.is_none() {
             return;
-        };
-        self.complete_response(response).await;
+        }
+        match self.client.accept_notification(bytes) {
+            Ok(Some(response)) => self.complete_request(Ok(response)).await,
+            Ok(None) => {}
+            Err(error) => {
+                self.complete_request(Err(format!("firmware response rejected: {error:?}")))
+                    .await
+            }
+        }
     }
 
     pub(super) async fn hid_event(&mut self, event: NativeHidEvent) {
         match event {
             NativeHidEvent::Management(bytes) => self.management_event(&bytes).await,
+            NativeHidEvent::Response(bytes) => self.accept_response(&bytes).await,
             NativeHidEvent::Disconnected(error) => {
                 eprintln!("USB HID management connection closed: {error}");
                 self.disconnect();
@@ -146,29 +159,55 @@ impl CompanionActor {
         let Some(Connection::Bluetooth(connection)) = self.connection.as_ref() else {
             return;
         };
-        let response = connection.peripheral.read(&connection.response).await;
-        if let Ok(bytes) = response
+        let Some(deadline) = self.request_deadline else {
+            return;
+        };
+        // The value may still be empty or belong to an older request.
+        let response =
+            tokio::time::timeout_at(deadline, connection.peripheral.read(&connection.response))
+                .await;
+        if let Ok(Ok(bytes)) = response
             && let Ok(Some(response)) = self.client.accept_notification(&bytes)
         {
-            self.complete_response(response).await;
+            self.complete_request(Ok(response)).await;
         }
-        // A read is only a one-shot fallback for a notification lost around
-        // subscription setup. Repeated ATT reads keep an otherwise idle host
-        // connection active and can steal radio events from the HID target.
     }
 
-    async fn complete_response(&mut self, response: ManagementResponse) {
+    pub(super) async fn complete_request(&mut self, result: Result<ManagementResponse, String>) {
+        self.client.cancel();
         self.request_deadline = None;
         self.response_read_deadline = None;
         if let Some(request) = self.current_request.take() {
-            self.observe_response(request.command, response);
-            let _ = request.reply.send(Ok(response));
+            self.reply_to_request(request, result);
         }
         self.start_next().await;
     }
 
-    fn observe_response(&mut self, command: ManagementCommand, response: ManagementResponse) {
-        self.cache.observe(command, response);
+    fn reply_to_request(
+        &mut self,
+        request: QueuedRequest,
+        result: Result<ManagementResponse, String>,
+    ) {
+        if let Ok(response) = result {
+            self.cache.observe(request.command, response);
+            if response.result == ManagementResult::Ok {
+                self.observe_response(response);
+            }
+        }
+        if !result
+            .as_ref()
+            .is_ok_and(|response| response.result == ManagementResult::Ok)
+            && matches!(request.command, ManagementCommand::SelectOutputTarget(_))
+        {
+            self.route_switch_pending = false;
+            self.auto_notification = None;
+        }
+        if let Err(Err(error)) = request.reply.send(result) {
+            eprintln!("management request {:?}: {error}", request.command);
+        }
+    }
+
+    fn observe_response(&mut self, response: ManagementResponse) {
         match response.payload {
             ManagementResponsePayload::ClientSession(ManagementClientSession {
                 host_id: Some(host),
@@ -176,6 +215,7 @@ impl CompanionActor {
             ManagementResponsePayload::ClientSession(ManagementClientSession { host_id: None }) => {
             }
             ManagementResponsePayload::Status(status) => {
+                self.reconnect_backoff.reset();
                 let changed = self.status != Some(status);
                 for (index, host) in status.hosts.iter().enumerate() {
                     if !host.known {
@@ -253,16 +293,4 @@ impl CompanionActor {
 
 pub(super) fn parse_uuid(value: &str) -> Result<Uuid, String> {
     Uuid::parse_str(value).map_err(|error| error.to_string())
-}
-
-pub(super) fn accept_response_notification(
-    client: &mut ManagementClient,
-    notification_uuid: Uuid,
-    response_uuid: Uuid,
-    bytes: &[u8],
-) -> Result<Option<ManagementResponse>, ClientError> {
-    if notification_uuid != response_uuid {
-        return Ok(None);
-    }
-    client.accept_notification(bytes)
 }

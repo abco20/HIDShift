@@ -5,11 +5,11 @@ use std::sync::Arc;
 use btleplug::api::{
     Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
 };
-use btleplug::platform::{Manager, Peripheral};
+use btleplug::platform::{Adapter, Manager, Peripheral};
 use futures_util::Stream;
 use hidshift::{
     HostId, MANAGEMENT_EVENT_UUID, MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_UUID,
-    MANAGEMENT_SERVICE_UUID, ManagementCommand, ManagementResponsePayload,
+    MANAGEMENT_SERVICE_UUID, ManagementCommand, ManagementResponsePayload, ManagementResult,
 };
 use hidshift_client::ManagementClient;
 use uuid::Uuid;
@@ -48,12 +48,11 @@ pub struct NativeBluetooth {
     pub peripheral: Peripheral,
     pub request: Characteristic,
     pub response: Characteristic,
-    pub notifications: Option<NotificationStream>,
 }
 
 impl NativeBluetooth {
-    pub async fn connect(manager: &BluetoothManager) -> Result<Self, String> {
-        let mut connection = Self::connect_transport(manager).await?;
+    pub async fn connect(manager: &BluetoothManager) -> Result<(Self, NotificationStream), String> {
+        let connection = Self::connect_transport(manager).await?;
         let event = characteristic(&connection.peripheral, MANAGEMENT_EVENT_UUID)?;
         let notifications = connection
             .peripheral
@@ -70,51 +69,29 @@ impl NativeBluetooth {
             .subscribe(&event)
             .await
             .map_err(|error| error.to_string())?;
-        connection.notifications = Some(Box::pin(notifications));
-        Ok(connection)
+        Ok((connection, Box::pin(notifications)))
     }
 
     async fn connect_transport(manager: &BluetoothManager) -> Result<Self, String> {
-        let adapter = manager
-            .get()
-            .await?
-            .adapters()
-            .await
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .next()
-            .ok_or("no Bluetooth adapter")?;
-        let service_uuid = parse_uuid(MANAGEMENT_SERVICE_UUID)?;
-        adapter
-            .start_scan(ScanFilter {
-                services: vec![service_uuid],
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        tokio::time::sleep(core::time::Duration::from_secs(2)).await;
-        let mut selected = None;
-        for peripheral in adapter
-            .peripherals()
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            let properties = peripheral
-                .properties()
+        let adapter = first_adapter(manager).await?;
+        let service = parse_uuid(MANAGEMENT_SERVICE_UUID)?;
+        let peripheral = if let Some(peripheral) = find_peripheral(&adapter, service, true).await? {
+            peripheral
+        } else {
+            adapter
+                .start_scan(ScanFilter {
+                    services: vec![service],
+                })
                 .await
                 .map_err(|error| error.to_string())?;
-            if properties.as_ref().is_some_and(|properties| {
-                properties.local_name.as_deref() == Some("HIDShift")
-                    || properties.services.contains(&service_uuid)
-            }) {
-                selected = Some(peripheral);
-                break;
-            }
-        }
-        adapter
-            .stop_scan()
-            .await
-            .map_err(|error| error.to_string())?;
-        let peripheral = selected.ok_or("HIDShift not found")?;
+            tokio::time::sleep(core::time::Duration::from_secs(2)).await;
+            let selected = find_peripheral(&adapter, service, false).await;
+            adapter
+                .stop_scan()
+                .await
+                .map_err(|error| error.to_string())?;
+            selected?.ok_or("HIDShift not found")?
+        };
         if !peripheral
             .is_connected()
             .await
@@ -125,51 +102,90 @@ impl NativeBluetooth {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        peripheral
-            .discover_services()
-            .await
-            .map_err(|error| error.to_string())?;
-        let request = characteristic(&peripheral, MANAGEMENT_REQUEST_UUID)?;
-        let response = characteristic(&peripheral, MANAGEMENT_RESPONSE_UUID)?;
-        Ok(Self {
-            peripheral,
-            request,
-            response,
-            notifications: None,
-        })
+        services(peripheral).await
+    }
+
+    pub async fn link_lost(&self) -> bool {
+        matches!(
+            tokio::time::timeout(
+                core::time::Duration::from_millis(500),
+                self.peripheral.is_connected(),
+            )
+            .await,
+            Ok(Ok(false))
+        )
     }
 
     pub async fn probe_local_host(manager: BluetoothManager) -> Result<Option<HostId>, String> {
-        // The Linux btleplug backend's notification stream currently panics
-        // while asynchronously removing D-Bus match rules when a short-lived
-        // stream is dropped. The identity probe only needs one response, so
-        // subscribe for CCCD state and read the response value instead of
-        // creating a notification stream.
-        let connection = Self::connect_transport(&manager).await?;
-        connection
-            .peripheral
-            .subscribe(&connection.response)
+        tokio::time::timeout(core::time::Duration::from_secs(3), async {
+            let adapter = first_adapter(&manager).await?;
+            let Some(peripheral) =
+                find_peripheral(&adapter, parse_uuid(MANAGEMENT_SERVICE_UUID)?, true).await?
+            else {
+                return Ok(None);
+            };
+            // Wired management may identify an existing OS BLE link with a readback.
+            // Changing CCCD here can interfere with a subsequent management session.
+            let connection = services(peripheral).await?;
+            probe_local_host_by_readback(
+                &connection.peripheral,
+                &connection.request,
+                &connection.response,
+            )
             .await
-            .map_err(|error| error.to_string())?;
-        let result = probe_local_host_by_readback(
-            &connection.peripheral,
-            &connection.request,
-            &connection.response,
-        )
-        .await;
-        let unsubscribe = connection
-            .peripheral
-            .unsubscribe(&connection.response)
-            .await
-            .map_err(|error| error.to_string());
-        match (result, unsubscribe) {
-            (Ok(host), _) => Ok(host),
-            (Err(error), Ok(())) => Err(error),
-            (Err(error), Err(unsubscribe_error)) => {
-                Err(format!("{error}; unsubscribe failed: {unsubscribe_error}"))
-            }
+        })
+        .await
+        .map_err(|_| "Bluetooth identity request timed out".to_string())?
+    }
+}
+
+async fn first_adapter(manager: &BluetoothManager) -> Result<Adapter, String> {
+    manager
+        .get()
+        .await?
+        .adapters()
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no Bluetooth adapter".to_string())
+}
+
+async fn find_peripheral(
+    adapter: &Adapter,
+    service: Uuid,
+    connected_only: bool,
+) -> Result<Option<Peripheral>, String> {
+    for peripheral in adapter
+        .peripherals()
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        let Ok(Some(properties)) = peripheral.properties().await else {
+            continue;
+        };
+        if (properties.local_name.as_deref() == Some("HIDShift")
+            || properties.services.contains(&service))
+            && (!connected_only || matches!(peripheral.is_connected().await, Ok(true)))
+        {
+            return Ok(Some(peripheral));
         }
     }
+    Ok(None)
+}
+
+async fn services(peripheral: Peripheral) -> Result<NativeBluetooth, String> {
+    peripheral
+        .discover_services()
+        .await
+        .map_err(|error| error.to_string())?;
+    let request = characteristic(&peripheral, MANAGEMENT_REQUEST_UUID)?;
+    let response = characteristic(&peripheral, MANAGEMENT_RESPONSE_UUID)?;
+    Ok(NativeBluetooth {
+        peripheral,
+        request,
+        response,
+    })
 }
 
 async fn probe_local_host_by_readback(
@@ -185,17 +201,21 @@ async fn probe_local_host_by_readback(
         .write(request, &pending.encode(), WriteType::WithResponse)
         .await
         .map_err(|error| error.to_string())?;
-    let deadline = tokio::time::Instant::now() + core::time::Duration::from_secs(3);
+    tokio::time::sleep(core::time::Duration::from_millis(50)).await;
     loop {
-        if tokio::time::Instant::now() >= deadline {
-            return Err("Bluetooth identity request timed out".into());
-        }
         let bytes = peripheral
             .read(response)
             .await
             .map_err(|error| error.to_string())?;
         if let Ok(Some(response)) = client.accept_notification(&bytes) {
-            return Ok(client_session_host(response.payload));
+            return if response.result == ManagementResult::Ok {
+                Ok(client_session_host(response.payload))
+            } else {
+                Err(format!(
+                    "Bluetooth identity request failed: {:?}",
+                    response.result
+                ))
+            };
         }
         tokio::time::sleep(core::time::Duration::from_millis(50)).await;
     }

@@ -126,6 +126,7 @@ enum AutoRouteNotification {
     Silent,
 }
 
+const USB_REQUEST_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(3);
 const REQUEST_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
 const RESPONSE_READ_FALLBACK_DELAY: core::time::Duration = core::time::Duration::from_millis(250);
 const RECONNECT_BACKOFF_STEPS: [core::time::Duration; 5] = [
@@ -255,11 +256,7 @@ impl CompanionActor {
                     let _ = self.connect().await;
                 },
                 _ = async { tokio::time::sleep_until(self.request_deadline.expect("guarded")).await }, if self.request_deadline.is_some() => {
-                    let _ = self.client.cancel();
-                    self.request_deadline = None;
-                    self.response_read_deadline = None;
-                    if let Some(request) = self.current_request.take() { let _ = request.reply.send(Err("management request timed out".into())); }
-                    self.disconnect();
+                    self.complete_request(Err("management request timed out".into())).await;
                 }
                 _ = async { tokio::time::sleep_until(self.response_read_deadline.expect("guarded")).await }, if self.response_read_deadline.is_some() => {
                     self.read_response_fallback().await;
@@ -267,7 +264,14 @@ impl CompanionActor {
                 _ = reconciliation.tick(), if self.usb_connected() && self.current_request.is_none() => {
                     self.queue_summary().await;
                 }
-                _ = maintenance.tick() => self.start_maintenance_probes(),
+                _ = maintenance.tick() => {
+                    if let Some(Connection::Bluetooth(connection)) = self.connection.as_ref()
+                        && connection.link_lost().await
+                    {
+                        self.disconnect();
+                    }
+                    self.start_maintenance_probes();
+                },
                 result = async { self.usb_probe.as_mut().expect("guarded").await }, if self.usb_probe.is_some() => {
                     self.usb_probe = None;
                     if let Ok(Ok(connection)) = result {
@@ -339,13 +343,13 @@ impl CompanionActor {
     }
 
     async fn connect_bluetooth(&mut self) -> Result<(), String> {
-        // The identity probe releases its response subscription before the
-        // long-lived Bluetooth connection subscribes to the same characteristic.
+        // Let the identity read finish before starting another management
+        // exchange on the same peripheral.
         if let Some(probe) = self.ble_identity_probe.take() {
             let _ = probe.await;
         }
-        let mut connection = NativeBluetooth::connect(&self.bluetooth).await?;
-        self.notifications = connection.notifications.take();
+        let (connection, notifications) = NativeBluetooth::connect(&self.bluetooth).await?;
+        self.notifications = Some(notifications);
         self.connection = Some(Connection::Bluetooth(connection));
         self.connection_established();
         Ok(())
@@ -353,7 +357,6 @@ impl CompanionActor {
 
     fn connection_established(&mut self) {
         self.reconnect_deadline = None;
-        self.reconnect_backoff.reset();
     }
 
     fn schedule_reconnect(&mut self) {
@@ -475,7 +478,10 @@ impl CompanionActor {
     }
 
     async fn promote_usb(&mut self, mut connection: NativeHid) {
-        if self.current_request.is_some() || !self.queued.is_empty() {
+        if !matches!(self.connection, Some(Connection::Bluetooth(_)))
+            || self.current_request.is_some()
+            || !self.queued.is_empty()
+        {
             return;
         }
         self.hid_events = connection.take_events();
@@ -766,22 +772,7 @@ fn target_change_notification_body(
 
 #[cfg(test)]
 mod tests {
-    use super::management::{accept_response_notification, parse_uuid};
     use super::*;
-    use hidshift::MANAGEMENT_RESPONSE_UUID;
-    use hidshift::{
-        MANAGEMENT_RESPONSE_LEN, ManagementResponsePayload, ManagementResult, ManagementStatus,
-    };
-    use uuid::Uuid;
-
-    fn response(request_id: u8) -> [u8; MANAGEMENT_RESPONSE_LEN] {
-        ManagementResponse {
-            request_id,
-            result: ManagementResult::Ok,
-            payload: ManagementResponsePayload::Status(ManagementStatus::empty(4)),
-        }
-        .encode()
-    }
 
     #[test]
     fn rejecting_pending_requests_answers_every_queued_reply() {
@@ -806,29 +797,6 @@ mod tests {
         for mut receiver in receivers {
             assert_eq!(receiver.try_recv().unwrap(), Err("disconnected".into()));
         }
-    }
-
-    #[test]
-    fn only_expected_management_response_completes_the_pending_request() {
-        let response_uuid = parse_uuid(MANAGEMENT_RESPONSE_UUID).unwrap();
-        let hid_uuid = Uuid::parse_str("00002a4d-0000-1000-8000-00805f9b34fb").unwrap();
-        let mut client = ManagementClient::new(7);
-        client.begin(ManagementCommand::GetStatus).unwrap();
-
-        assert_eq!(
-            accept_response_notification(&mut client, hid_uuid, response_uuid, &response(7)),
-            Ok(None)
-        );
-        assert_eq!(
-            accept_response_notification(&mut client, response_uuid, response_uuid, &response(6)),
-            Ok(None)
-        );
-        assert!(client.is_pending());
-        assert_eq!(
-            accept_response_notification(&mut client, response_uuid, response_uuid, &response(7)),
-            Ok(Some(ManagementResponse::decode(&response(7)).unwrap()))
-        );
-        assert!(!client.is_pending());
     }
 
     #[test]

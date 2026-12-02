@@ -44,6 +44,9 @@ impl AppState {
     }
 
     pub fn setting_section(&self, target: SettingTarget, flags: u8) -> SectionState {
+        if self.settings_schema_mismatched() {
+            return SectionState::Failed;
+        }
         if self.settings.with(|values| {
             descriptors(target, flags)
                 .all(|descriptor| find_setting(values, descriptor.id, target).is_some())
@@ -56,6 +59,11 @@ impl AppState {
         } else {
             SectionState::Loading
         }
+    }
+
+    pub fn settings_schema_mismatched(&self) -> bool {
+        self.schema
+            .with(|schema| schema.is_some_and(|schema| !schema.matches_settings_schema()))
     }
 
     pub fn target_expanded(&self, target: SettingTarget) -> bool {
@@ -111,7 +119,11 @@ impl AppState {
     }
 
     pub(super) fn load_visible_settings(&self, fresh: bool) {
-        if !self.connected.get_untracked() || self.schema.get_untracked().is_none() {
+        if !self.connected.get_untracked()
+            || !self.schema.with_untracked(|schema| {
+                schema.is_some_and(|schema| schema.matches_settings_schema())
+            })
+        {
             return;
         }
         if self.page.get_untracked() == Page::Settings {

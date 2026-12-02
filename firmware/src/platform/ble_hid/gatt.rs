@@ -1,10 +1,10 @@
-use super::connection::report_ble_disconnected;
+use super::connection::record_ble_disconnected;
 use super::{BLE_ATTRIBUTE_TABLE_SIZE, BLE_CONNECTIONS_MAX, BLE_DEVICE_NAME};
 use crate::telemetry;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_time::Instant;
 use hidshift::ble::runtime::{
-    BleHidAttributeHandles, gatt_write_message, security_changed_message,
+    BleHidAttributeHandles, BleManagementReadback, gatt_write_message, security_changed_message,
 };
 use hidshift::ids::HostId;
 use hidshift::management::{
@@ -18,6 +18,7 @@ use hidshift::reports::{
 };
 use hidshift::runtime::message::ControlMessage;
 use static_cell::StaticCell;
+use trouble_host::att::{AttClient, AttReq, AttRsp};
 use trouble_host::prelude::*;
 
 // The GATT macro generates service fields that are consumed through generated
@@ -130,22 +131,31 @@ pub(super) enum ConnectionProgress {
     Disconnected { reason: u8 },
 }
 
+// One GATT event can publish a write plus an encryption update, or a
+// disconnect plus its diagnostic. The connection loop drains these in order.
+pub(super) type GattPublications = heapless::Deque<ControlMessage, 2>;
+
 pub(super) async fn process_gatt_event<P>(
+    event: GattConnectionEvent<'_, '_, P>,
     slot: usize,
     host_id: HostId,
     conn: &GattConnection<'_, '_, P>,
     server: &Server<'_>,
-    sender: crate::runtime_task::ControlSender,
+    publications: &mut GattPublications,
     encryption_reported: &mut bool,
+    management_response: &mut BleManagementReadback,
 ) -> ConnectionProgress
 where
     P: PacketPool,
 {
-    let event = conn.next().await;
     match event {
         GattConnectionEvent::Disconnected { reason } => {
             let reason = u8::from(reason);
-            let active = report_ble_disconnected(host_id, reason, sender).await;
+            let active = record_ble_disconnected(host_id);
+            let _ = publications.push_back(hidshift::ble::runtime::disconnected_message(host_id));
+            let _ = publications.push_back(ControlMessage::DiagnosticsEvent(
+                hidshift::runtime::RuntimeDiagnosticsEvent::BleDisconnected { host_id, reason },
+            ));
             log::info!(
                 "firmware: ble slot {} disconnected reason=0x{:02x} active_ble={}",
                 slot,
@@ -159,6 +169,22 @@ where
             // queue before acknowledging a GATT request: USB input can legitimately
             // fill that queue and used to stall descriptor reads and CCCD writes.
             let runtime_message = match event {
+                GattEvent::Read(event) if event.handle() == server.management.response.handle => {
+                    let response = match event.payload().incoming() {
+                        AttClient::Request(AttReq::ReadBlob { offset, .. }) => management_response
+                            .value(offset)
+                            .map(|data| AttRsp::ReadBlob { data }),
+                        _ => management_response
+                            .value(0)
+                            .map(|data| AttRsp::Read { data }),
+                    };
+                    if let Some(response) = response {
+                        let _ = event.into_payload().reply(response).await;
+                    } else if let Ok(reply) = event.reject(AttErrorCode::INVALID_OFFSET) {
+                        reply.send().await;
+                    }
+                    None
+                }
                 GattEvent::Read(event) => {
                     if let Ok(reply) = event.accept() {
                         reply.send().await;
@@ -183,11 +209,14 @@ where
                     } else {
                         let message = if event.handle() == server.management.request.handle {
                             match ManagementRequest::decode(event.data()) {
-                                Ok(request) => Some(ControlMessage::ManagementRequest {
-                                    destination: ManagementDestination::Ble(host_id),
-                                    request,
-                                    now_ms: Instant::now().as_millis(),
-                                }),
+                                Ok(request) => {
+                                    management_response.clear();
+                                    Some(ControlMessage::ManagementRequest {
+                                        destination: ManagementDestination::Ble(host_id),
+                                        request,
+                                        now_ms: Instant::now().as_millis(),
+                                    })
+                                }
                                 Err(err) => {
                                     log::warn!(
                                         "firmware: invalid management request slot={} err={:?}",
@@ -218,7 +247,14 @@ where
                                 }
                             }
                         };
-                        if let Ok(reply) = event.accept() {
+                        let reply = if event.handle() == server.management.request.handle
+                            && message.is_none()
+                        {
+                            event.reject(AttErrorCode::INVALID_ATTRIBUTE_VALUE_LENGTH)
+                        } else {
+                            event.accept()
+                        };
+                        if let Ok(reply) = reply {
                             reply.send().await;
                         }
                         message
@@ -234,9 +270,9 @@ where
 
             // Once the peer has its ATT response, backpressure here is safe.
             if let Some(message) = runtime_message {
-                sender.send(message).await;
+                let _ = publications.push_back(message);
             }
-            if report_encryption_if_ready(slot, conn, sender, host_id, encryption_reported).await {
+            if report_encryption_if_ready(slot, conn, publications, host_id, encryption_reported) {
                 ConnectionProgress::SecurityEstablished { bond_ready: false }
             } else {
                 ConnectionProgress::Stay
@@ -258,16 +294,14 @@ where
                     bond.security_level
                 );
             }
-            sender
-                .send(security_changed_message(
-                    host_id,
-                    security_level.encrypted(),
-                    bonded,
-                    bond.map(|bond| {
-                        crate::platform::ble_bonds::from_trouble(bond, conn.raw().peer_addr_kind())
-                    }),
-                ))
-                .await;
+            let _ = publications.push_back(security_changed_message(
+                host_id,
+                security_level.encrypted(),
+                bonded,
+                bond.map(|bond| {
+                    crate::platform::ble_bonds::from_trouble(bond, conn.raw().peer_addr_kind())
+                }),
+            ));
             log::info!(
                 "firmware: ble slot {} pairing complete level={:?} bonded={}",
                 slot,
@@ -317,10 +351,10 @@ where
     }
 }
 
-async fn report_encryption_if_ready<P>(
+fn report_encryption_if_ready<P>(
     slot: usize,
     conn: &GattConnection<'_, '_, P>,
-    sender: crate::runtime_task::ControlSender,
+    publications: &mut GattPublications,
     host_id: HostId,
     encryption_reported: &mut bool,
 ) -> bool
@@ -338,9 +372,7 @@ where
                 slot,
                 level
             );
-            sender
-                .send(security_changed_message(host_id, true, false, None))
-                .await;
+            let _ = publications.push_back(security_changed_message(host_id, true, false, None));
             true
         }
         Ok(_) => false,

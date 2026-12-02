@@ -1,8 +1,32 @@
 use crate::ble::BleHidAttribute;
 use crate::ids::HostId;
+use crate::management::{MANAGEMENT_RESPONSE_LEN, ManagementResponse};
 use crate::runtime::message::ControlMessage;
 use crate::runtime::message::{RuntimeBleGattWrite, RuntimeBleHostEvent, RuntimeInputMessageError};
 use crate::storage::StoredBond;
+
+/// The ATT readback value for one physical connection.
+#[derive(Default)]
+pub struct BleManagementReadback([u8; MANAGEMENT_RESPONSE_LEN]);
+
+impl BleManagementReadback {
+    pub const fn new() -> Self {
+        Self([0; MANAGEMENT_RESPONSE_LEN])
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    pub fn store(&mut self, response: ManagementResponse) -> &[u8; MANAGEMENT_RESPONSE_LEN] {
+        self.0 = response.encode();
+        &self.0
+    }
+
+    pub fn value(&self, offset: u16) -> Option<&[u8]> {
+        self.0.get(usize::from(offset)..)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BleHidAttributeHandles {
@@ -162,5 +186,33 @@ mod tests {
             gatt_write_message(HostId(1), true, HANDLES, 20, &[0, 1, 2]),
             Err(RuntimeInputMessageError::BleGattWriteTooLong)
         );
+    }
+}
+
+#[cfg(test)]
+mod management_readback_tests {
+    use super::*;
+    use crate::management::{ManagementResponsePayload, ManagementResult};
+
+    #[test]
+    fn management_readback_is_connection_local_and_cleared_for_the_next_write() {
+        let mut first = BleManagementReadback::new();
+        let mut second = BleManagementReadback::new();
+        let response = |request_id| ManagementResponse {
+            request_id,
+            result: ManagementResult::Ok,
+            payload: ManagementResponsePayload::None,
+        };
+        first.store(response(7));
+        second.store(response(9));
+
+        assert_eq!(first.value(0), Some(response(7).encode().as_slice()));
+        assert_eq!(second.value(0), Some(response(9).encode().as_slice()));
+        assert_eq!(first.value(1), Some(&response(7).encode()[1..]));
+        assert_eq!(first.value(21), None);
+
+        first.clear();
+        assert_eq!(first.value(0), Some(&[0; MANAGEMENT_RESPONSE_LEN][..]));
+        assert_eq!(second.value(0), Some(response(9).encode().as_slice()));
     }
 }
