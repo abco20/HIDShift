@@ -1,4 +1,6 @@
-use crate::ids::{DeviceId, InterfaceId};
+use heapless::Vec;
+
+use crate::ids::{DeviceId, InterfaceId, ReportId};
 
 use super::{
     ConsumerState, InputError, MouseButtons, PhysicalInputState, PhysicalKeyboardState,
@@ -6,59 +8,76 @@ use super::{
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct DeviceInputState {
+struct ReportInputState {
     device_id: DeviceId,
     interface_id: InterfaceId,
+    report_id: Option<ReportId>,
     keyboard: PhysicalKeyboardState,
     mouse_buttons: MouseButtons,
     consumer: ConsumerState,
     consumer_generation: u64,
 }
 
-impl DeviceInputState {
-    const fn new(device_id: DeviceId, interface_id: InterfaceId) -> Self {
+impl ReportInputState {
+    const fn new(frame: &StandardInputFrame, report_id: Option<ReportId>) -> Self {
         Self {
-            device_id,
-            interface_id,
+            device_id: frame.device_id,
+            interface_id: frame.interface_id,
+            report_id,
             keyboard: PhysicalKeyboardState::new(),
             mouse_buttons: MouseButtons::empty(),
             consumer: ConsumerState::new(),
             consumer_generation: 0,
         }
     }
+
+    fn is_neutral(&self) -> bool {
+        self.keyboard.modifiers.is_empty()
+            && self.keyboard.keys().is_empty()
+            && self.mouse_buttons == MouseButtons::empty()
+            && self.consumer.active.is_none()
+    }
 }
 
+/// Tracks one report per interface and a shared pool for additional held reports.
+/// The default pool keeps the embedded data plane within its state size budget.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InputAggregator<const DEVICES: usize> {
-    devices: [Option<DeviceInputState>; DEVICES],
+pub struct InputAggregator<const DEVICES: usize, const ADDITIONAL_REPORTS: usize = 1> {
+    interfaces: [Option<ReportInputState>; DEVICES],
+    additional_reports: Vec<ReportInputState, ADDITIONAL_REPORTS>,
     aggregate: PhysicalInputState,
-    active_devices: usize,
+    active_sources: usize,
     next_consumer_generation: u64,
 }
 
-pub(crate) struct PreparedInputFrame<const DEVICES: usize> {
+pub(crate) struct PreparedInputFrame<const DEVICES: usize, const ADDITIONAL_REPORTS: usize = 1> {
     index: Option<usize>,
-    entry: Option<DeviceInputState>,
+    entry: Option<ReportInputState>,
     aggregate: Option<PhysicalInputState>,
-    active_devices: usize,
+    active_sources: usize,
     next_consumer_generation: u64,
 }
 
-impl<const DEVICES: usize> PreparedInputFrame<DEVICES> {
+impl<const DEVICES: usize, const ADDITIONAL_REPORTS: usize>
+    PreparedInputFrame<DEVICES, ADDITIONAL_REPORTS>
+{
     pub(crate) fn aggregate<'a>(
         &'a self,
-        current: &'a InputAggregator<DEVICES>,
+        current: &'a InputAggregator<DEVICES, ADDITIONAL_REPORTS>,
     ) -> &'a PhysicalInputState {
         self.aggregate.as_ref().unwrap_or(&current.aggregate)
     }
 }
 
-impl<const DEVICES: usize> InputAggregator<DEVICES> {
+impl<const DEVICES: usize, const ADDITIONAL_REPORTS: usize>
+    InputAggregator<DEVICES, ADDITIONAL_REPORTS>
+{
     pub const fn new() -> Self {
         Self {
-            devices: [None; DEVICES],
+            interfaces: [None; DEVICES],
+            additional_reports: Vec::new(),
             aggregate: PhysicalInputState::new(),
-            active_devices: 0,
+            active_sources: 0,
             next_consumer_generation: 1,
         }
     }
@@ -73,42 +92,62 @@ impl<const DEVICES: usize> InputAggregator<DEVICES> {
         Ok(())
     }
 
+    /// Applies a numbered HID report. Each report ID owns its held inputs
+    /// independently within the interface. Returns `DeviceCapacity` if the
+    /// interface slots or shared pool for additional held reports are full.
+    pub fn apply_report_frame(
+        &mut self,
+        report_id: ReportId,
+        frame: &StandardInputFrame,
+    ) -> Result<(), InputError> {
+        let prepared = self.prepare_report_frame(Some(report_id), frame)?;
+        self.commit_frame(prepared);
+        Ok(())
+    }
+
     pub(crate) fn prepare_frame(
         &self,
         frame: &StandardInputFrame,
-    ) -> Result<PreparedInputFrame<DEVICES>, InputError> {
-        // Relative movement is deliberately not persistent aggregator state.
-        // An otherwise empty movement frame must not consume a device slot.
-        let existing_index = interface_index(&self.devices, frame.interface_id);
-        let existing_buttons = existing_index
-            .and_then(|index| self.devices[index].as_ref())
-            .map(|entry| entry.mouse_buttons)
-            .unwrap_or_else(MouseButtons::empty);
+    ) -> Result<PreparedInputFrame<DEVICES, ADDITIONAL_REPORTS>, InputError> {
+        self.prepare_report_frame(None, frame)
+    }
+
+    pub(crate) fn prepare_report_frame(
+        &self,
+        report_id: Option<ReportId>,
+        frame: &StandardInputFrame,
+    ) -> Result<PreparedInputFrame<DEVICES, ADDITIONAL_REPORTS>, InputError> {
+        let same_interface = |entry: &ReportInputState| {
+            entry.device_id == frame.device_id && entry.interface_id == frame.interface_id
+        };
+        let interface_index = self
+            .interfaces
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(same_interface));
+        let existing_index = interface_index.and_then(|index| {
+            if self.interfaces[index].is_some_and(|entry| entry.report_id == report_id) {
+                Some(index)
+            } else {
+                self.additional_reports
+                    .iter()
+                    .position(|entry| same_interface(entry) && entry.report_id == report_id)
+                    .map(|index| DEVICES + index)
+            }
+        });
+        let existing = existing_index.and_then(|index| self.entry(index));
+        let existing_buttons =
+            existing.map_or_else(MouseButtons::empty, |entry| entry.mouse_buttons);
         let buttons_changed = frame
             .mouse
             .is_some_and(|mouse| mouse.buttons != existing_buttons);
+        // Relative movement alone does not need a persistent slot.
         if frame.keyboard.is_none() && frame.consumer.is_none() && !buttons_changed {
-            return Ok(PreparedInputFrame {
-                index: None,
-                entry: None,
-                aggregate: None,
-                active_devices: self.active_devices,
-                next_consumer_generation: self.next_consumer_generation,
-            });
+            return Ok(self.unchanged_frame());
         }
 
-        let index = match existing_index {
-            Some(index) => index,
-            None => self
-                .devices
-                .iter()
-                .position(Option::is_none)
-                .ok_or(InputError::DeviceCapacity)?,
-        };
-
-        let mut next_entry = self.devices[index]
-            .unwrap_or_else(|| DeviceInputState::new(frame.device_id, frame.interface_id));
-
+        let mut next_entry = existing
+            .copied()
+            .unwrap_or_else(|| ReportInputState::new(frame, report_id));
         if let Some(keyboard) = &frame.keyboard {
             next_entry.keyboard.replace_with_frame(keyboard)?;
         }
@@ -120,35 +159,64 @@ impl<const DEVICES: usize> InputAggregator<DEVICES> {
             next_entry.consumer_generation = self.next_consumer_generation;
         }
 
-        let mut aggregate = self.aggregate;
-        let is_only_active_interface =
-            self.active_devices == 0 || (self.active_devices == 1 && existing_index.is_some());
-        if frame.keyboard.is_some() {
-            if is_only_active_interface {
-                aggregate.keyboard = next_entry.keyboard;
-            } else {
-                rebuild_keyboard_replacing(&self.devices, index, &next_entry, &mut aggregate)?;
+        let neutral = report_id.is_some() && next_entry.is_neutral();
+        if neutral && existing_index.is_none() {
+            return Ok(self.unchanged_frame());
+        }
+        let index = match (existing_index, interface_index) {
+            (Some(index), _) => index,
+            (None, Some(index))
+                if self.interfaces[index]
+                    .is_some_and(|entry| entry.report_id.is_some() && entry.is_neutral()) =>
+            {
+                index
             }
+            (None, Some(_)) if !self.additional_reports.is_full() => {
+                DEVICES + self.additional_reports.len()
+            }
+            (None, Some(_)) => return Err(InputError::DeviceCapacity),
+            (None, None) => self
+                .interfaces
+                .iter()
+                .position(Option::is_none)
+                .ok_or(InputError::DeviceCapacity)?,
+        };
+        // Retain the interface slot until detach, and recycle released report slots.
+        let replacement = (index < DEVICES || !neutral).then_some(next_entry);
+        let occupied = self.entry(index).is_some();
+
+        let mut aggregate = self.aggregate;
+        let only_source = self.active_sources == usize::from(occupied);
+        if frame.keyboard.is_some() {
+            aggregate.keyboard = if only_source {
+                next_entry.keyboard
+            } else {
+                rebuild_keyboard(self.entries_replacing(index, replacement.as_ref()))?
+            };
         }
         if buttons_changed {
-            if is_only_active_interface {
-                aggregate.mouse.buttons = next_entry.mouse_buttons;
+            aggregate.mouse.buttons = if only_source {
+                next_entry.mouse_buttons
             } else {
-                rebuild_mouse_buttons_replacing(&self.devices, index, &next_entry, &mut aggregate);
-            }
+                self.entries_replacing(index, replacement.as_ref())
+                    .fold(MouseButtons::empty(), |buttons, entry| {
+                        merge_buttons(buttons, entry.mouse_buttons)
+                    })
+            };
         }
         if frame.consumer.is_some() {
-            if is_only_active_interface {
-                aggregate.consumer = next_entry.consumer;
+            aggregate.consumer = if only_source {
+                next_entry.consumer
             } else {
-                rebuild_consumer_replacing(&self.devices, index, &next_entry, &mut aggregate);
-            }
+                rebuild_consumer(self.entries_replacing(index, replacement.as_ref()))
+            };
         }
         Ok(PreparedInputFrame {
             index: Some(index),
-            entry: Some(next_entry),
+            entry: replacement,
             aggregate: Some(aggregate),
-            active_devices: self.active_devices + usize::from(existing_index.is_none()),
+            active_sources: self.active_sources + usize::from(replacement.is_some())
+                - usize::from(occupied),
             next_consumer_generation: if frame.consumer.is_some() {
                 self.next_consumer_generation.wrapping_add(1)
             } else {
@@ -157,14 +225,42 @@ impl<const DEVICES: usize> InputAggregator<DEVICES> {
         })
     }
 
-    pub(crate) fn commit_frame(&mut self, prepared: PreparedInputFrame<DEVICES>) {
+    fn unchanged_frame(&self) -> PreparedInputFrame<DEVICES, ADDITIONAL_REPORTS> {
+        PreparedInputFrame {
+            index: None,
+            entry: None,
+            aggregate: None,
+            active_sources: self.active_sources,
+            next_consumer_generation: self.next_consumer_generation,
+        }
+    }
+
+    pub(crate) fn commit_frame(
+        &mut self,
+        prepared: PreparedInputFrame<DEVICES, ADDITIONAL_REPORTS>,
+    ) {
         if let Some(index) = prepared.index {
-            self.devices[index] = prepared.entry;
+            if let Some(slot) = self.interfaces.get_mut(index) {
+                *slot = prepared.entry;
+            } else {
+                let index = index - DEVICES;
+                match prepared.entry {
+                    Some(entry) if index == self.additional_reports.len() => {
+                        self.additional_reports
+                            .push(entry)
+                            .expect("prepared report fits in the pool");
+                    }
+                    Some(entry) => self.additional_reports[index] = entry,
+                    None => {
+                        self.additional_reports.remove(index);
+                    }
+                }
+            }
         }
         if let Some(aggregate) = prepared.aggregate {
             self.aggregate = aggregate;
         }
-        self.active_devices = prepared.active_devices;
+        self.active_sources = prepared.active_sources;
         self.next_consumer_generation = prepared.next_consumer_generation;
     }
 
@@ -173,153 +269,110 @@ impl<const DEVICES: usize> InputAggregator<DEVICES> {
     }
 
     pub(crate) fn remove_devices(&mut self, device_ids: &[DeviceId]) -> bool {
-        let mut devices = self.devices;
-        for entry in &mut devices {
-            if entry
-                .as_ref()
-                .is_some_and(|entry| device_ids.contains(&entry.device_id))
-            {
-                *entry = None;
-            }
-        }
-        if devices == self.devices {
-            return false;
-        }
-        let Ok(aggregate) = rebuild_aggregate(&devices) else {
-            return false;
-        };
-        self.devices = devices;
-        self.aggregate = aggregate;
-        self.active_devices = self.devices.iter().flatten().count();
-        true
+        self.remove_matching(|entry| device_ids.contains(&entry.device_id))
     }
 
     pub fn remove_interface(&mut self, interface_id: InterfaceId) -> bool {
-        let Some(index) = interface_index(&self.devices, interface_id) else {
+        self.remove_matching(|entry| entry.interface_id == interface_id)
+    }
+
+    fn remove_matching(&mut self, matches: impl Fn(&ReportInputState) -> bool) -> bool {
+        let remaining = self.entries().flatten().filter(|entry| !matches(entry));
+        let active_sources = remaining.clone().count();
+        if active_sources == self.active_sources {
+            return false;
+        }
+        let Ok(keyboard) = rebuild_keyboard(remaining.clone()) else {
             return false;
         };
-        let mut devices = self.devices;
-        devices[index] = None;
-        let Ok(aggregate) = rebuild_aggregate(&devices) else {
-            return false;
-        };
-        self.devices = devices;
-        self.aggregate = aggregate;
-        self.active_devices = self.devices.iter().flatten().count();
+        let buttons = remaining
+            .clone()
+            .fold(MouseButtons::empty(), |buttons, entry| {
+                merge_buttons(buttons, entry.mouse_buttons)
+            });
+        let consumer = rebuild_consumer(remaining);
+
+        for entry in &mut self.interfaces {
+            if entry.as_ref().is_some_and(&matches) {
+                *entry = None;
+            }
+        }
+        self.additional_reports.retain(|entry| !matches(entry));
+        self.aggregate = PhysicalInputState::new();
+        self.aggregate.keyboard = keyboard;
+        self.aggregate.mouse.buttons = buttons;
+        self.aggregate.consumer = consumer;
+        self.active_sources = active_sources;
         true
     }
+
+    fn entry(&self, index: usize) -> Option<&ReportInputState> {
+        match self.interfaces.get(index) {
+            Some(entry) => entry.as_ref(),
+            None => self.additional_reports.get(index - DEVICES),
+        }
+    }
+
+    fn entries(&self) -> impl Iterator<Item = Option<&ReportInputState>> + Clone {
+        self.interfaces
+            .iter()
+            .map(Option::as_ref)
+            .chain(self.additional_reports.iter().map(Some))
+    }
+
+    fn entries_replacing<'a>(
+        &'a self,
+        index: usize,
+        replacement: Option<&'a ReportInputState>,
+    ) -> impl Iterator<Item = &'a ReportInputState> {
+        // A new additional report is staged at the end of the pool.
+        self.entries()
+            .chain(core::iter::once(None))
+            .enumerate()
+            .filter_map(move |(i, entry)| if i == index { replacement } else { entry })
+    }
 }
 
-fn interface_index(
-    devices: &[Option<DeviceInputState>],
-    interface_id: InterfaceId,
-) -> Option<usize> {
-    devices
-        .iter()
-        .position(|entry| matches!(entry, Some(entry) if entry.interface_id == interface_id))
-}
-
-fn rebuild_aggregate(
-    devices: &[Option<DeviceInputState>],
-) -> Result<PhysicalInputState, InputError> {
-    let mut aggregate = PhysicalInputState::new();
-    let mut newest_consumer_generation = None;
-    for entry in devices.iter().filter_map(|entry| entry.as_ref()) {
-        aggregate.keyboard.modifiers |= entry.keyboard.modifiers;
+fn rebuild_keyboard<'a>(
+    entries: impl Iterator<Item = &'a ReportInputState>,
+) -> Result<PhysicalKeyboardState, InputError> {
+    let mut keyboard = PhysicalKeyboardState::new();
+    for entry in entries {
+        keyboard.modifiers |= entry.keyboard.modifiers;
         for key in entry.keyboard.keys().iter().copied() {
-            aggregate.keyboard.press_key(key)?;
-        }
-        aggregate.mouse.buttons = MouseButtons::from_bits_truncate(
-            aggregate.mouse.buttons.bits() | entry.mouse_buttons.bits(),
-        );
-        if entry.consumer.active.is_some()
-            && newest_consumer_generation.is_none_or(|generation| {
-                generation_is_newer_or_equal(entry.consumer_generation, generation)
-            })
-        {
-            aggregate.consumer = entry.consumer;
-            newest_consumer_generation = Some(entry.consumer_generation);
+            keyboard.press_key(key)?;
         }
     }
-    Ok(aggregate)
+    Ok(keyboard)
 }
 
-fn rebuild_keyboard_replacing(
-    devices: &[Option<DeviceInputState>],
-    replacement_index: usize,
-    replacement: &DeviceInputState,
-    aggregate: &mut PhysicalInputState,
-) -> Result<(), InputError> {
-    aggregate.keyboard = PhysicalKeyboardState::new();
-    for (index, stored) in devices.iter().enumerate() {
-        let entry = if index == replacement_index {
-            replacement
-        } else if let Some(entry) = stored.as_ref() {
-            entry
-        } else {
-            continue;
-        };
-        aggregate.keyboard.modifiers |= entry.keyboard.modifiers;
-        for key in entry.keyboard.keys().iter().copied() {
-            aggregate.keyboard.press_key(key)?;
-        }
-    }
-    Ok(())
+fn merge_buttons(left: MouseButtons, right: MouseButtons) -> MouseButtons {
+    MouseButtons::from_bits_truncate(left.bits() | right.bits())
 }
 
-fn rebuild_mouse_buttons_replacing(
-    devices: &[Option<DeviceInputState>],
-    replacement_index: usize,
-    replacement: &DeviceInputState,
-    aggregate: &mut PhysicalInputState,
-) {
-    aggregate.mouse.buttons = MouseButtons::empty();
-    for (index, stored) in devices.iter().enumerate() {
-        let entry = if index == replacement_index {
-            replacement
-        } else if let Some(entry) = stored.as_ref() {
-            entry
-        } else {
-            continue;
-        };
-        aggregate.mouse.buttons = MouseButtons::from_bits_truncate(
-            aggregate.mouse.buttons.bits() | entry.mouse_buttons.bits(),
-        );
-    }
-}
-
-fn rebuild_consumer_replacing(
-    devices: &[Option<DeviceInputState>],
-    replacement_index: usize,
-    replacement: &DeviceInputState,
-    aggregate: &mut PhysicalInputState,
-) {
-    aggregate.consumer = ConsumerState::new();
+fn rebuild_consumer<'a>(entries: impl Iterator<Item = &'a ReportInputState>) -> ConsumerState {
+    let mut consumer = ConsumerState::new();
     let mut newest_generation = None;
-    for (index, stored) in devices.iter().enumerate() {
-        let entry = if index == replacement_index {
-            replacement
-        } else if let Some(entry) = stored.as_ref() {
-            entry
-        } else {
-            continue;
-        };
+    for entry in entries {
         if entry.consumer.active.is_some()
             && newest_generation.is_none_or(|generation| {
                 generation_is_newer_or_equal(entry.consumer_generation, generation)
             })
         {
-            aggregate.consumer = entry.consumer;
+            consumer = entry.consumer;
             newest_generation = Some(entry.consumer_generation);
         }
     }
+    consumer
 }
 
 const fn generation_is_newer_or_equal(left: u64, right: u64) -> bool {
     left.wrapping_sub(right) < (1u64 << 63)
 }
 
-impl<const DEVICES: usize> Default for InputAggregator<DEVICES> {
+impl<const DEVICES: usize, const ADDITIONAL_REPORTS: usize> Default
+    for InputAggregator<DEVICES, ADDITIONAL_REPORTS>
+{
     fn default() -> Self {
         Self::new()
     }
@@ -516,7 +569,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert!(aggregator.devices.iter().all(Option::is_none));
+        assert!(aggregator.interfaces.iter().all(Option::is_none));
     }
 
     #[test]
@@ -641,5 +694,141 @@ mod tests {
         assert_eq!(aggregator.aggregate().keyboard.keys(), &[KeyUsage(0x05)]);
         assert!(aggregator.remove_device(DeviceId(7)));
         assert!(aggregator.aggregate().keyboard.keys().is_empty());
+    }
+
+    #[test]
+    fn numbered_keyboard_reports_sharing_an_interface_release_independently() {
+        let mut aggregator = InputAggregator::<1>::new();
+        let mut frame = StandardInputFrame {
+            device_id: DeviceId(7),
+            interface_id: InterfaceId(1),
+            keyboard: None,
+            mouse: None,
+            consumer: None,
+        };
+        for (id, key, modifiers) in [
+            (1, 4, ModifierState::LEFT_SHIFT),
+            (2, 5, ModifierState::RIGHT_ALT),
+        ] {
+            let mut keyboard = KeyboardFrame::new(modifiers);
+            keyboard.push_key(KeyUsage(key)).unwrap();
+            frame.keyboard = Some(keyboard);
+            aggregator.apply_report_frame(ReportId(id), &frame).unwrap();
+        }
+        assert_eq!(
+            aggregator.aggregate().keyboard.keys(),
+            &[KeyUsage(4), KeyUsage(5)]
+        );
+        assert_eq!(
+            aggregator.aggregate().keyboard.modifiers,
+            ModifierState::LEFT_SHIFT | ModifierState::RIGHT_ALT
+        );
+
+        frame.keyboard = Some(KeyboardFrame::new(ModifierState::empty()));
+        aggregator.apply_report_frame(ReportId(1), &frame).unwrap();
+        assert_eq!(aggregator.aggregate().keyboard.keys(), &[KeyUsage(5)]);
+        assert_eq!(
+            aggregator.aggregate().keyboard.modifiers,
+            ModifierState::RIGHT_ALT
+        );
+        assert!(aggregator.remove_interface(frame.interface_id));
+        assert_eq!(*aggregator.aggregate(), PhysicalInputState::new());
+    }
+
+    #[test]
+    fn numbered_mouse_reports_preserve_buttons_during_other_reports_and_release() {
+        let mut aggregator = InputAggregator::<1>::new();
+        let mut frame = StandardInputFrame {
+            device_id: DeviceId(7),
+            interface_id: InterfaceId(1),
+            keyboard: None,
+            mouse: None,
+            consumer: None,
+        };
+        for (id, buttons, expected) in [
+            (1, MouseButtons::LEFT, MouseButtons::LEFT),
+            (2, MouseButtons::empty(), MouseButtons::LEFT),
+            (
+                2,
+                MouseButtons::RIGHT,
+                MouseButtons::from_bits_truncate(
+                    MouseButtons::LEFT.bits() | MouseButtons::RIGHT.bits(),
+                ),
+            ),
+            (1, MouseButtons::empty(), MouseButtons::RIGHT),
+        ] {
+            frame.mouse = Some(MouseFrame {
+                buttons,
+                movement: MouseMovement {
+                    x: 1,
+                    ..MouseMovement::neutral()
+                },
+            });
+            aggregator.apply_report_frame(ReportId(id), &frame).unwrap();
+            assert_eq!(aggregator.aggregate().mouse.buttons, expected);
+        }
+        assert!(aggregator.remove_device(frame.device_id));
+        assert_eq!(*aggregator.aggregate(), PhysicalInputState::new());
+    }
+
+    #[test]
+    fn numbered_consumer_report_release_falls_back_to_another_held_report() {
+        let mut aggregator = InputAggregator::<1>::new();
+        let mut frame = StandardInputFrame {
+            device_id: DeviceId(7),
+            interface_id: InterfaceId(1),
+            keyboard: None,
+            mouse: None,
+            consumer: None,
+        };
+        let older = Some(ConsumerUsage(0x00e9));
+        let newer = Some(ConsumerUsage(0x00cd));
+        for (id, active, expected) in [(1, older, older), (2, newer, newer), (2, None, older)] {
+            frame.consumer = Some(ConsumerFrame { active });
+            aggregator.apply_report_frame(ReportId(id), &frame).unwrap();
+            assert_eq!(aggregator.aggregate().consumer.active, expected);
+        }
+    }
+
+    #[test]
+    fn additional_report_capacity_is_reusable_and_keeps_interface_slots_available() {
+        const EXTRA_REPORTS: usize = 4;
+        let mut aggregator = InputAggregator::<2, EXTRA_REPORTS>::new();
+        let mut frame = StandardInputFrame {
+            device_id: DeviceId(7),
+            interface_id: InterfaceId(1),
+            keyboard: None,
+            mouse: None,
+            consumer: Some(ConsumerFrame {
+                active: Some(ConsumerUsage(0x00e9)),
+            }),
+        };
+        let last_id = u8::try_from(EXTRA_REPORTS + 1).unwrap();
+        for id in 1..=last_id {
+            aggregator.apply_report_frame(ReportId(id), &frame).unwrap();
+        }
+        let another_report = ReportId(last_id + 1);
+        assert_eq!(
+            aggregator.apply_report_frame(another_report, &frame),
+            Err(InputError::DeviceCapacity)
+        );
+        let held = frame;
+        frame.consumer = Some(ConsumerFrame { active: None });
+        aggregator.apply_report_frame(ReportId(2), &frame).unwrap();
+        aggregator
+            .apply_report_frame(another_report, &held)
+            .unwrap();
+
+        frame.interface_id = InterfaceId(2);
+        frame.consumer = Some(ConsumerFrame {
+            active: Some(ConsumerUsage(0x00cd)),
+        });
+        aggregator.apply_report_frame(ReportId(1), &frame).unwrap();
+        assert!(aggregator.remove_interface(held.interface_id));
+        assert_eq!(
+            aggregator.aggregate().consumer.active,
+            Some(ConsumerUsage(0x00cd))
+        );
+        assert!(aggregator.additional_reports.is_empty());
     }
 }

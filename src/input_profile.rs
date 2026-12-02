@@ -1,3 +1,5 @@
+use core::cmp::Reverse;
+
 use heapless::Vec;
 
 use crate::input::{KeyboardFrame, StandardInputFrame};
@@ -264,10 +266,16 @@ impl InputProfileRegistry {
         {
             return Err(InputProfileError::DuplicateIdentity);
         }
-        self.next_sequence = self.next_sequence.max(profile.last_seen.wrapping_add(1));
+        let first_profile = self.profiles.is_empty();
+        let successor = profile.last_seen.wrapping_add(1);
         self.profiles
             .push(profile)
-            .map_err(|_| InputProfileError::RegistryFullWithConnectedProfiles)
+            .map_err(|_| InputProfileError::RegistryFullWithConnectedProfiles)?;
+        // Restored sequences are ordered modulo 2^64 within a half-range.
+        if first_profile || successor.wrapping_sub(self.next_sequence) < (1u64 << 63) {
+            self.next_sequence = successor;
+        }
+        Ok(())
     }
 
     pub fn observe(
@@ -299,7 +307,7 @@ impl InputProfileRegistry {
                 .iter()
                 .enumerate()
                 .filter(|(_, profile)| !profile.connected)
-                .min_by_key(|(_, profile)| profile.last_seen)
+                .min_by_key(|(_, profile)| Reverse(sequence.wrapping_sub(profile.last_seen)))
                 .map(|(index, _)| index)
                 .ok_or(InputProfileError::RegistryFullWithConnectedProfiles)?;
             let id = self.profiles[removable].id;
@@ -383,6 +391,49 @@ mod tests {
             registry.get(replacement).unwrap().settings,
             InputSettings::DEFAULT
         );
+    }
+
+    #[test]
+    fn eviction_keeps_newly_disconnected_profiles_after_sequence_rollover() {
+        let mut registry = InputProfileRegistry::new();
+        registry.next_sequence = u64::MAX - 2;
+        let oldest = registry.observe(identity(1), 0).unwrap();
+        registry.disconnect(oldest, 0).unwrap();
+        let newest = registry.observe(identity(2), 0).unwrap();
+        registry.disconnect(newest, 0).unwrap();
+        assert_eq!(registry.get(newest).unwrap().last_seen, 0);
+        for value in 3..=8 {
+            registry.observe(identity(value), 0).unwrap();
+        }
+
+        assert_eq!(registry.observe(identity(9), 0), Ok(oldest));
+        assert_eq!(registry.get(newest).unwrap().identity, identity(2));
+    }
+
+    #[test]
+    fn restore_resumes_from_newest_sequence_across_rollover() {
+        for sequences in [[u64::MAX - 1, u64::MAX], [u64::MAX - 1, 0]] {
+            for order in [[0, 1], [1, 0]] {
+                let mut registry = InputProfileRegistry::new();
+                for index in order {
+                    let id = InputProfileId::new(index as u8 + 1).unwrap();
+                    registry
+                        .restore(InputProfile::restored(
+                            id,
+                            identity(u16::from(id.get())),
+                            sequences[index],
+                            InputSettings::DEFAULT,
+                        ))
+                        .unwrap();
+                }
+
+                let id = registry.observe(identity(3), 0).unwrap();
+                assert_eq!(
+                    registry.get(id).unwrap().last_seen,
+                    sequences[1].wrapping_add(1)
+                );
+            }
+        }
     }
 
     #[test]
