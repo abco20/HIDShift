@@ -21,6 +21,7 @@ exclude = [
     "tools/hidshiftctl",
     "manager-ui",
     "companion/src-tauri",
+    "vendor/embassy-usb-synopsys-otg-0.4.0",
     "vendor/trouble-host-0.6.0",
     "vendor/usb-device-0.3.2",
     "web",

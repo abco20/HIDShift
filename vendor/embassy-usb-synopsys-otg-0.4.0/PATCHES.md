@@ -10,7 +10,7 @@ see [LICENSE-MIT](LICENSE-MIT).
 `src/host.rs` carries the USB Host fixes required by this firmware:
 
 - retain events for multiple active host channels instead of overwriting them
-- clean up a transfer when its async future is cancelled
+- detach cancelled transfers and wait asynchronously for channel halts before reuse
 - preserve periodic endpoint scheduling from `bInterval`
 - retry transient periodic transaction errors without losing channel state
 - suspend and resume the root port while pausing every active host transfer

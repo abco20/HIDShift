@@ -50,7 +50,8 @@
 /* The IN transfer/IRQ helpers and scheduler edges that LTO leaves out of line. */
 *(.text.*embassy_usb_synopsys_otg*request_in* .literal.*embassy_usb_synopsys_otg*request_in*)
 *(.text.*embassy_usb_synopsys_otg*TransferCancellation* .literal.*embassy_usb_synopsys_otg*TransferCancellation*)
-*(.text.*embassy_usb_synopsys_otg*halt_channel* .literal.*embassy_usb_synopsys_otg*halt_channel*)
+*(.text.*embassy_usb_synopsys_otg*request_channel_halt* .literal.*embassy_usb_synopsys_otg*request_channel_halt*)
+*(.text.*embassy_usb_synopsys_otg*wait_for_idle_channel* .literal.*embassy_usb_synopsys_otg*wait_for_idle_channel*)
 *(.text.*embassy_usb_synopsys_otg*clear_rx* .literal.*embassy_usb_synopsys_otg*clear_rx*)
 *(.text.*AtomicWaker*4wake* .literal.*AtomicWaker*4wake*)
 *(.text.*AtomicWaker*8register* .literal.*AtomicWaker*8register*)

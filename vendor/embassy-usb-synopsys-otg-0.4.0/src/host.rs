@@ -47,6 +47,8 @@ const HCINT_NYET_MASK: u32 = 1 << 6;
 // NAK, or an error in the scheduled frame. A missing host-channel interrupt is
 // therefore a controller/ISR synchronization failure, not an idle endpoint.
 const PERIODIC_TRANSACTION_TIMEOUT: Duration = Duration::from_millis(20);
+const CHANNEL_HALT_TIMEOUT: Duration = Duration::from_millis(20);
+const CHANNEL_HALT_POLL_INTERVAL: Duration = Duration::from_micros(250);
 
 // Port event bitflags (OR'd together, not mutually exclusive).
 const PORT_EVENT_CONNECTED: u8 = 1 << 0;
@@ -58,6 +60,7 @@ const PORT_EVENT_OVERCURRENT: u8 = 1 << 3;
 struct ChannelState {
     waker: AtomicWaker,
     result: AtomicU16,
+    halt_queued: AtomicBool,
     /// Buffer pointer for RX FIFO reads.
     rx_buffer: UnsafeCell<*mut u8>,
     /// Number of bytes received into the buffer.
@@ -92,6 +95,7 @@ impl<const CH_COUNT: usize> HostStateStorage<CH_COUNT> {
                 ChannelState {
                     waker: AtomicWaker::new(),
                     result: AtomicU16::new(0),
+                    halt_queued: AtomicBool::new(false),
                     rx_buffer: UnsafeCell::new(core::ptr::null_mut()),
                     rx_count: UnsafeCell::new(0),
                     rx_capacity: UnsafeCell::new(0),
@@ -310,13 +314,11 @@ pub unsafe fn on_host_interrupt(r: Otg, state: &HostState<'_>) {
         // this, multi-packet bulk/interrupt IN transfers stop after the
         // first packet. In DMA modes the core self-schedules; STM32 OTG
         // runs in slave mode so software must re-arm per packet.
-        if ch_num < ch_count && matches!(status.pktstsh(), vals::Pktstsh::IN_DATA_RX) {
-            let hctsiz = r.hctsiz(ch_num).read();
-            if hctsiz.pktcnt() > 0 {
-                r.hcchar(ch_num).modify(|w| {
-                    w.set_chena(true);
-                    w.set_chdis(false);
-                });
+        if matches!(status.pktstsh(), vals::Pktstsh::IN_DATA_RX) {
+            let hcchar = r.hcchar(ch_num).read();
+            let buffer_attached = !unsafe { *state.channels[ch_num].rx_buffer.get() }.is_null();
+            if buffer_attached && hcchar.chena() && !hcchar.chdis() && r.hctsiz(ch_num).read().pktcnt() > 0 {
+                r.hcchar(ch_num).write_value(hcchar);
             }
         }
     }
@@ -427,6 +429,26 @@ fn leave_suspend_after_disconnect(r: Otg, state: &HostState<'_>) {
         w.0 = safe_val;
         w.set_psusp(false);
         w.set_pres(false);
+    });
+}
+
+fn request_channel_halt(r: Otg, ch: usize, state: &ChannelState) {
+    critical_section::with(|_| {
+        let mut hcchar = r.hcchar(ch).read();
+        if !hcchar.chena() || state.halt_queued.load(Ordering::Relaxed) {
+            return;
+        }
+        let has_queue_space = match hcchar.eptyp() {
+            vals::Eptyp::INTERRUPT | vals::Eptyp::ISOCHRONOUS => r.hptxsts().read().ptxqsav() != 0,
+            _ => r.hnptxsts().read().nptqxsav() != 0,
+        };
+        // In slave mode, a halt consumes a request queue entry. CHDIS alone
+        // flushes requests for this channel when the queue is full. The next
+        // wait for this channel can submit the halt once there is room.
+        hcchar.set_chdis(true);
+        hcchar.set_chena(has_queue_space);
+        r.hcchar(ch).write_value(hcchar);
+        state.halt_queued.store(has_queue_space, Ordering::Relaxed);
     });
 }
 
@@ -605,13 +627,8 @@ impl OtgHostPortControl<'_> {
         }
 
         for (index, channel) in self.state.channels.iter().enumerate() {
-            if channel.allocated.load(Ordering::Acquire)
-                && self.regs.hcchar(index).read().chena()
-            {
-                self.regs.hcchar(index).modify(|w| {
-                    w.set_chena(true);
-                    w.set_chdis(true);
-                });
+            if channel.allocated.load(Ordering::Acquire) {
+                request_channel_halt(self.regs, index, channel);
             }
         }
         Timer::after_millis(1).await;
@@ -873,14 +890,8 @@ impl<'d> UsbHostController<'d> for OtgHost<'d> {
         // Halt any still-active hardware channels left over from a
         // previous session (e.g. interrupt endpoints that were polling
         // when the device disconnected).
-        for ch in 0..ch_count {
-            let hcchar = r.hcchar(ch).read();
-            if hcchar.chena() {
-                r.hcchar(ch).modify(|w| {
-                    w.set_chena(true);
-                    w.set_chdis(true);
-                });
-            }
+        for (ch, state) in self.instance.state.channels.iter().enumerate() {
+            request_channel_halt(r, ch, state);
         }
 
         // Brief wait for channel halts to take effect.
@@ -976,34 +987,8 @@ impl<T: pipe::Type, D: pipe::Direction> Drop for TransferCancellation<'_, '_, T,
 
 impl<T: pipe::Type, D: pipe::Direction> Drop for Channel<'_, T, D> {
     fn drop(&mut self) {
-        let r = self.regs;
-        let ch = self.index;
-
-        // Request the hardware to halt this channel. We can't wait for
-        // completion (Drop is synchronous), but the halt ensures the
-        // controller stops issuing tokens for this endpoint. Any
-        // resulting CHH interrupt is harmless — we mask it below.
-        let hcchar = r.hcchar(ch).read();
-        if hcchar.chena() {
-            r.hcchar(ch).modify(|w| {
-                w.set_chena(true);
-                w.set_chdis(true);
-            });
-        }
-
-        // Mask this channel's interrupt so the ISR won't deliver stale
-        // results to whatever gets allocated at this index next.
-        critical_section::with(|_| {
-            r.haintmsk().modify(|w| {
-                w.set_haintm(w.haintm() & !(1 << ch));
-            });
-        });
-
-        // Clear any pending channel interrupts.
-        r.hcint(ch).write_value(crate::otg_v1::regs::Hcint(0xFFFF_FFFF));
-
-        self.state.channels[ch].result.store(0, Ordering::Release);
-        self.state.channels[ch].allocated.store(false, Ordering::Release);
+        self.cancel_transfer();
+        self.state.channels[self.index].allocated.store(false, Ordering::Release);
     }
 }
 
@@ -1026,22 +1011,7 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
             self.split,
         );
 
-        // The DWC2 does not auto-clear CHENA after transfer completion.
-        // If the channel is still active from a previous transfer, we
-        // must explicitly halt it and wait for the hardware to confirm
-        // (CHENA cleared) before reconfiguring. Without this, writing
-        // new HCCHAR/HCTSIZ while the channel is active causes undefined
-        // behavior — typically a permanent hang or stale interrupts.
-        if r.hcchar(ch).read().chena() {
-            r.hcchar(ch).modify(|w| {
-                w.set_chena(true);
-                w.set_chdis(true);
-            });
-            while r.hcchar(ch).read().chena() {
-                core::hint::spin_loop();
-            }
-            r.hcint(ch).write_value(crate::otg_v1::regs::Hcint(0xFFFF_FFFF));
-        }
+        self.state.channels[ch].halt_queued.store(false, Ordering::Relaxed);
 
         // Configure split routing before enabling the host channel. The ESP32-S3
         // FS controller reaches low-speed devices behind a full-speed hub with
@@ -1130,20 +1100,35 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
         });
     }
 
-    fn halt_channel(&self) {
-        let r = self.regs;
-        let ch = self.index;
-        if r.hcchar(ch).read().chena() {
-            r.hcchar(ch).modify(|w| {
-                w.set_chena(true);
-                w.set_chdis(true);
-            });
-            while r.hcchar(ch).read().chena() {
-                core::hint::spin_loop();
+    fn request_halt(&self) {
+        request_channel_halt(self.regs, self.index, &self.state.channels[self.index]);
+    }
+
+    async fn wait_for_idle_channel(&self) -> Result<(), PipeError> {
+        let active = || self.regs.hcchar(self.index).read().chena();
+        loop {
+            self.wait_until_running().await;
+            if !active() {
+                return Ok(());
+            }
+            // CHENA may remain set across a frame. Yield the interrupt
+            // executor while it clears, and never reprogram an active pipe.
+            if with_timeout(CHANNEL_HALT_TIMEOUT, async {
+                while active() && !self.state.fields.suspended.load(Ordering::Acquire) {
+                    self.request_halt();
+                    if active() {
+                        Timer::after(CHANNEL_HALT_POLL_INTERVAL).await;
+                    }
+                }
+            })
+            .await
+            .is_err()
+            {
+                self.state.channels[self.index].halt_queued.store(false, Ordering::Relaxed);
+                warn!("otg-host: channel halt timed out ch={} addr={} ep={}", self.index, self.device_address, self.ep_number);
+                return Err(PipeError::Timeout);
             }
         }
-        r.hcint(ch).write_value(crate::otg_v1::regs::Hcint(0xFFFF_FFFF));
-        self.state.channels[ch].result.store(0, Ordering::Release);
     }
 
     fn cancel_transfer(&self) {
@@ -1151,12 +1136,16 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
         let ch = self.index;
 
         critical_section::with(|_| {
+            self.clear_rx_buffer();
             r.haintmsk().modify(|w| {
                 w.set_haintm(w.haintm() & !(1 << ch));
             });
+            r.hcint(ch).write_value(crate::otg_v1::regs::Hcint(0xFFFF_FFFF));
+            self.state.channels[ch].result.store(0, Ordering::Release);
         });
-        self.halt_channel();
-        self.clear_rx_buffer();
+        // Future cancellation and pipe drop must return synchronously. The
+        // next transfer waits for CHENA before it can reuse this channel.
+        self.request_halt();
     }
 
     fn write_fifo(&self, data: &[u8]) {
@@ -1281,7 +1270,7 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
         // rewrites HCTSIZ each iteration so we re-assert it here.
         let mut do_ping = false;
         loop {
-            self.wait_until_running().await;
+            self.wait_for_idle_channel().await?;
             self.configure_channel(false, ep_type, pktcnt, data.len() as u32, dpid);
             if do_ping {
                 self.regs.hctsiz(self.index).modify(|w| w.set_doping(true));
@@ -1306,7 +1295,7 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
                     continue;
                 }
                 ChannelEvent::Suspended => {
-                    self.halt_channel();
+                    self.request_halt();
                     continue;
                 }
                 ChannelEvent::TransactionError | ChannelEvent::FrameOverrun => {
@@ -1344,12 +1333,11 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
             if is_periodic {
                 self.wait_for_periodic_slot().await;
             }
-            self.wait_until_running().await;
-            self.setup_rx_buffer(&mut buf[..xfer_size as usize]);
+            self.wait_for_idle_channel().await?;
             self.configure_channel(true, ep_type, pktcnt, xfer_size, dpid);
-            self.enable_channel();
-
+            self.setup_rx_buffer(&mut buf[..xfer_size as usize]);
             let mut cancellation = TransferCancellation::new(self);
+            self.enable_channel();
             let events = if is_periodic {
                 match with_timeout(PERIODIC_TRANSACTION_TIMEOUT, self.wait_for_result()).await {
                     Ok(events) => events,
@@ -1387,18 +1375,18 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
                 ChannelEvent::Nak | ChannelEvent::Nyet | ChannelEvent::Halted | ChannelEvent::None => {
                     self.periodic_error_count = 0;
                     if is_periodic {
-                        self.halt_channel();
+                        self.request_halt();
                     }
                     yield_now().await;
                     continue;
                 }
                 ChannelEvent::Suspended => {
-                    self.halt_channel();
+                    self.request_halt();
                     continue;
                 }
                 ChannelEvent::TransactionError | ChannelEvent::FrameOverrun if is_periodic => {
                     self.periodic_error_count = self.periodic_error_count.saturating_add(1);
-                    self.halt_channel();
+                    self.request_halt();
                     if self.periodic_error_count >= 3 {
                         self.periodic_error_count = 0;
                         return Err(PipeError::BadResponse);
@@ -1581,6 +1569,72 @@ async fn yield_now() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::future::Future;
+    use core::task::{Context, Waker};
+
+    fn periodic_input_pipe<'a>(regs: Otg, storage: &'a HostStateStorage<1>) -> Channel<'a, pipe::Interrupt, pipe::In> {
+        let allocator = OtgHostAllocator {
+            regs,
+            state: storage.as_host_state(),
+        };
+        let endpoint = EndpointInfo {
+            addr: embassy_usb_driver::EndpointAddress::from_parts(1, embassy_usb_driver::Direction::In),
+            ep_type: EndpointType::Interrupt,
+            max_packet_size: 8,
+            interval_ms: 1,
+        };
+        allocator.alloc_pipe(1, &endpoint, None).unwrap()
+    }
+
+    #[test]
+    fn dropping_a_periodic_pipe_defers_the_halt_when_the_request_queue_is_full() {
+        let mut registers = [0u32; 0x600 / 4];
+        let regs = unsafe { Otg::from_ptr(registers.as_mut_ptr().cast()) };
+        let storage = HostStateStorage::new();
+        let channel = periodic_input_pipe(regs, &storage);
+        regs.hcchar(0).write(|w| {
+            w.set_eptyp(vals::Eptyp::INTERRUPT);
+            w.set_chena(true);
+        });
+
+        drop(channel);
+
+        // CHDIS alone flushes pending requests. CHENA submits a new halt request.
+        let command = regs.hcchar(0).read();
+        assert!(command.chdis());
+        assert!(!command.chena());
+    }
+
+    #[test]
+    fn channel_halt_yields_until_acknowledged_and_times_out_if_it_stays_active() {
+        let mut registers = [0u32; 0x600 / 4];
+        let regs = unsafe { Otg::from_ptr(registers.as_mut_ptr().cast()) };
+        let storage = HostStateStorage::new();
+        let channel = periodic_input_pipe(regs, &storage);
+        let clock = embassy_time::MockDriver::get();
+        clock.reset();
+        let mut cx = Context::from_waker(Waker::noop());
+        regs.hptxsts().write(|w| w.set_ptxqsav(1));
+
+        channel.configure_channel(true, EndpointType::Interrupt, 1, 8, 0);
+        channel.enable_channel();
+        {
+            let mut stopping = core::pin::pin!(channel.wait_for_idle_channel());
+            assert!(stopping.as_mut().poll(&mut cx).is_pending());
+            assert!(regs.hcchar(0).read().chdis());
+            regs.hcchar(0).modify(|w| w.set_chena(false));
+            clock.advance(CHANNEL_HALT_POLL_INTERVAL);
+            assert_eq!(stopping.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        }
+
+        channel.configure_channel(true, EndpointType::Interrupt, 1, 8, 0);
+        channel.enable_channel();
+        let mut stopping = core::pin::pin!(channel.wait_for_idle_channel());
+        assert!(stopping.as_mut().poll(&mut cx).is_pending());
+        clock.advance(CHANNEL_HALT_TIMEOUT);
+        assert_eq!(stopping.as_mut().poll(&mut cx), Poll::Ready(Err(PipeError::Timeout)));
+        assert!(regs.hcchar(0).read().chena());
+    }
 
     #[test]
     fn full_speed_phy_uses_48_mhz_timing_for_full_speed_devices() {
