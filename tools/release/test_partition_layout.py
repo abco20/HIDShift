@@ -1,6 +1,7 @@
 import csv
 import pathlib
 import re
+import shlex
 import unittest
 
 
@@ -38,17 +39,27 @@ class PartitionLayoutTests(unittest.TestCase):
             4 * 1024 * 1024,
         )
 
-    def test_release_targets_an_app_partition_from_the_layout(self) -> None:
+    def test_release_factory_images_match_flash_layout(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(
             encoding="utf-8"
         )
-        match = re.search(r"--target-app-partition\s+([a-zA-Z0-9_]+)", workflow)
-        self.assertIsNotNone(match, "release workflow must select an app partition")
+        commands = re.findall(r"espflash save-image\b[^\n]*", workflow.replace("\\\n", ""))
+        self.assertTrue(commands, "release workflow must build a factory image")
+        for command in commands:
+            with self.subTest(command=command):
+                args = shlex.split(command)
+                self.assertIn("--merge", args)
+                for flag, value in {
+                    "--flash-mode": "dio",
+                    "--flash-freq": "80mhz",
+                    "--flash-size": "4mb",
+                    "--partition-table": "partitions/bridge.csv",
+                    "--target-app-partition": "ota_0",
+                }.items():
+                    self.assertIn(flag, args)
+                    self.assertEqual(args[args.index(flag) + 1], value)
 
-        target = match.group(1)
-        row = self.partition_rows().get(target)
-        self.assertIsNotNone(row, f"release target {target!r} is absent from bridge.csv")
-        self.assertEqual(row["kind"], "app")
+        self.assertEqual(self.partition_rows()["ota_0"]["kind"], "app")
 
 
 if __name__ == "__main__":

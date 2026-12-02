@@ -65,12 +65,17 @@ def inspect(objdump, path, required):
     return errors
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__, epilog="Both ELFs are checked by default."
+    )
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--host-only", action="store_true", help="check only the Host ELF")
+    selection.add_argument("--device-only", action="store_true", help="check only the Device ELF")
     parser.add_argument("--host-elf", type=Path, default=ROOT / RELEASE / "firmware")
     parser.add_argument("--device-elf", type=Path, default=ROOT / "device-firmware" / RELEASE / "hidshift-device")
     parser.add_argument("--objdump", help="path to a Rust-demangling ELF objdump")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     objdump = args.objdump or next(
         (path for tool in ("xtensa-esp-elf-objdump", "llvm-objdump", "objdump")
          if (path := shutil.which(tool))),
@@ -79,8 +84,14 @@ def main():
     if not objdump:
         parser.error("install the ESP toolchain or provide an ELF objdump with --objdump")
 
+    checks = []
+    if not args.device_only:
+        checks.append((args.host_elf, HOST))
+    if not args.host_only:
+        checks.append((args.device_elf, DEVICE))
+
     failed = False
-    for path, required in ((args.host_elf, HOST), (args.device_elf, DEVICE)):
+    for path, required in checks:
         try:
             errors = inspect(objdump, path, required)
         except subprocess.CalledProcessError as error:
