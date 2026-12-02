@@ -6,7 +6,9 @@ use hidshift::{
     ManagementResponse, ManagementResponsePayload, ManagementResult, ManagementStatus, SettingId,
     SettingTarget,
 };
-use hidshift_client::{ActiveTargetChange, ClientSessionTracker, ManagementClient};
+use hidshift_client::{
+    ActiveTargetChange, ClientSessionTracker, ManagementCache, ManagementClient, host_index,
+};
 use hidshift_manager_ui::{
     DestinationRoute, LocalComputer, LocalComputerIdentity, LocalComputerMetadata,
     select_destination_command, target_belongs_to_local_computer,
@@ -25,10 +27,7 @@ use crate::native_state::{
     standard_wired_present, standard_wired_ready,
 };
 
-mod cache;
 mod management;
-
-use cache::ManagementCache;
 
 pub enum ActorCommand {
     Connect(oneshot::Sender<Result<ConnectedTransport, String>>),
@@ -547,12 +546,7 @@ impl CompanionActor {
         self.host_name_write_attempted = None;
         self.wired_host_link.reset();
         self.computer_metadata_registration.reset();
-        if let Some(index) = forgotten
-            .0
-            .checked_sub(1)
-            .map(usize::from)
-            .filter(|index| *index < self.host_names.len())
-        {
+        if let Some(index) = host_index(forgotten) {
             self.host_names[index] = None;
             self.host_name_sources[index] = 0;
             self.host_info_loaded[index] = false;
@@ -599,12 +593,7 @@ impl CompanionActor {
         let Some(host) = self.local_ble_host else {
             return;
         };
-        let Some(index) = host
-            .0
-            .checked_sub(1)
-            .map(usize::from)
-            .filter(|index| *index < self.host_name_sources.len())
-        else {
+        let Some(index) = host_index(host) else {
             return;
         };
         if !self.host_info_loaded[index]
@@ -702,11 +691,8 @@ impl CompanionActor {
     }
 
     fn host_label(&self, host: HostId) -> String {
-        host.0
-            .checked_sub(1)
-            .map(usize::from)
-            .and_then(|index| self.host_names.get(index))
-            .and_then(|name| name.clone())
+        host_index(host)
+            .and_then(|index| self.host_names[index].clone())
             .unwrap_or_else(|| format!("スロット {}", host.0))
     }
 

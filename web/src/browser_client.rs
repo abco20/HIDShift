@@ -141,9 +141,8 @@ impl BrowserClient {
                 let fallback = async {
                     loop {
                         TimeoutFuture::new(BLE_RESPONSE_FALLBACK_MS).await;
-                        if let Some(bytes) = transport
-                            .read_bluetooth_response(request.request().request_id)
-                            .await
+                        if let Some(bytes) = transport.read_bluetooth_response().await
+                            && self.protocol.borrow().has_readback(&bytes)
                         {
                             self.receive(&bytes);
                             break;

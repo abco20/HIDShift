@@ -4,6 +4,7 @@ use hidshift::{
     HostId, HostPlatform, ManagementOutputTarget, ManagementOutputTargetStatus, ManagementStatus,
     ManagementUsbPresentationKind, OutputTarget, OutputTargetAvailability,
 };
+use hidshift_client::host_index;
 use hidshift_manager_ui::{
     DestinationRoute, LocalComputer, LocalComputerIdentity, LocalComputerMetadata,
 };
@@ -143,10 +144,8 @@ pub fn retain_registered_local_host(
     local_host: Option<HostId>,
 ) -> Option<HostId> {
     local_host.filter(|host| {
-        host.0
-            .checked_sub(1)
-            .map(usize::from)
-            .filter(|index| *index < status.host_count.min(4) as usize)
+        host_index(*host)
+            .filter(|&index| index < usize::from(status.host_count))
             .is_some_and(|index| status.hosts[index].known)
     })
 }

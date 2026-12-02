@@ -1,4 +1,7 @@
-use hidshift::{ManagementHostInfo, ManagementUsbDevice, MirrorCandidateId, OutputTarget};
+use hidshift::{ManagementHostInfo, MirrorCandidateId, OutputTarget};
+use hidshift_client::{
+    UsbNamePageError, changed_host_slots, host_index, mirror_inventory_changed, usb_name_page_end,
+};
 
 use super::*;
 
@@ -55,7 +58,7 @@ impl AppState {
                     || self.output_status.with_untracked(Option::is_none),
             );
             self.schema_failed
-                .set(self.schema.with_untracked(Option::is_none));
+                .set(self.cache.with_untracked(|cache| cache.schema().is_none()));
             if self.page.get_untracked() == Page::Inputs
                 && self.usb_state.get_untracked() != SectionState::Loaded
             {
@@ -149,7 +152,7 @@ impl AppState {
                 return Err(error);
             }
             self.schema_failed
-                .set(self.schema.with_untracked(Option::is_none));
+                .set(self.cache.with_untracked(|cache| cache.schema().is_none()));
             if self.page.get_untracked() == Page::Settings {
                 return Err(error);
             }
@@ -189,14 +192,11 @@ impl AppState {
                 return;
             }
             if previous.usb != status.usb {
-                self.usb_stale.set(true);
-                self.mirror_stale.set(true);
+                self.invalidate_input_inventory();
             }
-            for (index, (old, new)) in previous.hosts.iter().zip(status.hosts).enumerate() {
-                if old.connected != new.connected || old.known != new.known {
-                    self.timings.update(|timings| timings[index] = None);
-                }
-                if old.known != new.known {
+            for (index, registration_changed) in changed_host_slots(&previous, &status) {
+                self.timings.update(|timings| timings[index] = None);
+                if registration_changed {
                     self.hosts_loaded.update(|loaded| loaded[index] = false);
                     self.names.update(|names| names[index].clear());
                     self.clear_target(SettingTarget::Destination(OutputTarget::Ble(HostId(
@@ -214,25 +214,20 @@ impl AppState {
         if previous == Some(output) {
             return;
         }
-        if previous.is_some_and(|old| {
-            old.mirror_configured != output.mirror_configured
-                || old.effective_presentation != output.effective_presentation
-                || (output.mirror_configured && old.operation_id != output.operation_id)
-        }) {
+        if previous.is_some_and(|old| mirror_inventory_changed(old, output)) {
             self.mirror_stale.set(true);
         }
         self.summary_failed.set(false);
         self.output_status.set(Some(output));
     }
 
+    pub(super) fn invalidate_input_inventory(&self) {
+        self.usb_stale.set(true);
+        self.mirror_stale.set(true);
+    }
+
     pub(super) fn update_host_info(&self, info: ManagementHostInfo) {
-        if let Some(index) = info
-            .host_id
-            .0
-            .checked_sub(1)
-            .map(usize::from)
-            .filter(|&index| index < 4)
-        {
+        if let Some(index) = host_index(info.host_id) {
             let name = String::from_utf8_lossy(info.name.as_bytes());
             if self.names.with_untracked(|names| names[index] != name) {
                 self.names.update(|names| names[index] = name.into_owned());
@@ -288,12 +283,9 @@ impl AppState {
             result = self.load_usb_devices(connection, fresh).await;
             if self.client.connection_id() == connection && result.is_err() {
                 self.usb_stale.set(true);
-            }
-            if self.client.connection_id() == connection
-                && result.is_err()
-                && self.usb_state.get_untracked() != SectionState::Loaded
-            {
-                self.usb_state.set(SectionState::Failed);
+                if self.usb_state.get_untracked() != SectionState::Loaded {
+                    self.usb_state.set(SectionState::Failed);
+                }
             }
         }
         if self.client.connection_id() == connection
@@ -307,12 +299,9 @@ impl AppState {
             let mirror = self.load_mirror_candidates(connection, fresh).await;
             if self.client.connection_id() == connection && mirror.is_err() {
                 self.mirror_stale.set(true);
-            }
-            if self.client.connection_id() == connection
-                && mirror.is_err()
-                && self.mirror_state.get_untracked() != SectionState::Loaded
-            {
-                self.mirror_state.set(SectionState::Failed);
+                if self.mirror_state.get_untracked() != SectionState::Loaded {
+                    self.mirror_state.set(SectionState::Failed);
+                }
             }
             result = result.and(mirror);
         }
@@ -351,7 +340,12 @@ impl AppState {
                 let ManagementResponsePayload::UsbDevice(device) = payload else {
                     return Err(missing_payload("USB device"));
                 };
-                offset = next_usb_name_offset(metadata, device, index, offset)?;
+                offset = usb_name_page_end(metadata, device, index, offset).map_err(|error| {
+                    missing_payload(match error {
+                        UsbNamePageError::InconsistentPage => "consistent USB device page",
+                        UsbNamePageError::InvalidChunk => "USB name chunk",
+                    })
+                })?;
                 metadata.get_or_insert(device);
                 name.extend_from_slice(device.name_chunk());
                 if offset == device.name_len {
@@ -361,11 +355,8 @@ impl AppState {
             if let Some(device) = metadata {
                 devices.push(UsbDeviceView {
                     index,
-                    device_id: device.device_id,
-                    vendor_id: device.vendor_id,
-                    product_id: device.product_id,
                     flags: device.flags,
-                    input_profile_id: device.input_profile_id,
+                    identity: device.into(),
                     name: String::from_utf8_lossy(&name).into_owned(),
                 });
             }
@@ -377,9 +368,9 @@ impl AppState {
             for previous in self.usb_devices.get_untracked() {
                 if !devices
                     .iter()
-                    .any(|device| same_input_profile(&previous, device))
+                    .any(|device| previous.identity == device.identity)
                 {
-                    self.clear_target(SettingTarget::Input(previous.input_profile_id));
+                    self.clear_target(SettingTarget::Input(previous.identity.profile));
                 }
             }
             self.usb_devices.set(devices);
@@ -457,31 +448,27 @@ impl AppState {
         Ok(())
     }
 
-    pub(super) async fn load_schema(
-        &self,
-        connection: u64,
-        fresh: bool,
-    ) -> Result<ManagementSchema, BrowserClientError> {
-        if !fresh && let Some(schema) = self.schema.get_untracked() {
-            return Ok(schema);
+    async fn load_schema(&self, connection: u64, fresh: bool) -> Result<(), BrowserClientError> {
+        if !fresh && self.cache.with_untracked(|cache| cache.schema().is_some()) {
+            return Ok(());
         }
-        let payload = self
-            .read(connection, ManagementCommand::GetSchema, fresh)
+        let response = self
+            .client
+            .request(connection, ManagementCommand::GetSchema, fresh)
             .await?;
-        let ManagementResponsePayload::Schema(schema) = payload else {
+        ensure_ok(response)?;
+        let ManagementResponsePayload::Schema(schema) = response.payload else {
             return Err(missing_payload("schema"));
         };
-        if self.schema.get_untracked().is_some_and(|previous| {
-            previous.hash != schema.hash
-                || previous.version != schema.version
-                || previous.setting_count != schema.setting_count
-        }) || !schema.matches_settings_schema()
+        if self
+            .cache
+            .try_update(|cache| cache.store_schema(schema, response.request_id))
+            == Some(true)
         {
-            self.invalidate_settings();
+            self.invalidate_setting_jobs();
         }
         self.schema_failed.set(false);
-        self.schema.set(Some(schema));
-        Ok(schema)
+        Ok(())
     }
 
     pub(super) async fn read(
@@ -498,69 +485,4 @@ impl AppState {
 
 pub(super) fn missing_payload(name: &str) -> BrowserClientError {
     BrowserClientError::Protocol(format!("{name} payload missing"))
-}
-
-fn same_input_profile(a: &UsbDeviceView, b: &UsbDeviceView) -> bool {
-    // Firmware can recycle the ID of an unplugged profile.
-    a.input_profile_id == b.input_profile_id
-        && a.device_id == b.device_id
-        && a.vendor_id == b.vendor_id
-        && a.product_id == b.product_id
-}
-
-fn next_usb_name_offset(
-    first: Option<ManagementUsbDevice>,
-    page: ManagementUsbDevice,
-    index: u8,
-    offset: u8,
-) -> Result<u8, BrowserClientError> {
-    let end = offset.checked_add(page.name_chunk_len);
-    if page.index != index
-        || page.name_offset != offset
-        || first.is_some_and(|first| {
-            first.device_id != page.device_id
-                || first.input_profile_id != page.input_profile_id
-                || first.vendor_id != page.vendor_id
-                || first.product_id != page.product_id
-                || first.name_len != page.name_len
-        })
-        || (page.name_chunk_len == 0 && offset != page.name_len)
-    {
-        return Err(missing_payload("consistent USB device page"));
-    }
-    end.filter(|end| *end <= page.name_len)
-        .ok_or_else(|| missing_payload("USB name chunk"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn usb_name_chunks_cannot_mix_devices_after_index_reuse() {
-        let device = ManagementUsbDevice {
-            index: 1,
-            device_id: 2,
-            flags: 1,
-            vendor_id: 4,
-            product_id: 5,
-            input_profile_id: InputProfileId::new(1).unwrap(),
-            name_len: 4,
-            name_offset: 0,
-            name_chunk_len: 2,
-            name_chunk: Default::default(),
-        };
-        assert_eq!(next_usb_name_offset(None, device, 1, 0), Ok(2));
-        let second = ManagementUsbDevice {
-            name_offset: 2,
-            ..device
-        };
-        assert_eq!(next_usb_name_offset(Some(device), second, 1, 2), Ok(4));
-        assert!(next_usb_name_offset(Some(device), second, 1, 0).is_err());
-        let replacement = ManagementUsbDevice {
-            device_id: 3,
-            ..second
-        };
-        assert!(next_usb_name_offset(Some(device), replacement, 1, 2).is_err());
-    }
 }

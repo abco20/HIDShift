@@ -1,11 +1,12 @@
 use std::rc::Rc;
 
 use hidshift::{
-    HostId, InputProfileId, ManagementCommand, ManagementDiagnostics, ManagementEvent,
-    ManagementHistoryEvent, ManagementHostTiming, ManagementMirrorCandidate,
-    ManagementOutputTargetStatus, ManagementResponse, ManagementResponsePayload, ManagementResult,
-    ManagementSchema, ManagementStatus, SettingId, SettingTarget,
+    HostId, ManagementCommand, ManagementDiagnostics, ManagementHistoryEvent, ManagementHostTiming,
+    ManagementMirrorCandidate, ManagementOutputTargetStatus, ManagementResponse,
+    ManagementResponsePayload, ManagementResult, ManagementSchema, ManagementStatus, SettingId,
+    SettingTarget,
 };
+use hidshift_client::{ManagementCache, ManagementEventTracker, UsbInputIdentity};
 use leptos::prelude::*;
 use send_wrapper::SendWrapper;
 use wasm_bindgen_futures::spawn_local;
@@ -51,11 +52,8 @@ pub(crate) enum Theme {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct UsbDeviceView {
     pub index: u8,
-    pub device_id: u8,
-    pub vendor_id: u16,
-    pub product_id: u16,
     pub flags: u8,
-    pub input_profile_id: InputProfileId,
+    pub identity: UsbInputIdentity,
     pub name: String,
 }
 
@@ -73,9 +71,8 @@ pub(crate) struct AppState {
     pub timings: RwSignal<[Option<ManagementHostTiming>; 4]>,
     pub usb_devices: RwSignal<Vec<UsbDeviceView>>,
     pub diagnostics: RwSignal<Option<ManagementDiagnostics>>,
-    pub schema: RwSignal<Option<ManagementSchema>>,
     pub history: RwSignal<Vec<ManagementHistoryEvent>>,
-    settings: RwSignal<Vec<SettingEdit>>,
+    cache: RwSignal<ManagementCache>,
     setting_edits: RwSignal<Vec<(u64, SettingEdit)>>,
     setting_jobs: RwSignal<Vec<(u64, SettingTarget)>>,
     setting_job_id: RwSignal<u64>,
@@ -96,7 +93,7 @@ pub(crate) struct AppState {
     pub message: RwSignal<String>,
     pub is_error: RwSignal<bool>,
     undo: RwSignal<Option<Vec<SettingEdit>>>,
-    last_event_sequence: RwSignal<Option<u16>>,
+    events: RwSignal<ManagementEventTracker>,
     pub native: RwSignal<Option<NativeCompanionSnapshot>>,
 }
 
@@ -119,9 +116,8 @@ impl AppState {
             timings: RwSignal::new([None; 4]),
             usb_devices: RwSignal::new(Vec::new()),
             diagnostics: RwSignal::new(None),
-            schema: RwSignal::new(None),
             history: RwSignal::new(Vec::new()),
-            settings: RwSignal::new(Vec::new()),
+            cache: RwSignal::new(ManagementCache::default()),
             setting_edits: RwSignal::new(Vec::new()),
             setting_jobs: RwSignal::new(Vec::new()),
             setting_job_id: RwSignal::new(0),
@@ -142,9 +138,13 @@ impl AppState {
             message: RwSignal::new(String::new()),
             is_error: RwSignal::new(false),
             undo: RwSignal::new(None),
-            last_event_sequence: RwSignal::new(None),
+            events: RwSignal::new(ManagementEventTracker::default()),
             native: RwSignal::new(None),
         }
+    }
+
+    pub fn schema(&self) -> Option<ManagementSchema> {
+        self.cache.with(ManagementCache::schema)
     }
 
     pub fn navigate(&self, page: Page) {
@@ -208,7 +208,7 @@ impl AppState {
         self.summary_failed.set(false);
         self.schema_failed.set(false);
         self.output_status.set(None);
-        self.schema.set(None);
+        self.cache.set(ManagementCache::default());
         self.names.set(Default::default());
         self.hosts_loaded.set([false; 4]);
         self.timings.set([None; 4]);
@@ -219,15 +219,10 @@ impl AppState {
         self.usb_state.set(SectionState::Loading);
         self.mirror_state.set(SectionState::Loading);
         self.support_state.set(SectionState::Loading);
-        self.usb_stale.set(true);
-        self.mirror_stale.set(true);
-        self.settings.set(Vec::new());
-        self.setting_edits.set(Vec::new());
-        self.setting_jobs.set(Vec::new());
-        self.setting_errors.set(Vec::new());
+        self.invalidate_input_inventory();
+        self.invalidate_setting_jobs();
         self.expanded.set(Vec::new());
-        self.undo.set(None);
-        self.last_event_sequence.set(None);
+        self.events.set(ManagementEventTracker::default());
         self.pending_refresh.set(None);
         self.refreshing.set(false);
     }
@@ -377,8 +372,7 @@ impl AppState {
             .as_ref()
             .is_some_and(|old| old.management_revision != snapshot.management_revision)
         {
-            self.usb_stale.set(true);
-            self.mirror_stale.set(true);
+            self.invalidate_input_inventory();
         }
         let connected = snapshot.connected;
         self.native.set(Some(snapshot));
@@ -392,15 +386,13 @@ impl AppState {
     }
 
     fn handle_management_event(&self, bytes: &[u8]) {
-        let Ok(ManagementEvent::StatusChanged { sequence }) = ManagementEvent::decode(bytes) else {
-            return;
-        };
-        if self.last_event_sequence.get_untracked() != Some(sequence)
-            && self.connected.get_untracked()
+        if self.connected.get_untracked()
+            && self
+                .events
+                .try_update(|events| events.accept(bytes))
+                .is_some_and(|result| result == Ok(true))
         {
-            self.last_event_sequence.set(Some(sequence));
-            self.usb_stale.set(true);
-            self.mirror_stale.set(true);
+            self.invalidate_input_inventory();
             self.queue_refresh(RefreshMode::Event);
         }
     }

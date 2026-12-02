@@ -1,25 +1,16 @@
+use hidshift_client::setting_from_payload;
+
 use super::refresh::missing_payload;
 use super::*;
 use crate::setting_catalog::descriptors;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SettingEdit {
-    pub id: SettingId,
-    pub target: SettingTarget,
-    pub value: i32,
-}
+pub(crate) use hidshift::ManagementSetting as SettingEdit;
 
-impl SettingEdit {
-    fn command(self) -> ManagementCommand {
-        ManagementCommand::SetSetting {
-            id: self.id,
-            target: self.target,
-            value: self.value,
-        }
-    }
-
-    fn matches(self, id: SettingId, target: SettingTarget) -> bool {
-        self.id == id && self.target == target
+fn setting_write(edit: SettingEdit) -> ManagementCommand {
+    ManagementCommand::SetSetting {
+        id: edit.id,
+        target: edit.target,
+        value: edit.value,
     }
 }
 
@@ -29,27 +20,27 @@ impl AppState {
             .with(|edits| {
                 edits
                     .iter()
-                    .find(|(_, edit)| edit.matches(id, target))
+                    .find(|(_, edit)| (edit.id, edit.target) == (id, target))
                     .map(|(_, edit)| edit.value)
             })
-            .or_else(|| {
-                self.settings
-                    .with(|settings| find_setting(settings, id, target))
-            })
+            .or_else(|| self.cache.with(|settings| settings.setting(id, target)))
     }
 
     pub fn setting_pending(&self, id: SettingId, target: SettingTarget) -> bool {
-        self.setting_edits
-            .with(|edits| edits.iter().any(|(_, edit)| edit.matches(id, target)))
+        self.setting_edits.with(|edits| {
+            edits
+                .iter()
+                .any(|(_, edit)| (edit.id, edit.target) == (id, target))
+        })
     }
 
     pub fn setting_section(&self, target: SettingTarget, flags: u8) -> SectionState {
         if self.settings_schema_mismatched() {
             return SectionState::Failed;
         }
-        if self.settings.with(|values| {
+        if self.cache.with(|values| {
             descriptors(target, flags)
-                .all(|descriptor| find_setting(values, descriptor.id, target).is_some())
+                .all(|descriptor| values.setting(descriptor.id, target).is_some())
         }) {
             SectionState::Loaded
         } else if self.schema_failed.get()
@@ -62,8 +53,15 @@ impl AppState {
     }
 
     pub fn settings_schema_mismatched(&self) -> bool {
-        self.schema
-            .with(|schema| schema.is_some_and(|schema| !schema.matches_settings_schema()))
+        self.schema()
+            .is_some_and(|schema| !schema.matches_settings_schema())
+    }
+
+    fn settings_available(&self) -> bool {
+        self.connected.get_untracked()
+            && self
+                .cache
+                .with_untracked(ManagementCache::settings_schema_matches)
     }
 
     pub fn target_expanded(&self, target: SettingTarget) -> bool {
@@ -93,7 +91,7 @@ impl AppState {
                     && self.usb_devices.with_untracked(|devices| {
                         devices
                             .iter()
-                            .any(|device| device.input_profile_id == profile)
+                            .any(|device| device.identity.profile == profile)
                     })
             }
             (Page::Destinations, SettingTarget::Destination(_)) => expanded(),
@@ -104,8 +102,8 @@ impl AppState {
     pub(super) fn clear_target(&self, target: SettingTarget) {
         self.expanded
             .update(|targets| targets.retain(|item| *item != target));
-        self.settings
-            .update(|settings| settings.retain(|entry| entry.target != target));
+        self.cache
+            .update(|settings| settings.invalidate_setting_target(target));
         self.setting_edits
             .update(|edits| edits.retain(|(_, edit)| edit.target != target));
         self.setting_jobs
@@ -120,8 +118,7 @@ impl AppState {
         }
     }
 
-    pub(super) fn invalidate_settings(&self) {
-        self.settings.set(Vec::new());
+    pub(super) fn invalidate_setting_jobs(&self) {
         self.setting_edits.set(Vec::new());
         self.setting_jobs.set(Vec::new());
         self.setting_errors.set(Vec::new());
@@ -135,11 +132,7 @@ impl AppState {
     }
 
     pub(super) fn load_visible_settings(&self, fresh: bool) {
-        if !self.connected.get_untracked()
-            || !self.schema.with_untracked(|schema| {
-                schema.is_some_and(|schema| schema.matches_settings_schema())
-            })
-        {
+        if !self.settings_available() {
             return;
         }
         if self.page.get_untracked() == Page::Settings {
@@ -156,11 +149,11 @@ impl AppState {
 
     fn load_setting_target(&self, target: SettingTarget, fresh: bool) {
         let loaded = || {
-            self.settings.with_untracked(|values| {
+            self.cache.with_untracked(|values| {
                 hidshift::SETTING_DESCRIPTORS
                     .iter()
                     .filter(|descriptor| descriptor.scope == target.scope())
-                    .all(|descriptor| find_setting(values, descriptor.id, target).is_some())
+                    .all(|descriptor| values.setting(descriptor.id, target).is_some())
             })
         };
         if (!fresh && loaded())
@@ -203,17 +196,15 @@ impl AppState {
         let (_, target) = job;
         let mut next_index = Some(0);
         while let Some(start_index) = next_index {
+            let command = ManagementCommand::GetSettingsBatch {
+                target,
+                start_index,
+            };
             let Some(response) = self
                 .client
-                .request_if(
-                    connection,
-                    ManagementCommand::GetSettingsBatch {
-                        target,
-                        start_index,
-                    },
-                    fresh,
-                    || self.has_setting_job(job) && self.visible_target(target),
-                )
+                .request_if(connection, command, fresh, || {
+                    self.has_setting_job(job) && self.visible_target(target)
+                })
                 .await?
             else {
                 break;
@@ -225,18 +216,8 @@ impl AppState {
             let ManagementResponsePayload::SettingsBatch(page) = response.payload else {
                 return Err(missing_payload("settings batch"));
             };
-            self.settings.update(|settings| {
-                for value in page.settings() {
-                    upsert_setting(
-                        settings,
-                        SettingEdit {
-                            id: value.id,
-                            target,
-                            value: value.value,
-                        },
-                    );
-                }
-            });
+            self.cache
+                .update(|settings| settings.observe(command, response));
             next_index = page.next_index();
         }
         Ok(())
@@ -244,14 +225,13 @@ impl AppState {
 
     fn store_setting(&self, edit: SettingEdit) {
         if self
-            .settings
-            .with_untracked(|settings| find_setting(settings, edit.id, edit.target))
+            .cache
+            .with_untracked(|settings| settings.setting(edit.id, edit.target))
             == Some(edit.value)
         {
             return;
         }
-        self.settings
-            .update(|settings| upsert_setting(settings, edit));
+        self.cache.update(|settings| settings.store_setting(edit));
     }
 
     pub fn edit_settings(&self, edits: &[SettingEdit]) {
@@ -275,21 +255,18 @@ impl AppState {
     }
 
     fn apply_setting_edits(&self, edits: &[SettingEdit], undoing: bool) {
-        if !self.connected.get_untracked()
-            || !self.schema.with_untracked(|schema| {
-                schema.is_some_and(|schema| schema.matches_settings_schema())
-            })
+        if !self.settings_available()
             || edits
                 .iter()
                 .any(|edit| untrack(|| self.setting_pending(edit.id, edit.target)))
         {
             return;
         }
-        let (edits, mut previous): (Vec<_>, Vec<_>) = self.settings.with_untracked(|values| {
+        let (edits, mut previous): (Vec<_>, Vec<_>) = self.cache.with_untracked(|values| {
             edits
                 .iter()
                 .filter_map(|&edit| {
-                    let value = find_setting(values, edit.id, edit.target)?;
+                    let value = values.setting(edit.id, edit.target)?;
                     (edit.value != value).then_some((edit, SettingEdit { value, ..edit }))
                 })
                 .unzip()
@@ -347,7 +324,7 @@ impl AppState {
             }
             let response = self
                 .client
-                .request_if(connection, edit.command(), false, || {
+                .request_if(connection, setting_write(edit), false, || {
                     self.has_edit(job, edit)
                 })
                 .await;
@@ -363,7 +340,7 @@ impl AppState {
                     for (&restore, &original) in previous[..index].iter().zip(edits).rev() {
                         let result = self
                             .client
-                            .request_if(connection, restore.command(), false, || {
+                            .request_if(connection, setting_write(restore), false, || {
                                 self.has_edit(job, original)
                             })
                             .await;
@@ -435,8 +412,8 @@ impl AppState {
         if let Some(value) = value {
             self.store_setting(SettingEdit { value, ..edit });
         } else {
-            self.settings
-                .update(|settings| settings.retain(|entry| !entry.matches(edit.id, edit.target)));
+            self.cache
+                .update(|settings| settings.invalidate_unconfirmed_write(setting_write(edit)));
             self.setting_errors.update(|errors| {
                 if !errors.contains(&edit.target) {
                     errors.push(edit.target);
@@ -447,36 +424,14 @@ impl AppState {
     }
 }
 
-fn find_setting(settings: &[SettingEdit], id: SettingId, target: SettingTarget) -> Option<i32> {
-    settings
-        .iter()
-        .find(|entry| entry.matches(id, target))
-        .map(|entry| entry.value)
-}
-
-fn upsert_setting(settings: &mut Vec<SettingEdit>, edit: SettingEdit) {
-    if let Some(entry) = settings
-        .iter_mut()
-        .find(|entry| edit.matches(entry.id, entry.target))
-    {
-        entry.value = edit.value;
-    } else {
-        settings.push(edit);
-    }
-}
-
 fn setting_value(
     payload: ManagementResponsePayload,
     id: SettingId,
     target: SettingTarget,
 ) -> Result<i32, BrowserClientError> {
-    if let ManagementResponsePayload::Setting(value) = payload
-        && value.id == id
-        && value.target == target
-    {
-        return Ok(value.value);
-    }
-    Err(missing_payload("setting"))
+    setting_from_payload(payload, id, target)
+        .map(|setting| setting.value)
+        .ok_or_else(|| missing_payload("setting"))
 }
 
 #[cfg(test)]
@@ -531,7 +486,8 @@ mod tests {
                 .now_or_never();
 
             assert_eq!(result, Some(Err(BrowserClientError::Timeout)));
-            assert!(state.settings.with_untracked(Vec::is_empty));
+            state.setting_edits.set(Vec::new());
+            assert_eq!(state.setting_value(edit.id, edit.target), None);
             assert!(
                 state
                     .setting_errors

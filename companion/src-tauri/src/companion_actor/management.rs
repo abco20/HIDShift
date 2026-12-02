@@ -197,7 +197,7 @@ impl CompanionActor {
         self.response_read_deadline =
             Some(tokio::time::Instant::now() + RESPONSE_READ_FALLBACK_DELAY);
         if let Some(Ok(bytes)) = result
-            && has_response_readback(&bytes)
+            && self.client.has_readback(&bytes)
         {
             // The client ignores older request IDs and reports invalid current replies.
             self.accept_response(&bytes).await;
@@ -248,6 +248,8 @@ impl CompanionActor {
                 }
                 self.observe_response(response);
             }
+        } else {
+            self.cache.invalidate_unconfirmed_write(request.command);
         }
         if let Err(Err(error)) = request.reply.send(result) {
             eprintln!("management request {:?}: {error}", request.command);
@@ -303,13 +305,7 @@ impl CompanionActor {
                 self.maybe_sync_local_computer_metadata();
             }
             ManagementResponsePayload::HostInfo(info) => {
-                if let Some(index) = info
-                    .host_id
-                    .0
-                    .checked_sub(1)
-                    .map(usize::from)
-                    .filter(|index| *index < 4)
-                {
+                if let Some(index) = host_index(info.host_id) {
                     let name = core::str::from_utf8(info.name.as_bytes())
                         .ok()
                         .map(str::to_owned);
@@ -326,10 +322,6 @@ impl CompanionActor {
             _ => {}
         }
     }
-}
-
-fn has_response_readback(bytes: &[u8]) -> bool {
-    !bytes.is_empty() && bytes.iter().any(|byte| *byte != 0)
 }
 
 fn take_activated_automatic_route(
@@ -355,17 +347,6 @@ pub(super) fn parse_uuid(value: &str) -> Result<Uuid, String> {
 mod tests {
     use super::*;
     use hidshift::{ManagementUsbPresentationKind, OutputTargetAvailability};
-
-    #[test]
-    fn fallback_read_ignores_blank_values_but_passes_incompatible_replies_to_the_client() {
-        assert!(!has_response_readback(&[]));
-        assert!(!has_response_readback(
-            &[0; hidshift::MANAGEMENT_RESPONSE_LEN]
-        ));
-        let mut incompatible = [0; hidshift::MANAGEMENT_RESPONSE_LEN];
-        incompatible[0] = 0xff;
-        assert!(has_response_readback(&incompatible));
-    }
 
     #[test]
     fn automatic_route_notification_waits_for_the_requested_active_route() {

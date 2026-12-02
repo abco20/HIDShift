@@ -116,7 +116,7 @@ impl BrowserTransport {
         matches!(self, Self::Bluetooth(_))
     }
 
-    pub async fn read_bluetooth_response(&self, request_id: u8) -> Option<Vec<u8>> {
+    pub async fn read_bluetooth_response(&self) -> Option<Vec<u8>> {
         let Self::Bluetooth(transport) = self else {
             return None;
         };
@@ -124,7 +124,6 @@ impl BrowserTransport {
             .await
             .ok()?;
         bluetooth_value_bytes(&value)
-            .filter(|response| response_matches_request(response, request_id))
     }
 
     pub fn label(&self) -> String {
@@ -610,12 +609,6 @@ fn data_view_bytes(value: &JsValue) -> Option<Vec<u8>> {
     Some(Uint8Array::new_with_byte_offset_and_length(&buffer, offset, length).to_vec())
 }
 
-fn response_matches_request(response: &[u8], request_id: u8) -> bool {
-    response.len() == MANAGEMENT_RESPONSE_LEN
-        && response.get(1) == Some(&request_id)
-        && response.iter().any(|byte| *byte != 0)
-}
-
 async fn await_method(target: &JsValue, name: &str, args: &[JsValue]) -> Result<JsValue, String> {
     let value = call_method(target, name, args)?;
     let promise: Promise = value
@@ -641,25 +634,4 @@ fn js_error(error: JsValue) -> String {
         .as_string()
         .or_else(|| Reflect::get(&error, &"message".into()).ok()?.as_string())
         .unwrap_or_else(|| format!("{error:?}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn read_fallback_accepts_only_the_current_response() {
-        assert!(!response_matches_request(&[0; MANAGEMENT_RESPONSE_LEN], 0));
-        let mut response = [0; MANAGEMENT_RESPONSE_LEN];
-        response[0] = hidshift::MANAGEMENT_PROTOCOL_VERSION;
-        assert!(response_matches_request(&response, 0));
-        response[1] = 7;
-
-        assert!(response_matches_request(&response, 7));
-        assert!(!response_matches_request(&response, 6));
-        assert!(!response_matches_request(
-            &response[..MANAGEMENT_RESPONSE_LEN - 1],
-            7
-        ));
-    }
 }

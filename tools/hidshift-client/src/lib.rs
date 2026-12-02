@@ -1,8 +1,16 @@
 //! Transport-independent client support for HIDShift management frontends.
 //!
 //! The firmware owns the wire schema in `hidshift::management`. This crate owns
-//! client-side request correlation and transport framing, so CLI, WebHID, and
-//! Web Bluetooth do not each grow their own protocol implementation.
+//! request correlation, transport framing, and cache rules shared by host clients.
+
+mod cache;
+mod inventory;
+
+pub use cache::{ManagementCache, setting_from_payload};
+pub use inventory::{
+    UsbInputIdentity, UsbNamePageError, changed_host_slots, host_index, mirror_inventory_changed,
+    usb_name_page_end,
+};
 
 use hidshift::{
     MANAGEMENT_EVENT_LEN, MANAGEMENT_HID_EVENT_PACKET_LEN, MANAGEMENT_HID_EVENT_REPORT_ID,
@@ -73,13 +81,25 @@ pub struct ActiveTargetChange {
     pub current: ManagementOutputTarget,
 }
 
+/// Deduplicates status-change notifications within a connection.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ManagementEventTracker(Option<u16>);
+
+impl ManagementEventTracker {
+    pub fn accept(&mut self, bytes: &[u8]) -> Result<bool, ClientError> {
+        let ManagementEvent::StatusChanged { sequence } =
+            ManagementEvent::decode(bytes).map_err(ClientError::Protocol)?;
+        Ok(self.0.replace(sequence) != Some(sequence))
+    }
+}
+
 /// Tracks an event stream against authoritative status snapshots. Connection
 /// setup deliberately establishes a baseline without producing stale desktop
 /// notifications.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ClientSessionTracker {
     active_target: Option<ManagementOutputTarget>,
-    last_event_sequence: Option<u16>,
+    events: ManagementEventTracker,
     refresh_pending: bool,
 }
 
@@ -89,14 +109,9 @@ impl ClientSessionTracker {
     }
 
     pub fn accept_event(&mut self, bytes: &[u8]) -> Result<bool, ClientError> {
-        let ManagementEvent::StatusChanged { sequence } =
-            ManagementEvent::decode(bytes).map_err(ClientError::Protocol)?;
-        if self.last_event_sequence == Some(sequence) {
-            return Ok(false);
-        }
-        self.last_event_sequence = Some(sequence);
-        self.refresh_pending = true;
-        Ok(true)
+        let changed = self.events.accept(bytes)?;
+        self.refresh_pending |= changed;
+        Ok(changed)
     }
 
     pub const fn refresh_pending(&self) -> bool {
@@ -127,6 +142,12 @@ impl PendingRequest {
 
     pub fn encode(self) -> [u8; MANAGEMENT_REQUEST_LEN] {
         self.request.encode()
+    }
+
+    fn is_other_response(self, bytes: &[u8]) -> bool {
+        bytes
+            .get(1)
+            .is_some_and(|&id| id != self.request.request_id)
     }
 
     pub fn accept(self, bytes: &[u8]) -> Result<ManagementResponse, ClientError> {
@@ -211,16 +232,20 @@ impl ManagementClient {
         bytes: &[u8],
     ) -> Result<Option<ManagementResponse>, ClientError> {
         let pending = self.pending.ok_or(ClientError::NoPendingRequest)?;
-        if bytes
-            .get(1)
-            .copied()
-            .is_some_and(|request_id| request_id != pending.request().request_id)
-        {
+        if pending.is_other_response(bytes) {
             return Ok(None);
         }
         let response = pending.accept(bytes)?;
         self.pending = None;
         Ok(Some(response))
+    }
+
+    /// Ignores empty characteristic values and older replies. A nonblank
+    /// current reply still goes through protocol validation.
+    pub fn has_readback(&self, bytes: &[u8]) -> bool {
+        self.pending.is_some_and(|pending| {
+            !pending.is_other_response(bytes) && bytes.iter().any(|&byte| byte != 0)
+        })
     }
 
     pub fn cancel(&mut self) -> Option<PendingRequest> {
@@ -410,6 +435,27 @@ mod tests {
         }
         line.push(b'\n');
         line
+    }
+
+    #[test]
+    fn readback_ignores_blank_and_stale_values_but_validates_current_replies() {
+        let mut client = ManagementClient::new(0);
+        client.begin(ManagementCommand::GetStatus).unwrap();
+        let mut bytes = [0; MANAGEMENT_RESPONSE_LEN];
+        assert!(!client.has_readback(&bytes));
+        assert!(!client.has_readback(&[]));
+
+        bytes[0] = 0xff;
+        assert!(client.has_readback(&bytes));
+        assert!(matches!(
+            client.accept_notification(&bytes),
+            Err(ClientError::Protocol(_))
+        ));
+
+        bytes[1] = 7;
+        assert!(!client.has_readback(&bytes));
+        client.cancel();
+        assert!(!client.has_readback(&bytes));
     }
 
     #[test]
