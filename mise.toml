@@ -215,6 +215,7 @@ cargo +esp check \
 cargo +esp check \
   --locked \
   -Zbuild-std=core,alloc \
+  --release \
   --manifest-path e2e/probe-firmware/Cargo.toml \
   --no-default-features \
   --features esp32s3 \

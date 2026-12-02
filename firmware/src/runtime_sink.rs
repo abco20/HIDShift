@@ -152,10 +152,6 @@ impl ChannelTaskSink {
         self.mouse.discard(host_id);
     }
 
-    pub(crate) fn discard_transient_input(&mut self) {
-        self.mouse.discard_all();
-    }
-
     #[inline(never)]
     pub(crate) async fn dispatch(&mut self, owner: &DefaultRuntimeOwner, trace: InputTrace) {
         let queues = owner.default_queues();

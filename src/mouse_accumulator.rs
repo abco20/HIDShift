@@ -105,10 +105,6 @@ impl<const HOSTS: usize> MouseReportAccumulator<HOSTS> {
         }
     }
 
-    pub fn discard_all(&mut self) {
-        self.hosts.fill(PendingMouseState::default());
-    }
-
     pub const fn stats(&self) -> MouseAccumulatorStats {
         self.stats
     }

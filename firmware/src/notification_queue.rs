@@ -86,15 +86,3 @@ pub(crate) fn try_receive() -> Option<BleTaskCommand> {
     }
     None
 }
-
-pub(crate) async fn receive() -> BleTaskCommand {
-    loop {
-        if let Some(command) = QUEUE.receive().await.current() {
-            return command;
-        }
-    }
-}
-
-pub(crate) fn clear() {
-    QUEUE.clear();
-}
