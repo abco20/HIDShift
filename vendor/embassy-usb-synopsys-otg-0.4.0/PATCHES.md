@@ -15,6 +15,8 @@ see [LICENSE-MIT](LICENSE-MIT).
 - retry transient periodic transaction errors without losing channel state
 - suspend and resume the root port while pausing every active host transfer
 - program the 6 MHz PHY clock and frame interval for low-speed root-port devices
+- serialize PRE transactions across channels and wait for a new frame after
+  each halt when a full-speed hub serves a low-speed device
 
 The repository uses this copy through `[patch.crates-io]` in the root
 `Cargo.toml`. Host stress testing with a one-level hub, composite keyboard, and

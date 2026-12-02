@@ -5,6 +5,8 @@ use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::task::Poll;
 
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::{Mutex, MutexGuard};
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embassy_usb_driver::host::{
@@ -49,6 +51,11 @@ const HCINT_NYET_MASK: u32 = 1 << 6;
 const PERIODIC_TRANSACTION_TIMEOUT: Duration = Duration::from_millis(20);
 const CHANNEL_HALT_TIMEOUT: Duration = Duration::from_millis(20);
 const CHANNEL_HALT_POLL_INTERVAL: Duration = Duration::from_micros(250);
+const MAX_TRANSACTION_ERRORS: u8 = 3;
+// A low-speed interrupt endpoint behind a hub can miss several consecutive
+// polls. Let the hub report physical removal and give the reader time to
+// recover from a burst of PRE errors. Control requests keep the shorter limit.
+const MAX_PREAMBLE_INTERRUPT_ERRORS: u8 = 32;
 
 // Port event bitflags (OR'd together, not mutually exclusive).
 const PORT_EVENT_CONNECTED: u8 = 1 << 0;
@@ -79,6 +86,7 @@ struct HostStateFields {
     port_event: AtomicU8,
     port_speed: AtomicU8,
     suspended: AtomicBool,
+    preamble_channel: Mutex<CriticalSectionRawMutex, Option<usize>>,
 }
 
 /// Storage object for USB host driver state. Create one per OTG instance.
@@ -107,6 +115,7 @@ impl<const CH_COUNT: usize> HostStateStorage<CH_COUNT> {
                 port_event: AtomicU8::new(0),
                 port_speed: AtomicU8::new(0),
                 suspended: AtomicBool::new(false),
+                preamble_channel: Mutex::new(None),
             },
         }
     }
@@ -992,7 +1001,7 @@ impl<T: pipe::Type, D: pipe::Direction> Drop for Channel<'_, T, D> {
     }
 }
 
-impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
+impl<'d, T: pipe::Type, D: pipe::Direction> Channel<'d, T, D> {
     fn configure_channel(&self, dir_in: bool, ep_type: EndpointType, pktcnt: u16, xfrsiz: u32, dpid: u8) {
         let r = self.regs;
         let ch = self.index;
@@ -1102,6 +1111,80 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
 
     fn request_halt(&self) {
         request_channel_halt(self.regs, self.index, &self.state.channels[self.index]);
+    }
+
+    #[inline(always)]
+    fn uses_preamble(&self) -> bool {
+        self.is_low_speed && self.split.is_some() && self.state.fields.port_speed.load(Ordering::Acquire) == 0
+    }
+
+    async fn reserve_preamble(&self) -> Result<MutexGuard<'d, CriticalSectionRawMutex, Option<usize>>, PipeError> {
+        // ESP32-S3 can hang its transmitter if two software-started PRE
+        // transactions run without an intervening SOF. Hold the reservation
+        // through the transfer and remember the channel even on cancellation.
+        let mut previous = loop {
+            self.wait_until_running().await;
+            if !self.regs.hprt().read().pena() {
+                return Err(PipeError::Disconnected);
+            }
+            if let Ok(guard) = self.state.fields.preamble_channel.try_lock() {
+                break guard;
+            }
+            // An async lock would make waiting channels wake each other.
+            Timer::after(CHANNEL_HALT_POLL_INTERVAL).await;
+        };
+        if let Some(channel) = *previous {
+            self.wait_for_preamble_gap(channel).await?;
+        }
+        *previous = Some(self.index);
+        Ok(previous)
+    }
+
+    async fn wait_for_preamble_gap(&self, previous: usize) -> Result<(), PipeError> {
+        let mut halted_at = None;
+        let mut deadline = Instant::now() + CHANNEL_HALT_TIMEOUT;
+        loop {
+            if self.state.fields.suspended.load(Ordering::Acquire) {
+                self.wait_until_running().await;
+                halted_at = None;
+                deadline = Instant::now() + CHANNEL_HALT_TIMEOUT;
+            }
+            if !self.regs.hprt().read().pena() {
+                return Err(PipeError::Disconnected);
+            }
+            let ch = self.regs.hcchar(previous).read();
+            if ch.lsdev() && ch.chena() {
+                request_channel_halt(self.regs, previous, &self.state.channels[previous]);
+            } else {
+                // Leave a full millisecond for an SOF to go out on the bus.
+                let frame = self.regs.hfnum().read().frnum();
+                let now = Instant::now();
+                let (previous_frame, until) =
+                    *halted_at.get_or_insert((frame, now + Duration::from_millis(1)));
+                if now >= until && frame != previous_frame {
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(PipeError::Timeout);
+            }
+            Timer::after(CHANNEL_HALT_POLL_INTERVAL).await;
+        }
+    }
+
+    fn retry_preamble_error(&self, event: &ChannelEvent, failures: &mut u8, limit: u8) -> bool {
+        if !matches!(
+            event,
+            ChannelEvent::TransactionError
+                | ChannelEvent::FrameOverrun
+                | ChannelEvent::Error(PipeError::DataToggleError)
+        ) {
+            *failures = 0;
+            return false;
+        }
+        *failures += 1;
+        self.request_halt();
+        *failures < limit
     }
 
     async fn wait_for_idle_channel(&self) -> Result<(), PipeError> {
@@ -1269,8 +1352,15 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
         // must issue a PING token before the next OUT, but configure_channel
         // rewrites HCTSIZ each iteration so we re-assert it here.
         let mut do_ping = false;
+        let uses_preamble = self.uses_preamble();
+        let mut preamble_failures = 0;
         loop {
             self.wait_for_idle_channel().await?;
+            let preamble = if uses_preamble {
+                Some(self.reserve_preamble().await?)
+            } else {
+                None
+            };
             self.configure_channel(false, ep_type, pktcnt, data.len() as u32, dpid);
             if do_ping {
                 self.regs.hctsiz(self.index).modify(|w| w.set_doping(true));
@@ -1283,7 +1373,12 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
             let events = self.wait_for_result().await;
             cancellation.disarm();
             drop(cancellation);
-            match Self::classify_events(events) {
+            drop(preamble);
+            let event = Self::classify_events(events);
+            if uses_preamble && self.retry_preamble_error(&event, &mut preamble_failures, MAX_TRANSACTION_ERRORS) {
+                continue;
+            }
+            match event {
                 ChannelEvent::Complete => return Ok(()),
                 ChannelEvent::Nyet => {
                     do_ping = true;
@@ -1328,12 +1423,24 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
         } else {
             ((buf.len() as u32 + self.max_packet_size as u32 - 1) / self.max_packet_size as u32) as u16
         };
+        let uses_preamble = self.uses_preamble();
+        let preamble_error_limit = if is_periodic {
+            MAX_PREAMBLE_INTERRUPT_ERRORS
+        } else {
+            MAX_TRANSACTION_ERRORS
+        };
+        let mut preamble_failures = 0;
 
         loop {
             if is_periodic {
                 self.wait_for_periodic_slot().await;
             }
             self.wait_for_idle_channel().await?;
+            let preamble = if uses_preamble {
+                Some(self.reserve_preamble().await?)
+            } else {
+                None
+            };
             self.configure_channel(true, ep_type, pktcnt, xfer_size, dpid);
             self.setup_rx_buffer(&mut buf[..xfer_size as usize]);
             let mut cancellation = TransferCancellation::new(self);
@@ -1345,6 +1452,7 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
                         // Cancelling halts and clears the channel before the
                         // next loop iteration re-arms the same endpoint.
                         drop(cancellation);
+                        drop(preamble);
                         self.periodic_recovery_count = self.periodic_recovery_count.saturating_add(1);
                         if self.periodic_recovery_count.is_power_of_two() {
                             warn!(
@@ -1366,8 +1474,13 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
             drop(cancellation);
             let count = self.rx_count();
             self.clear_rx_buffer();
+            drop(preamble);
 
-            match Self::classify_events(events) {
+            let event = Self::classify_events(events);
+            if uses_preamble && self.retry_preamble_error(&event, &mut preamble_failures, preamble_error_limit) {
+                continue;
+            }
+            match event {
                 ChannelEvent::Complete => {
                     self.periodic_error_count = 0;
                     return Ok(count);
@@ -1384,10 +1497,10 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
                     self.request_halt();
                     continue;
                 }
-                ChannelEvent::TransactionError | ChannelEvent::FrameOverrun if is_periodic => {
+                ChannelEvent::TransactionError | ChannelEvent::FrameOverrun if is_periodic && !uses_preamble => {
                     self.periodic_error_count = self.periodic_error_count.saturating_add(1);
                     self.request_halt();
-                    if self.periodic_error_count >= 3 {
+                    if self.periodic_error_count >= MAX_TRANSACTION_ERRORS {
                         self.periodic_error_count = 0;
                         return Err(PipeError::BadResponse);
                     }
@@ -1571,6 +1684,9 @@ mod tests {
     use super::*;
     use core::future::Future;
     use core::task::{Context, Waker};
+    use std::sync::Mutex as TestMutex;
+
+    static MOCK_CLOCK: TestMutex<()> = TestMutex::new(());
 
     fn periodic_input_pipe<'a>(regs: Otg, storage: &'a HostStateStorage<1>) -> Channel<'a, pipe::Interrupt, pipe::In> {
         let allocator = OtgHostAllocator {
@@ -1607,6 +1723,7 @@ mod tests {
 
     #[test]
     fn channel_halt_yields_until_acknowledged_and_times_out_if_it_stays_active() {
+        let _clock_guard = MOCK_CLOCK.lock().unwrap();
         let mut registers = [0u32; 0x600 / 4];
         let regs = unsafe { Otg::from_ptr(registers.as_mut_ptr().cast()) };
         let storage = HostStateStorage::new();
@@ -1639,6 +1756,118 @@ mod tests {
     #[test]
     fn full_speed_phy_uses_48_mhz_timing_for_full_speed_devices() {
         assert_eq!(root_port_frame_timing(Speed::Full, false), Some((1, 48_000)));
+    }
+
+    #[test]
+    fn preamble_transfers_wait_for_the_previous_channel_and_a_new_frame() {
+        let _clock_guard = MOCK_CLOCK.lock().unwrap();
+        let mut registers = [0u32; 0x600 / 4];
+        let regs = unsafe { Otg::from_ptr(registers.as_mut_ptr().cast()) };
+        let storage = HostStateStorage::<2>::new();
+        let state = storage.as_host_state();
+        let allocator = OtgHostAllocator { regs, state };
+        let endpoint = EndpointInfo {
+            addr: 0.into(),
+            ep_type: EndpointType::Control,
+            max_packet_size: 8,
+            interval_ms: 0,
+        };
+        let split = Some(SplitInfo::new(1, 3, SplitSpeed::Low));
+        let mut first = allocator.alloc_pipe::<pipe::Control, pipe::InOut>(0, &endpoint, split).unwrap();
+        let mut second = allocator.alloc_pipe::<pipe::Control, pipe::InOut>(2, &endpoint, split).unwrap();
+        regs.hprt().write(|w| w.set_pena(true));
+        // Drive the hardware-owned status registers in the memory-backed mock.
+        use crate::otg_v1::{RW, Reg};
+        let queue = unsafe { Reg::<_, RW>::from_ptr(regs.hnptxsts().as_ptr()) };
+        let frame = unsafe { Reg::<_, RW>::from_ptr(regs.hfnum().as_ptr()) };
+        queue.write(|w| w.set_nptqxsav(1));
+        frame.write(|w| w.set_frnum(10));
+
+        let clock = embassy_time::MockDriver::get();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut active = Box::pin(first.do_out_transfer(EndpointType::Control, &[], 3));
+        assert!(active.as_mut().poll(&mut cx).is_pending());
+        assert!(regs.hcchar(0).read().chena());
+        assert!(regs.hcchar(0).read().lsdev());
+        assert_eq!(regs.hcsplt(0).read(), 0);
+
+        let mut waiting = core::pin::pin!(second.do_out_transfer(EndpointType::Control, &[], 3));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(!regs.hcchar(1).read().chena());
+        frame.write(|w| w.set_frnum(11));
+        clock.advance(CHANNEL_HALT_POLL_INTERVAL);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(!regs.hcchar(1).read().chena());
+        drop(active);
+        assert!(regs.hcchar(0).read().chdis());
+
+        clock.advance(CHANNEL_HALT_POLL_INTERVAL);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(!regs.hcchar(1).read().chena());
+        regs.hcchar(0).modify(|w| w.set_chena(false));
+        clock.advance(CHANNEL_HALT_POLL_INTERVAL);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(!regs.hcchar(1).read().chena());
+        frame.write(|w| w.set_frnum(12));
+        clock.advance(Duration::from_millis(1));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(regs.hcchar(1).read().chena());
+
+        regs.hcchar(1).modify(|w| w.set_chena(false));
+        state.channels[1].result.store(EV_TXERR, Ordering::Release);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(!regs.hcchar(1).read().chena());
+        frame.write(|w| w.set_frnum(13));
+        clock.advance(Duration::from_millis(1));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(regs.hcchar(1).read().chena());
+        regs.hcchar(1).modify(|w| w.set_chena(false));
+        state.channels[1].result.store(EV_XFRC, Ordering::Release);
+        assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    }
+
+    #[test]
+    fn preamble_interrupt_in_recovers_after_several_failed_polls() {
+        let _clock_guard = MOCK_CLOCK.lock().unwrap();
+        let mut registers = [0u32; 0x600 / 4];
+        let regs = unsafe { Otg::from_ptr(registers.as_mut_ptr().cast()) };
+        let storage = HostStateStorage::<1>::new();
+        let state = storage.as_host_state();
+        let allocator = OtgHostAllocator { regs, state };
+        let endpoint = EndpointInfo {
+            addr: 0x81.into(),
+            ep_type: EndpointType::Interrupt,
+            max_packet_size: 8,
+            interval_ms: 10,
+        };
+        let mut mouse = allocator
+            .alloc_pipe::<pipe::Interrupt, pipe::In>(2, &endpoint, Some(SplitInfo::new(1, 3, SplitSpeed::Low)))
+            .unwrap();
+        regs.hprt().write(|w| w.set_pena(true));
+        use crate::otg_v1::{RW, Reg};
+        let frame = unsafe { Reg::<_, RW>::from_ptr(regs.hfnum().as_ptr()) };
+        let clock = embassy_time::MockDriver::get();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut report = [0; 8];
+        let mut read = core::pin::pin!(mouse.request_in(&mut report));
+
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        for attempt in 1..=4 {
+            assert!(regs.hcchar(0).read().chena());
+            regs.hcchar(0).modify(|w| w.set_chena(false));
+            state.channels[0].result.store(EV_TXERR, Ordering::Release);
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+            frame.write(|w| w.set_frnum(attempt * 11 - 1));
+            clock.advance(Duration::from_millis(10));
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+            frame.write(|w| w.set_frnum(attempt * 11));
+            clock.advance(Duration::from_millis(1));
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(regs.hcchar(0).read().chena());
+        regs.hcchar(0).modify(|w| w.set_chena(false));
+        state.channels[0].result.store(EV_XFRC, Ordering::Release);
+        assert_eq!(read.as_mut().poll(&mut cx), Poll::Ready(Ok(0)));
     }
 
     #[test]
