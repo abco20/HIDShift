@@ -5,20 +5,20 @@ use crate::input_profile::{InputIdentity, InputProfileId};
 use crate::storage::{FixedName, StoragePersistPriority};
 use crate::usb_hid::output::KeyboardLedOutputReport;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct UsbHidInterfaceRuntimeState {
-    pub interface_id: InterfaceId,
-    pub device_id: DeviceId,
-    pub led_output: Option<KeyboardLedOutputReport>,
-    pub vendor_id: u16,
-    pub product_id: u16,
-    pub name: FixedName,
-    pub flags: u8,
-    pub input_profile_id: Option<InputProfileId>,
-}
-
 impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_INTERFACES> {
-    pub fn register_usb_hid_interface<const COMMANDS: usize, const ACTIONS: usize>(
+    pub(super) fn usb_devices(&self) -> impl Iterator<Item = &super::UsbHidInterfaceState> {
+        let interfaces = &self.bridge.state().usb_hid_interfaces;
+        interfaces.iter().enumerate().filter_map(|(index, entry)| {
+            let interface = entry.as_ref()?;
+            (!interfaces[..index]
+                .iter()
+                .flatten()
+                .any(|other| other.device_id == interface.device_id))
+            .then_some(interface)
+        })
+    }
+
+    pub(super) fn register_usb_hid_interface<const COMMANDS: usize, const ACTIONS: usize>(
         &mut self,
         interface_id: InterfaceId,
         device_id: DeviceId,
@@ -26,56 +26,54 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
         let first_interface_for_device = !self
-            .usb_interfaces
+            .bridge
+            .state()
+            .usb_hid_interfaces
             .iter()
             .flatten()
             .any(|interface| interface.device_id == device_id);
-        self.upsert_usb_hid_interface(interface_id, device_id, led_output)?;
-        let result = self.handle_event::<COMMANDS, ACTIONS>(
+        self.apply_bridge_event::<COMMANDS, ACTIONS>(
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id,
                 device_id,
-                keyboard_led_sink: led_output.is_some(),
+                led_output,
             },
             commands,
-        );
+        )?;
         if first_interface_for_device {
             self.record_history(3, device_id.0, 0, 0, 0);
-        }
-        result?;
-        if first_interface_for_device {
             self.reconcile_wired_presentation(commands)?;
         }
         Ok(())
     }
 
-    pub fn unregister_usb_device<const COMMANDS: usize, const ACTIONS: usize>(
+    pub(super) fn unregister_usb_device<const COMMANDS: usize, const ACTIONS: usize>(
         &mut self,
         interface_id: InterfaceId,
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
-        let removed = self
-            .usb_hid_interface_index(interface_id)
-            .and_then(|index| self.usb_interfaces[index]);
-        if let Some(index) = self.usb_hid_interface_index(interface_id) {
-            self.usb_interfaces[index] = None;
-        }
-        self.handle_event::<COMMANDS, ACTIONS>(
+        let removed = self.bridge.state().usb_hid_interface(interface_id).copied();
+        self.apply_bridge_event::<COMMANDS, ACTIONS>(
             BridgeEvent::UsbDeviceRemoved { interface_id },
             commands,
         )?;
-        if let Some(device_id) = removed.map(|interface| interface.device_id)
+        if let Some(removed) = removed
             && !self
-                .usb_interfaces
+                .bridge
+                .state()
+                .usb_hid_interfaces
                 .iter()
                 .flatten()
-                .any(|interface| interface.device_id == device_id)
+                .any(|interface| interface.device_id == removed.device_id)
         {
-            self.bridge.data_plane_mut().remove_device(device_id);
-            let disconnected_profile = removed.and_then(|interface| interface.input_profile_id);
-            if let Some(profile_id) = disconnected_profile
+            self.bridge
+                .data_plane_mut()
+                .remove_device(removed.device_id);
+            if let Some(profile_id) = removed.input_profile_id
                 && !self
-                    .usb_interfaces
+                    .bridge
+                    .state()
+                    .usb_hid_interfaces
                     .iter()
                     .flatten()
                     .any(|interface| interface.input_profile_id == Some(profile_id))
@@ -85,11 +83,11 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     self.push_storage_snapshot(commands, StoragePersistPriority::Lazy)?;
                 }
             }
-            self.record_history(4, device_id.0, 0, 0, 0);
-            {
-                self.mirror.mirror_candidates.clear_source(device_id);
-                self.reconcile_wired_presentation(commands)?;
-            }
+            self.record_history(4, removed.device_id.0, 0, 0, 0);
+            self.mirror
+                .mirror_candidates
+                .clear_source(removed.device_id);
+            self.reconcile_wired_presentation(commands)?;
         }
         Ok(())
     }
@@ -102,7 +100,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         flags: u8,
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
-        commands.clear();
         let is_new_profile = !self
             .input_profiles
             .profiles()
@@ -117,7 +114,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 .data_plane_mut()
                 .reset_device_transforms(&[device_id]);
         }
-        for interface in self.usb_interfaces.iter_mut().flatten() {
+        for interface in self.bridge.usb_interfaces_mut().iter_mut().flatten() {
             if interface.device_id == device_id {
                 interface.vendor_id = identity.vendor_id;
                 interface.product_id = identity.product_id;
@@ -143,7 +140,12 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         &mut self,
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
-        let usb_device_present = self.usb_interfaces.iter().any(Option::is_some);
+        let usb_device_present = self
+            .bridge
+            .state()
+            .usb_hid_interfaces
+            .iter()
+            .any(Option::is_some);
         let computer_connected = self.bridge.has_connected_computer();
         if let Some(state) =
             self.usb_host_power
@@ -154,63 +156,13 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         Ok(())
     }
 
-    fn upsert_usb_hid_interface(
-        &mut self,
-        interface_id: InterfaceId,
-        device_id: DeviceId,
-        led_output: Option<KeyboardLedOutputReport>,
-    ) -> Result<(), RuntimeError> {
-        if let Some(index) = self.usb_hid_interface_index(interface_id) {
-            self.usb_interfaces[index] = Some(UsbHidInterfaceRuntimeState {
-                interface_id,
-                device_id,
-                led_output,
-                vendor_id: 0,
-                product_id: 0,
-                name: FixedName::empty(),
-                flags: if led_output.is_some() { 0x02 } else { 0 },
-                input_profile_id: None,
-            });
-            return Ok(());
-        }
-
-        let Some(index) = self.usb_interfaces.iter().position(Option::is_none) else {
-            return Err(RuntimeError::UsbHidInterfaceCapacity);
-        };
-        self.usb_interfaces[index] = Some(UsbHidInterfaceRuntimeState {
-            interface_id,
-            device_id,
-            led_output,
-            vendor_id: 0,
-            product_id: 0,
-            name: FixedName::empty(),
-            flags: if led_output.is_some() { 0x02 } else { 0 },
-            input_profile_id: None,
-        });
-        Ok(())
-    }
-
-    pub(super) fn usb_hid_interface(
-        &self,
-        interface_id: InterfaceId,
-    ) -> Option<UsbHidInterfaceRuntimeState> {
-        self.usb_hid_interface_index(interface_id)
-            .and_then(|index| self.usb_interfaces[index])
-    }
-
-    pub(super) fn usb_hid_interface_index(&self, interface_id: InterfaceId) -> Option<usize> {
-        self.usb_interfaces
-            .iter()
-            .position(|state| matches!(state, Some(state) if state.interface_id == interface_id))
-    }
-
     pub(super) fn reset_profile_inputs<const COMMANDS: usize, const ACTIONS: usize>(
         &mut self,
         profile_id: InputProfileId,
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
         let mut devices = heapless::Vec::<DeviceId, USB_INTERFACES>::new();
-        for interface in self.usb_interfaces.iter().flatten() {
+        for interface in self.bridge.state().usb_hid_interfaces.iter().flatten() {
             if interface.input_profile_id == Some(profile_id)
                 && !devices.contains(&interface.device_id)
             {
@@ -228,7 +180,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
         let mut devices = heapless::Vec::<DeviceId, USB_INTERFACES>::new();
-        for interface in self.usb_interfaces.iter().flatten() {
+        for interface in self.bridge.state().usb_hid_interfaces.iter().flatten() {
             if !devices.contains(&interface.device_id) {
                 let _ = devices.push(interface.device_id);
             }
@@ -250,9 +202,9 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     }
 
     pub(super) fn suppress_mapping_for_connected_inputs(&mut self) {
-        let data_plane = self.bridge.data_plane_mut();
+        let (data_plane, interfaces) = self.bridge.input_and_usb_interfaces();
         data_plane.clear_mapping_suppression();
-        for interface in self.usb_interfaces.iter().flatten() {
+        for interface in interfaces.iter().flatten() {
             let keyboard = interface.flags & 0x02 != 0;
             let consumer = interface.flags & 0x08 != 0;
             if keyboard || consumer {

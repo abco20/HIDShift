@@ -12,7 +12,19 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         Ok(state)
     }
 
-    pub fn restore_storage_state<const COMMANDS: usize>(
+    #[cfg(test)]
+    pub(super) fn restore_storage_state<const COMMANDS: usize>(
+        &mut self,
+        storage: &StorageState,
+        commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
+    ) -> Result<(), RuntimeError> {
+        self.handle_input::<COMMANDS, { super::RUNTIME_BRIDGE_ACTION_CAPACITY }, { super::RUNTIME_BLE_EVENT_CAPACITY }>(
+            super::RuntimeInput::RestoreStorage(storage),
+            commands,
+        )
+    }
+
+    pub(super) fn apply_storage_state<const COMMANDS: usize>(
         &mut self,
         storage: &StorageState,
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
@@ -40,14 +52,11 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             boot_slot.map(HostId::from),
             boot_slot.map_or(OutputTarget::Wired, |slot| OutputTarget::Ble(slot.into())),
         )?;
-        commands.clear();
         self.storage_generation = storage.generation;
         self.global_settings = storage.global_settings;
         self.input_profiles = storage.input_profiles.clone();
         self.wired_mapping = storage.wired_mapping;
         self.bridge.data_plane_mut().clear_device_transforms();
-        self.pairing_mode = None;
-        self.sync_data_plane();
         push_command(
             commands,
             RuntimeCommand::ApplyEffect(RuntimeEffect::SetLogLevel(self.global_settings.log_level)),

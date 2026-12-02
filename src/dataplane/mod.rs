@@ -47,7 +47,11 @@ impl StandardReportReady {
         Self(keyboard as u8 | (mouse as u8) << 1 | (consumer as u8) << 2)
     }
 
-    fn contains(self, kind: ReportKind) -> bool {
+    pub(crate) const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    pub(crate) const fn contains(self, kind: ReportKind) -> bool {
         self.0
             & match kind {
                 ReportKind::Keyboard => 1,
@@ -164,8 +168,13 @@ impl DataPlane {
         self.destination = destination;
     }
 
-    pub(crate) fn set_destination(&mut self, destination: DestinationMappingSettings) {
-        self.destination = destination;
+    pub(crate) fn suppress_held_input(&mut self) -> Result<(), BridgeError> {
+        self.suppression
+            .keyboard
+            .capture_from(&self.input.keyboard)?;
+        self.suppression.mouse_buttons = self.input.mouse.buttons;
+        self.suppression.consumer = self.input.consumer;
+        Ok(())
     }
 
     fn transform_slot(&self, device: DeviceId) -> Option<usize> {

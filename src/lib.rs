@@ -77,7 +77,7 @@ pub use ble::{
 };
 pub use bridge::{
     BleHostStateMachine, Bridge, BridgeAction, BridgeError, BridgeEvent, BridgeStatus,
-    HostRuntimeState, HostStateError, NotifyReason, PairingMode, PairingSession, ReportReady,
+    HostRuntimeState, HostStateError, NotifyReason, PairingSession, ReportReady,
     keyboard_led_event_from_ble_output,
 };
 pub use ids::{
@@ -144,17 +144,17 @@ pub use reports::{
 pub use runtime::{
     BleCommandLane, BleTaskCommand, BleTaskCommandVec, BridgeRuntime, CommandClass,
     DEFAULT_RUNTIME_CAPACITIES, DefaultBridgeRuntime, DefaultRuntimeCommandQueues,
-    ManagementTaskResponse, PairingModeState, RUNTIME_BLE_COMMAND_QUEUE_CAPACITY,
+    ManagementTaskResponse, RUNTIME_BLE_COMMAND_QUEUE_CAPACITY,
     RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY, RUNTIME_BLE_EVENT_CAPACITY,
     RUNTIME_BLE_GATT_WRITE_MAX_LEN, RUNTIME_BLE_NOTIFY_COMMAND_QUEUE_CAPACITY,
     RUNTIME_BRIDGE_ACTION_CAPACITY, RUNTIME_COMMAND_CAPACITY, RUNTIME_HOSTS_MAX,
     RUNTIME_INPUT_QUEUE_CAPACITY, RUNTIME_STATUS_COMMAND_QUEUE_CAPACITY,
     RUNTIME_STORAGE_COMMAND_QUEUE_CAPACITY, RUNTIME_USB_COMMAND_QUEUE_CAPACITY,
     RUNTIME_USB_INTERFACES_MAX, RuntimeCapacities, RuntimeCommand, RuntimeCommandQueues,
-    RuntimeCommandVec, RuntimeCounters, RuntimeDiagnosticsEvent, RuntimeDispatchError,
-    RuntimeError, RuntimeInput, RuntimeTransportMetrics, StatusSnapshot, StatusTaskCommand,
-    StatusTaskCommandVec, StorageTaskCommand, StorageTaskCommandVec, UsbHidInterfaceRuntimeState,
-    UsbHostTaskCommand, UsbHostTaskCommandVec,
+    RuntimeCounters, RuntimeDiagnosticsEvent, RuntimeDispatchError, RuntimeError, RuntimeInput,
+    RuntimeTransportMetrics, StatusSnapshot, StatusTaskCommand, StatusTaskCommandVec,
+    StorageTaskCommand, StorageTaskCommandVec, UsbHidInterfaceState, UsbHostTaskCommand,
+    UsbHostTaskCommandVec,
     message::{
         ControlMessage, RealtimeInput, RuntimeBleGattWrite, RuntimeBleHostEvent,
         RuntimeInputMessage, RuntimeInputMessageError,

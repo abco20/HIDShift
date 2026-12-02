@@ -1,4 +1,6 @@
-use super::{BleHostStateMachine, Bridge, BridgeAction, BridgeError, UsbHidInterfaceRegistration};
+use super::{
+    BleHostStateMachine, Bridge, BridgeAction, BridgeError, PairingSession, UsbHidInterfaceState,
+};
 use crate::dataplane::DataPlane;
 use crate::ids::HostId;
 use crate::input::KeyboardLedState;
@@ -13,12 +15,11 @@ pub const BRIDGE_INPUT_INTERFACES_MAX: usize = BRIDGE_USB_HID_INTERFACES_MAX;
 
 #[cfg_attr(test, derive(Clone))]
 #[derive(Debug, Eq, PartialEq)]
-pub struct BridgeState<const HOSTS: usize> {
+pub struct BridgeState<const HOSTS: usize, const USB: usize = BRIDGE_USB_HID_INTERFACES_MAX> {
     pub data_plane: DataPlane,
-    pub usb_hid_interfaces:
-        heapless::Vec<UsbHidInterfaceRegistration, BRIDGE_USB_HID_INTERFACES_MAX>,
+    pub usb_hid_interfaces: [Option<UsbHidInterfaceState>; USB],
     pub hosts: BleHostStateMachine<HOSTS>,
-    pub pairable_host: Option<HostId>,
+    pub pairing: Option<PairingSession>,
     pub output_target: OutputTargetState,
     pub wired_availability: OutputTargetAvailability,
     pub wired_keyboard_leds: KeyboardLedState,
@@ -26,13 +27,13 @@ pub struct BridgeState<const HOSTS: usize> {
     pub mirror_target: Option<crate::output_target::StoredMirrorTarget>,
 }
 
-impl<const HOSTS: usize> BridgeState<HOSTS> {
+impl<const HOSTS: usize, const USB: usize> BridgeState<HOSTS, USB> {
     pub const fn new() -> Self {
         Self {
             data_plane: DataPlane::new(),
-            usb_hid_interfaces: heapless::Vec::new(),
+            usb_hid_interfaces: [None; USB],
             hosts: BleHostStateMachine::new(),
-            pairable_host: None,
+            pairing: None,
             output_target: OutputTargetState::new(),
             wired_availability: OutputTargetAvailability::Unavailable,
             wired_keyboard_leds: KeyboardLedState::empty(),
@@ -40,15 +41,22 @@ impl<const HOSTS: usize> BridgeState<HOSTS> {
             mirror_target: None,
         }
     }
+
+    pub const fn pairable_host(&self) -> Option<HostId> {
+        match self.pairing {
+            Some(session) => Some(session.host_id),
+            None => None,
+        }
+    }
 }
 
-impl<const HOSTS: usize> Default for BridgeState<HOSTS> {
+impl<const HOSTS: usize, const USB: usize> Default for BridgeState<HOSTS, USB> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const HOSTS: usize> Bridge<HOSTS> {
+impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
     pub fn storage_state(&self, generation: u32) -> Result<StorageState, StorageError> {
         let mut storage = self.state.hosts.storage_state(generation)?;
         storage.presentation = StoredPresentationConfig {
@@ -81,6 +89,10 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             (stored, _) => stored.as_output_target(),
         };
         self.restore_storage_with_target(storage, storage.last_active_host, selected)?;
+        self.configure_data_route(
+            crate::key_mapping::DestinationMappingSettings::DEFAULT,
+            None,
+        );
         out.clear();
         Ok(())
     }
@@ -105,8 +117,7 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         if self.state.output_target.selected == OutputTarget::Wired {
             self.state.hosts.clear_active_target();
         }
-        self.state.pairable_host = None;
-        self.refresh_data_route();
+        self.state.pairing = None;
         Ok(())
     }
 }

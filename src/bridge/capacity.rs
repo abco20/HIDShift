@@ -1,6 +1,5 @@
 use super::{Bridge, BridgeError, BridgeEvent};
 use crate::output_target::{OutputTarget, OutputTargetAvailability};
-use crate::reports::ReportKind;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ControlDemand {
@@ -27,7 +26,7 @@ impl ControlDemand {
     }
 }
 
-impl<const HOSTS: usize> Bridge<HOSTS> {
+impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
     pub(crate) fn validate_event(
         &self,
         event: &BridgeEvent,
@@ -38,11 +37,12 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             .state
             .usb_hid_interfaces
             .iter()
-            .filter(|sink| sink.keyboard_led_sink)
+            .flatten()
+            .filter(|sink| sink.led_output.is_some())
             .count();
         let selected = self.state.output_target.selected;
         let active_host = self.state.hosts.active_target();
-        let pairable = self.state.pairable_host;
+        let pairable = self.state.pairable_host();
         match *event {
             BridgeEvent::InputFrame(_) => {}
             BridgeEvent::HostConnected { host_id } => {
@@ -94,20 +94,16 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             }
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id,
-                keyboard_led_sink,
+                led_output,
                 ..
             } => {
-                let existing = self
-                    .state
-                    .usb_hid_interfaces
-                    .iter()
-                    .find(|sink| sink.interface_id == interface_id);
-                if existing.is_none() && self.state.usb_hid_interfaces.is_full() {
+                let existing = self.state.usb_hid_interface(interface_id);
+                if existing.is_none() && self.state.usb_hid_interfaces.iter().all(Option::is_some) {
                     return Err(BridgeError::UsbHidInterfaceCapacity);
                 }
                 if selected == OutputTarget::Wired || active_host.is_some() {
-                    demand.usb = led_sinks + usize::from(keyboard_led_sink)
-                        - usize::from(existing.is_some_and(|sink| sink.keyboard_led_sink));
+                    demand.usb = led_sinks + usize::from(led_output.is_some())
+                        - usize::from(existing.is_some_and(|sink| sink.led_output.is_some()));
                 }
             }
             BridgeEvent::HostKeyboardLedChanged { host_id, .. } => {
@@ -131,8 +127,8 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
                 demand.storage = usize::from(name != previous);
                 demand.status = 1;
             }
-            BridgeEvent::EnterPairingMode { host_id } => {
-                demand.ble = 1 + usize::from(pairable.is_some_and(|host| host != host_id));
+            BridgeEvent::EnterPairingMode { session } => {
+                demand.ble = 1 + usize::from(pairable.is_some_and(|host| host != session.host_id));
                 demand.status = 1;
             }
             BridgeEvent::PairingModeExpired { host_id } => {
@@ -144,7 +140,7 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             BridgeEvent::ClearHost { host_id } => {
                 demand.ble = usize::from(pairable == Some(host_id));
                 if active_host == Some(host_id) {
-                    demand.ble += self.ready_report_count(OutputTarget::Ble(host_id));
+                    demand.ble += self.report_readiness(OutputTarget::Ble(host_id)).len();
                     demand.usb = led_sinks;
                 }
                 if self.state.hosts.host(host_id).is_some() {
@@ -180,7 +176,7 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         let mut demand = ControlDemand::default();
         match self.state.output_target.active {
             Some(OutputTarget::Wired) => demand.device = 3,
-            Some(target @ OutputTarget::Ble(_)) => demand.ble = self.ready_report_count(target),
+            Some(target @ OutputTarget::Ble(_)) => demand.ble = self.report_readiness(target).len(),
             None => {}
         }
         demand
@@ -208,7 +204,7 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         if release && let Some(active) = self.state.output_target.active {
             match active {
                 OutputTarget::Wired => demand.device = 3,
-                OutputTarget::Ble(_) => demand.ble = self.ready_report_count(active),
+                OutputTarget::Ble(_) => demand.ble = self.report_readiness(active).len(),
             }
         }
         demand.storage = 1;
@@ -227,19 +223,5 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             OutputTarget::Wired => {}
         }
         Ok(demand)
-    }
-
-    fn ready_report_count(&self, target: OutputTarget) -> usize {
-        [
-            ReportKind::Keyboard,
-            ReportKind::Mouse,
-            ReportKind::Consumer,
-        ]
-        .into_iter()
-        .filter(|&kind| match target {
-            OutputTarget::Wired => true,
-            OutputTarget::Ble(host) => self.can_send(host, kind),
-        })
-        .count()
     }
 }

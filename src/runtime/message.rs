@@ -45,7 +45,8 @@ impl RuntimeInputMessage {
         }
     }
 
-    pub fn realtime(&self) -> Option<RealtimeInput> {
+    #[cfg(test)]
+    pub(super) fn realtime(&self) -> Option<RealtimeInput> {
         match self {
             Self::Realtime(input) => Some(*input),
             Self::Control(ControlMessage::BridgeEvent(BridgeEvent::InputFrame(
@@ -158,15 +159,15 @@ impl ControlMessage {
                 interface_id,
                 device_id,
                 led_output,
-            } => RuntimeInput::UsbHidInterfaceConnected {
+            } => RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: *interface_id,
                 device_id: *device_id,
                 led_output: *led_output,
-            },
+            }),
             Self::UsbHidInterfaceDisconnected { interface_id } => {
-                RuntimeInput::UsbHidInterfaceDisconnected {
+                RuntimeInput::BridgeEvent(BridgeEvent::UsbDeviceRemoved {
                     interface_id: *interface_id,
-                }
+                })
             }
             Self::UsbDeviceMetadataUpdated {
                 device_id,
@@ -232,6 +233,18 @@ impl TryFrom<RuntimeInput<'_>> for ControlMessage {
             RuntimeInput::BridgeEvent(BridgeEvent::InputFrame(InputFrame::Standard(_))) => {
                 Err(RuntimeInputMessageError::RealtimeInput)
             }
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
+                interface_id,
+                device_id,
+                led_output,
+            }) => Ok(Self::UsbHidInterfaceConnected {
+                interface_id,
+                device_id,
+                led_output,
+            }),
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbDeviceRemoved { interface_id }) => {
+                Ok(Self::UsbHidInterfaceDisconnected { interface_id })
+            }
             RuntimeInput::BridgeEvent(event) => Ok(Self::BridgeEvent(event)),
             RuntimeInput::ButtonIntent { intent, now_ms } => {
                 Ok(Self::ButtonIntent { intent, now_ms })
@@ -250,18 +263,6 @@ impl TryFrom<RuntimeInput<'_>> for ControlMessage {
                 host_id,
                 event: RuntimeBleHostEvent::try_from(event)?,
             }),
-            RuntimeInput::UsbHidInterfaceConnected {
-                interface_id,
-                device_id,
-                led_output,
-            } => Ok(Self::UsbHidInterfaceConnected {
-                interface_id,
-                device_id,
-                led_output,
-            }),
-            RuntimeInput::UsbHidInterfaceDisconnected { interface_id } => {
-                Ok(Self::UsbHidInterfaceDisconnected { interface_id })
-            }
             RuntimeInput::UsbDeviceMetadataUpdated {
                 device_id,
                 vendor_id,

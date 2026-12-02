@@ -13,8 +13,6 @@ pub(super) struct MirrorRuntimeState {
         bool,
         Option<DeviceId>,
     )>,
-    pub(super) last_mirror_endpoint_out: Option<RawEndpointReport>,
-    pub(super) last_mirror_control_request: Option<MirrorControlRequest>,
     pub(super) presentation_transition_pending: bool,
     pub(super) transition_mirror_target: Option<MirrorCandidateId>,
     pub(super) active_mirror_target: Option<MirrorCandidateId>,
@@ -28,8 +26,6 @@ impl MirrorRuntimeState {
             last_profile_result: None,
             mirror_candidates: MirrorCandidateRegistry::new(),
             pending_mirror_candidate: None,
-            last_mirror_endpoint_out: None,
-            last_mirror_control_request: None,
             presentation_transition_pending: false,
             transition_mirror_target: None,
             active_mirror_target: None,
@@ -39,31 +35,48 @@ impl MirrorRuntimeState {
     }
 }
 
+pub(super) enum DeviceUsbUpdate {
+    Disconnected,
+    Unconfigured,
+    Ready(Option<MirrorCandidateId>),
+    Activate {
+        target: Option<MirrorCandidateId>,
+        profile_hash: Option<u32>,
+    },
+}
+
+impl DeviceUsbUpdate {
+    pub(super) fn bridge_event(&self) -> BridgeEvent {
+        let availability = match self {
+            Self::Disconnected => OutputTargetAvailability::Unavailable,
+            Self::Unconfigured | Self::Activate { .. } => {
+                OutputTargetAvailability::ConnectedNotReady
+            }
+            Self::Ready(_) => OutputTargetAvailability::Ready,
+        };
+        BridgeEvent::WiredAvailabilityChanged { availability }
+    }
+}
+
+pub(super) fn presentation_activation(
+    operation_id: u32,
+    profile_hash: Option<u32>,
+) -> DeviceTaskCommand {
+    match profile_hash {
+        Some(profile_hash) => DeviceTaskCommand::ActivateMirror(ActivateProfile {
+            operation_id,
+            profile_hash,
+        }),
+        None => DeviceTaskCommand::ActivateFallback { operation_id },
+    }
+}
+
 impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_INTERFACES> {
-    pub const fn last_profile_result(&self) -> Option<ProfileResult> {
-        self.mirror.last_profile_result
-    }
-
-    pub const fn last_mirror_endpoint_out(&self) -> Option<RawEndpointReport> {
-        self.mirror.last_mirror_endpoint_out
-    }
-
-    pub const fn last_mirror_control_request(&self) -> Option<MirrorControlRequest> {
-        self.mirror.last_mirror_control_request
-    }
-
     pub(super) fn mirror_profile_hash(&self, candidate: MirrorCandidateId) -> Option<u32> {
         self.mirror
             .mirror_candidates
             .get(candidate)
             .map(|metadata| metadata.profile_hash)
-    }
-
-    pub(super) fn mirror_stable_id(&self, candidate: MirrorCandidateId) -> Option<MirrorStableId> {
-        self.mirror
-            .mirror_candidates
-            .get(candidate)
-            .map(|metadata| metadata.stable_id)
     }
 
     pub(super) fn selected_mirror_candidate(&self) -> Option<MirrorCandidateId> {
@@ -75,19 +88,14 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             .flatten()
     }
 
-    pub(super) fn physical_usb_device_count(&self) -> usize {
-        self.usb_interfaces
-            .iter()
-            .enumerate()
-            .filter_map(|(index, interface)| {
-                let device_id = interface.as_ref()?.device_id;
-                (!self.usb_interfaces[..index]
-                    .iter()
-                    .flatten()
-                    .any(|previous| previous.device_id == device_id))
-                .then_some(())
-            })
-            .count()
+    fn replaces_selected_mirror(
+        &self,
+        candidate: MirrorCandidateId,
+        stable_id: MirrorStableId,
+    ) -> bool {
+        self.selected_mirror_candidate() == Some(candidate)
+            && self.bridge.state().mirror_target
+                != Some(crate::output_target::StoredMirrorTarget(stable_id))
     }
 
     pub(super) fn effective_mirror_candidate(&self) -> Option<MirrorCandidateId> {
@@ -97,7 +105,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             .mirror_candidates
             .get(candidate)
             .is_some_and(|metadata| metadata.source_device.is_some());
-        (!physical_source || self.physical_usb_device_count() <= 1).then_some(candidate)
+        (!physical_source || self.usb_devices().take(2).count() <= 1).then_some(candidate)
     }
 
     pub(super) fn reconcile_wired_presentation<const COMMANDS: usize>(
@@ -119,30 +127,59 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         Ok(())
     }
 
-    pub(super) fn active_physical_mirror_source(&self) -> Option<DeviceId> {
+    pub(super) fn active_mirror_candidate(&self) -> Option<MirrorCandidateId> {
         if self.mirror.presentation_transition_pending
             || self.bridge.state().output_target.active != Some(OutputTarget::Wired)
         {
             return None;
         }
-        let candidate = self.mirror.active_mirror_target?;
+        self.mirror.active_mirror_target
+    }
+
+    pub(super) fn active_physical_mirror_source(&self) -> Option<DeviceId> {
         self.mirror
             .mirror_candidates
-            .get(candidate)
-            .and_then(|metadata| metadata.source_device)
+            .get(self.active_mirror_candidate()?)?
+            .source_device
     }
 
     #[cfg(feature = "hardware-e2e")]
     pub(super) fn active_synthetic_mirror(&self) -> bool {
-        if self.mirror.presentation_transition_pending
-            || self.bridge.state().output_target.active != Some(OutputTarget::Wired)
-        {
-            return false;
-        }
-        self.mirror
-            .active_mirror_target
+        self.active_mirror_candidate()
             .and_then(|candidate| self.mirror.mirror_candidates.get(candidate))
             .is_some_and(|metadata| metadata.synthetic)
+    }
+
+    pub(super) fn device_usb_update(&self, state: &crate::interchip::UsbState) -> DeviceUsbUpdate {
+        if !state.healthy || !state.attached {
+            return DeviceUsbUpdate::Disconnected;
+        }
+        if !state.configured {
+            return DeviceUsbUpdate::Unconfigured;
+        }
+
+        let output = self.bridge.state().output_target;
+        let wired = output.selected == OutputTarget::Wired;
+        let target = if self.mirror.presentation_transition_pending {
+            self.mirror.transition_mirror_target
+        } else if wired {
+            self.effective_mirror_candidate()
+        } else {
+            None
+        };
+        let profile_hash = target.and_then(|candidate| self.mirror_profile_hash(candidate));
+        let matches = match profile_hash {
+            Some(hash) => !state.fallback_active && state.active_profile_hash == hash,
+            None => state.fallback_active,
+        };
+        if matches {
+            DeviceUsbUpdate::Ready(target.filter(|_| wired))
+        } else {
+            DeviceUsbUpdate::Activate {
+                target,
+                profile_hash,
+            }
+        }
     }
 
     pub(super) fn begin_presentation_transition<const COMMANDS: usize>(
@@ -167,14 +204,10 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             commands,
             RuntimeCommand::DeviceCommand(DeviceTaskCommand::ReleaseAll),
         )?;
-        let command = match profile_hash {
-            Some(profile_hash) => DeviceTaskCommand::ActivateMirror(ActivateProfile {
-                operation_id,
-                profile_hash,
-            }),
-            None => DeviceTaskCommand::ActivateFallback { operation_id },
-        };
-        push_command(commands, RuntimeCommand::DeviceCommand(command))
+        push_command(
+            commands,
+            RuntimeCommand::DeviceCommand(presentation_activation(operation_id, profile_hash)),
+        )
     }
 
     pub(super) fn activate_selected_mirror_candidate<const COMMANDS: usize>(
@@ -199,7 +232,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     ) -> Result<(), RuntimeError> {
         match input {
             RuntimeInput::DeviceProfileResult(result) => {
-                commands.clear();
                 self.mirror.last_profile_result = Some(result);
                 let mut accepted_candidate = None;
                 let mut selected_candidate_replaced = false;
@@ -214,9 +246,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     ) && let Some((candidate, stable_id, profile_hash, synthetic, source_device)) =
                         self.mirror.pending_mirror_candidate
                     {
-                        selected_candidate_replaced = self.selected_mirror_candidate()
-                            == Some(candidate)
-                            && self.mirror_stable_id(candidate) != Some(stable_id);
+                        selected_candidate_replaced =
+                            self.replaces_selected_mirror(candidate, stable_id);
                         let _ = self
                             .mirror
                             .mirror_candidates
@@ -242,8 +273,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 Ok(())
             }
             RuntimeInput::MirrorEndpointOut(report) => {
-                commands.clear();
-                self.mirror.last_mirror_endpoint_out = Some(report);
                 if let Some(device_id) = self.active_physical_mirror_source() {
                     push_command(
                         commands,
@@ -253,8 +282,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 Ok(())
             }
             RuntimeInput::MirrorControlRequest(request) => {
-                commands.clear();
-                self.mirror.last_mirror_control_request = Some(request);
                 if let Some(device_id) = self.active_physical_mirror_source() {
                     push_command(
                         commands,
@@ -277,7 +304,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 Ok(())
             }
             RuntimeInput::MirrorControlCompleted(response) => {
-                commands.clear();
                 push_command(
                     commands,
                     RuntimeCommand::DeviceCommand(DeviceTaskCommand::ControlResponse(response)),
@@ -286,75 +312,39 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             }
             #[cfg(feature = "hardware-e2e")]
             RuntimeInput::SyntheticMirrorControlResponse(response) => {
-                commands.clear();
                 self.mirror.synthetic_control_response = Some(response);
                 Ok(())
             }
             RuntimeInput::DeviceUsbState(state) => {
-                commands.clear();
-                let available = state.healthy && state.attached && state.configured;
-                if !available {
-                    self.mirror.active_mirror_target = None;
-                    return self.handle_bridge_event_append::<COMMANDS, ACTIONS>(
-                        BridgeEvent::WiredAvailabilityChanged {
-                            availability: if state.healthy && state.attached {
-                                OutputTargetAvailability::ConnectedNotReady
-                            } else {
-                                OutputTargetAvailability::Unavailable
-                            },
-                        },
-                        commands,
-                    );
+                let update = self.device_usb_update(&state);
+                let event = update.bridge_event();
+                match update {
+                    DeviceUsbUpdate::Disconnected | DeviceUsbUpdate::Unconfigured => {
+                        self.mirror.active_mirror_target = None;
+                    }
+                    DeviceUsbUpdate::Ready(target) => {
+                        self.mirror.presentation_transition_pending = false;
+                        self.mirror.transition_mirror_target = None;
+                        self.mirror.active_mirror_target = target;
+                    }
+                    DeviceUsbUpdate::Activate { target, .. } => {
+                        self.mirror.presentation_transition_pending = true;
+                        self.mirror.transition_mirror_target = target;
+                        self.mirror.active_mirror_target = None;
+                    }
                 }
-
-                let selected = self.bridge.state().output_target.selected;
-                let expected_target = if self.mirror.presentation_transition_pending {
-                    self.mirror.transition_mirror_target
-                } else if selected == OutputTarget::Wired {
-                    self.effective_mirror_candidate()
-                } else {
-                    None
-                };
-                let expected_profile_hash =
-                    expected_target.and_then(|candidate| self.mirror_profile_hash(candidate));
-                let presentation_matches = match expected_profile_hash {
-                    Some(hash) => !state.fallback_active && state.active_profile_hash == hash,
-                    None => state.fallback_active,
-                };
-                if presentation_matches {
-                    self.mirror.presentation_transition_pending = false;
-                    self.mirror.transition_mirror_target = None;
-                    self.mirror.active_mirror_target = (selected == OutputTarget::Wired)
-                        .then_some(expected_target)
-                        .flatten();
-                    return self.handle_bridge_event_append::<COMMANDS, ACTIONS>(
-                        BridgeEvent::WiredAvailabilityChanged {
-                            availability: OutputTargetAvailability::Ready,
-                        },
+                self.apply_bridge_event::<COMMANDS, ACTIONS>(event, commands)?;
+                if let DeviceUsbUpdate::Activate { profile_hash, .. } = update {
+                    let operation_id = self.bridge.state().output_target.transition_operation_id;
+                    push_command(
                         commands,
-                    );
-                }
-
-                self.mirror.presentation_transition_pending = true;
-                self.mirror.transition_mirror_target = expected_target;
-                self.mirror.active_mirror_target = None;
-                self.handle_bridge_event_append::<COMMANDS, ACTIONS>(
-                    BridgeEvent::WiredAvailabilityChanged {
-                        availability: OutputTargetAvailability::ConnectedNotReady,
-                    },
-                    commands,
-                )?;
-                let operation_id = self.bridge.state().output_target.transition_operation_id;
-                push_command(
-                    commands,
-                    RuntimeCommand::DeviceCommand(match expected_profile_hash {
-                        Some(profile_hash) => DeviceTaskCommand::ActivateMirror(ActivateProfile {
+                        RuntimeCommand::DeviceCommand(presentation_activation(
                             operation_id,
                             profile_hash,
-                        }),
-                        None => DeviceTaskCommand::ActivateFallback { operation_id },
-                    }),
-                )
+                        )),
+                    )?;
+                }
+                Ok(())
             }
             RuntimeInput::MirrorCandidateRegistered {
                 candidate,
@@ -363,12 +353,11 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 synthetic,
                 source_device,
             } => {
-                commands.clear();
                 let mut accepted_profile_hash = None;
                 let mut selected_candidate_replaced = false;
                 if let Some(profile_hash) = profile_hash {
                     if let Some(device_id) = source_device {
-                        for interface in self.usb_interfaces.iter_mut().flatten() {
+                        for interface in self.bridge.usb_interfaces_mut().iter_mut().flatten() {
                             if interface.device_id == device_id {
                                 interface.flags |= 0x10;
                             }
@@ -381,9 +370,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                                 ProfileResultStatus::Accepted | ProfileResultStatus::AlreadyStored
                             )
                     }) {
-                        selected_candidate_replaced = self.selected_mirror_candidate()
-                            == Some(candidate)
-                            && self.mirror_stable_id(candidate) != Some(stable_id);
+                        selected_candidate_replaced =
+                            self.replaces_selected_mirror(candidate, stable_id);
                         if self
                             .mirror
                             .mirror_candidates
@@ -425,7 +413,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 Ok(())
             }
             RuntimeInput::MirrorSourceDisconnected { device_id } => {
-                commands.clear();
                 self.mirror.mirror_candidates.clear_source(device_id);
                 if self
                     .mirror

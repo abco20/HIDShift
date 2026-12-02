@@ -308,7 +308,13 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             active_host: status.active_target,
             connected_hosts,
             pairing_host: status.pairable_host,
-            usb_interface_count: self.usb_interfaces.iter().flatten().count() as u8,
+            usb_interface_count: self
+                .bridge
+                .state()
+                .usb_hid_interfaces
+                .iter()
+                .flatten()
+                .count() as u8,
             quiescing: false,
             bridge_stats: self.bridge.state().data_plane.stats,
             runtime_counters: self.diagnostics_state.counters,

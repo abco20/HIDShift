@@ -4,6 +4,7 @@ use crate::input::{InputFrame, KeyboardLedState};
 use crate::output_target::{OutputTarget, OutputTargetAvailability};
 use crate::reports::{ReportKind, StandardHidReport};
 use crate::storage::{StorageError, StoredBond};
+use crate::usb_hid::output::KeyboardLedOutputReport;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BridgeEvent {
@@ -17,7 +18,7 @@ pub enum BridgeEvent {
     UsbHidInterfaceConnected {
         interface_id: InterfaceId,
         device_id: DeviceId,
-        keyboard_led_sink: bool,
+        led_output: Option<KeyboardLedOutputReport>,
     },
     HostConnected {
         host_id: HostId,
@@ -45,7 +46,7 @@ pub enum BridgeEvent {
         name: crate::storage::FixedName,
     },
     EnterPairingMode {
-        host_id: HostId,
+        session: super::PairingSession,
     },
     PairingModeExpired {
         host_id: HostId,
@@ -74,6 +75,7 @@ pub enum BridgeAction {
     UsbSetKeyboardLeds {
         interface_id: InterfaceId,
         device_id: DeviceId,
+        led_output: KeyboardLedOutputReport,
         leds: KeyboardLedState,
     },
     AllowPairing {
