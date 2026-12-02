@@ -1,25 +1,29 @@
 mod command;
 mod enumeration;
+mod hub;
 mod mirror_profile;
 mod reader;
 
 use crate::platform::mirror_uart::{DEVICE_LINK_SESSION, DeviceCommandSender};
 use command::handle_usb_command;
 use core::marker::PhantomData;
+use core::pin::pin;
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::{Receiver, Sender};
-use embassy_usb_host::class::hub::HubHandler;
+use embassy_time::Timer;
+use embassy_usb_driver::host::{HostError, PipeError};
 use embassy_usb_host::{BusRoute, BusState};
 use embassy_usb_synopsys_otg::PhyType;
 use embassy_usb_synopsys_otg::host::{
     HostStateStorage, OtgHost, OtgHostAllocator, OtgHostInstance,
 };
 use enumeration::{
-    USB_HUB_EVENT_QUEUE, USB_ROOT_EVENT_QUEUE, UsbHubTaskEvent, UsbRootTaskEvent,
-    attach_hid_interfaces_for_device, handle_hub_device_enumerated, handle_hub_device_removed,
-    handle_usb_reader_failure, remove_device_and_notify, usb_hub_task, usb_root_event_task,
+    USB_ROOT_EVENT_QUEUE, UsbRootTaskEvent, attach_hid_interfaces_for_device,
+    enumerate_hub_port_with_retries, handle_hub_device_enumerated, handle_usb_reader_failure,
+    quiesce_ble_for_usb_enumeration, remove_device_and_notify, remove_hub_child,
+    resume_ble_after_usb_enumeration, usb_root_event_task,
 };
 use esp_hal::otg_fs::Usb;
 use esp_hal::peripherals::Interrupt;
@@ -33,6 +37,7 @@ use hidshift::runtime::{
 use hidshift::usb_hid::host_interface::{HidInterfaceInfo, config_descriptor_has_interface_class};
 use hidshift::usb_hid::host_runtime::UsbHidInterfaceRuntimeSession;
 use hidshift::usb_hid::topology::{DefaultUsbTopologyManager, UsbDeviceRoute};
+use hub::{Hub, HubEvent};
 use mirror_profile::{MIRROR_CAPTURE_STORAGE, refresh_mirror_profiles};
 use reader::{USB_READER_FAILURES, usb_interrupt_handler};
 use static_cell::ConstStaticCell;
@@ -45,7 +50,7 @@ const REPORT_DESCRIPTOR_BUF_LEN: usize = hidshift::USB_HID_REPORT_DESCRIPTOR_MAX
 const REPORT_BUF_LEN: usize = hidshift::USB_HID_REPORT_MAX_LEN;
 const MAX_REPORT_FIELDS: usize = 48;
 const MAX_REPORT_EVENTS: usize = 32;
-// ESP32-S3 exposes eight host channels. HubHandler permanently owns its
+// ESP32-S3 exposes eight host channels. The hub permanently owns its
 // interrupt and control pipes, so at most five HID readers are kept active and
 // the final channel remains available for LED, control, and optional OUT work.
 const MAX_ACTIVE_USB_INTERFACES: usize = 5;
@@ -188,150 +193,171 @@ pub async fn usb_input_task(
             };
         let config_desc = &config_buf[..config_len];
         if config_descriptor_has_interface_class(config_desc, 0x09) {
-            let Ok(hub) =
-                HubHandler::<_, MAX_HUB_PORTS>::try_register(&bus_handle, &enum_info).await
-            else {
-                log::warn!("firmware: root hub registration failed");
-                let _ = topology.remove_device(device_id);
-                bus_handle.free_address(enum_info.device_address);
-                continue;
-            };
-            log::info!("firmware: root hub registered ports_max={}", MAX_HUB_PORTS);
-            let mut hub_port_devices = [None; MAX_HUB_PORTS];
-            let hub_event_receiver = USB_HUB_EVENT_QUEUE.receiver();
-            while hub_event_receiver.try_receive().is_ok() {}
-            let hub_task = match usb_hub_task(
-                hub,
-                USB_HUB_EVENT_QUEUE.sender(),
-                ble_quiesce_request,
-                ble_quiesce_ready,
-                ble_quiesce_done,
-            ) {
-                Ok(task) => task,
-                Err(_) => {
-                    log::warn!("firmware: usb hub task capacity exceeded");
+            let mut hub = match Hub::<_, MAX_HUB_PORTS>::register(
+                &bus_handle,
+                enum_info,
+                config_desc,
+            )
+            .await
+            {
+                Ok(hub) => hub,
+                Err(error) => {
+                    log::warn!("firmware: root hub registration failed: {:?}", error);
                     let _ = topology.remove_device(device_id);
                     bus_handle.free_address(enum_info.device_address);
                     continue;
                 }
             };
-            spawner.spawn(hub_task);
-            loop {
-                match select4(
-                    hub_event_receiver.receive(),
-                    reader_receiver.receive(),
-                    receiver.receive(),
-                    select(
-                        root_event_receiver.receive(),
-                        device_link.changed_and(Option::is_some),
-                    ),
-                )
-                .await
-                {
-                    Either4::First(UsbHubTaskEvent::DeviceEnumerated {
-                        port,
-                        enum_info: child_info,
-                        config_len: child_config_len,
-                        config: child_config,
-                    }) => {
-                        handle_hub_device_enumerated(
-                            &sender,
-                            &bus_handle,
-                            &mut topology,
-                            &mut active_slots,
-                            &mut hub_port_devices,
-                            device_id,
-                            port,
-                            child_info,
-                            &child_config[..child_config_len],
-                            mirror_capture,
-                            device_commands,
-                        )
-                        .await;
-                    }
-                    Either4::First(UsbHubTaskEvent::DeviceRemoved { port }) => {
-                        handle_hub_device_removed(
-                            &sender,
-                            &bus_handle,
-                            &mut topology,
-                            &mut active_slots,
-                            &mut hub_port_devices,
-                            port,
-                        )
-                        .await;
-                    }
-                    Either4::First(UsbHubTaskEvent::Failed) => {
-                        let _ = remove_device_and_notify(
-                            &sender,
-                            &bus_handle,
-                            &mut topology,
-                            &mut active_slots,
-                            device_id,
-                        )
-                        .await;
-                        break;
-                    }
-                    Either4::Second(event) => {
-                        if let Some(failed_device_id) = handle_usb_reader_failure(
-                            &sender,
-                            &mut topology,
-                            &mut active_slots,
-                            event,
+            log::info!("firmware: root hub registered ports_max={}", MAX_HUB_PORTS);
+            'hub_session: loop {
+                let event = {
+                    // Keep the interrupt transfer pending while handling USB
+                    // commands. Dropping it at session end releases the pipe.
+                    let mut hub_event = pin!(hub.wait_for_event());
+                    loop {
+                        match select4(
+                            root_event_receiver.receive(),
+                            hub_event.as_mut(),
+                            reader_receiver.receive(),
+                            select(receiver.receive(), device_link.changed_and(Option::is_some)),
                         )
                         .await
                         {
-                            for child_device_id in hub_port_devices.iter_mut() {
-                                if *child_device_id == Some(failed_device_id) {
-                                    *child_device_id = None;
+                            Either4::First(root_event) => {
+                                log::info!("firmware: USB root session ended: {:?}", root_event);
+                                break 'hub_session;
+                            }
+                            Either4::Second(event) => break event,
+                            Either4::Third(event) => {
+                                if let Some(failed_device_id) = handle_usb_reader_failure(
+                                    &sender,
+                                    &mut topology,
+                                    &mut active_slots,
+                                    event,
+                                )
+                                .await
+                                {
+                                    let _ = remove_device_and_notify(
+                                        &sender,
+                                        &bus_handle,
+                                        &mut topology,
+                                        &mut active_slots,
+                                        failed_device_id,
+                                    )
+                                    .await;
                                 }
                             }
-                            let _ = remove_device_and_notify(
-                                &sender,
-                                &bus_handle,
-                                &mut topology,
-                                &mut active_slots,
-                                failed_device_id,
-                            )
-                            .await;
+                            Either4::Fourth(Either::First(command)) => {
+                                handle_usb_command(
+                                    &sender,
+                                    &bus_handle,
+                                    &port_control,
+                                    &mut active_slots,
+                                    command,
+                                )
+                                .await;
+                            }
+                            Either4::Fourth(Either::Second(session)) => {
+                                refresh_mirror_profiles(
+                                    &sender,
+                                    &bus_handle,
+                                    &topology,
+                                    &mut active_slots,
+                                    config_buf,
+                                    mirror_capture,
+                                    device_commands,
+                                    session,
+                                )
+                                .await;
+                            }
                         }
                     }
-                    Either4::Third(command) => {
-                        handle_usb_command(
-                            &sender,
-                            &bus_handle,
-                            &port_control,
-                            &mut active_slots,
-                            command,
-                        )
-                        .await;
-                    }
-                    Either4::Fourth(Either::First(root_event)) => {
-                        log::info!("firmware: USB root session ended: {:?}", root_event);
-                        let _ = remove_device_and_notify(
+                };
+                match event {
+                    Ok(HubEvent::DeviceDetected { port }) => {
+                        log::info!("firmware: hub device detected port={}", port + 1);
+                        // A disconnect and reconnect can share one connection-change bit.
+                        remove_hub_child(
                             &sender,
                             &bus_handle,
                             &mut topology,
                             &mut active_slots,
                             device_id,
+                            port,
                         )
                         .await;
-                        break;
+                        quiesce_ble_for_usb_enumeration(ble_quiesce_request, ble_quiesce_ready)
+                            .await;
+                        let result =
+                            enumerate_hub_port_with_retries(&mut hub, config_buf, port).await;
+                        resume_ble_after_usb_enumeration(ble_quiesce_done).await;
+                        if let Ok(root_event) = root_event_receiver.try_receive() {
+                            if let Ok((child_info, _)) = result {
+                                bus_handle.free_address(child_info.device_address);
+                            }
+                            log::info!("firmware: USB root session ended: {:?}", root_event);
+                            break;
+                        }
+                        match result {
+                            Ok((child_info, config_len)) => {
+                                log::info!(
+                                    "firmware: hub child enumerated port={} speed={:?} vid={:04x} pid={:04x}",
+                                    port + 1,
+                                    child_info.speed(),
+                                    child_info.device_desc.vendor_id,
+                                    child_info.device_desc.product_id,
+                                );
+                                handle_hub_device_enumerated(
+                                    &sender,
+                                    &bus_handle,
+                                    &mut topology,
+                                    &mut active_slots,
+                                    device_id,
+                                    port,
+                                    child_info,
+                                    &config_buf[..config_len],
+                                    mirror_capture,
+                                    device_commands,
+                                )
+                                .await;
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    "firmware: hub child enumerate failed port={} err={:?}",
+                                    port + 1,
+                                    error
+                                );
+                            }
+                        }
                     }
-                    Either4::Fourth(Either::Second(session)) => {
-                        refresh_mirror_profiles(
+                    Ok(HubEvent::DeviceRemoved { port }) => {
+                        log::info!("firmware: hub device removed port={}", port + 1);
+                        remove_hub_child(
                             &sender,
                             &bus_handle,
-                            &topology,
+                            &mut topology,
                             &mut active_slots,
-                            config_buf,
-                            mirror_capture,
-                            device_commands,
-                            session,
+                            device_id,
+                            port,
                         )
                         .await;
+                    }
+                    Err(HostError::PipeError(PipeError::Disconnected)) => break,
+                    Err(error) => {
+                        log::warn!("firmware: retrying hub status polling after {:?}", error);
+                        Timer::after_millis(20).await;
                     }
                 }
             }
+            drop(hub);
+            let _ = remove_device_and_notify(
+                &sender,
+                &bus_handle,
+                &mut topology,
+                &mut active_slots,
+                device_id,
+            )
+            .await;
             continue;
         }
 

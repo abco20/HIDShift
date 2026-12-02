@@ -1,3 +1,4 @@
+use super::hub::Hub;
 use super::mirror_profile::{
     MirrorCaptureScratch, publish_mirror_profile, read_usb_product_name, read_usb_string_units,
     to_core_descriptor,
@@ -6,10 +7,9 @@ use super::reader::{
     ReaderGeneration, UsbInputDecoder, UsbReaderFailure, usb_interface_reader_task,
 };
 use super::{
-    ActiveUsbInterfaceSlot, BLE_QUIESCE_HANDSHAKE_TIMEOUT_MS, CONFIG_DESCRIPTOR_BUF_LEN,
-    FirmwareBusHandle, HID_REPORT_DESCRIPTOR_TIMEOUT_MS, HUB_CHILD_ENUMERATION_TIMEOUT_MS,
-    MAX_ACTIVE_USB_INTERFACES, MAX_HUB_PORTS, MAX_REPORT_EVENTS, MAX_REPORT_FIELDS,
-    REPORT_DESCRIPTOR_BUF_LEN,
+    ActiveUsbInterfaceSlot, BLE_QUIESCE_HANDSHAKE_TIMEOUT_MS, FirmwareBusHandle,
+    HID_REPORT_DESCRIPTOR_TIMEOUT_MS, HUB_CHILD_ENUMERATION_TIMEOUT_MS, MAX_ACTIVE_USB_INTERFACES,
+    MAX_HUB_PORTS, MAX_REPORT_EVENTS, MAX_REPORT_FIELDS, REPORT_DESCRIPTOR_BUF_LEN,
 };
 use crate::platform::mirror_uart::{DeviceCommandSender, device_link_session};
 use crate::platform::usb_output_transport::UsbKeyboardLedWriter;
@@ -21,9 +21,7 @@ use embassy_time::{Duration, Timer, with_timeout};
 use embassy_usb_driver::Speed;
 use embassy_usb_driver::host::{DeviceEvent, PipeError};
 use embassy_usb_host::class::hid::{HidError, PROTOCOL_REPORT, ReportDescriptor};
-use embassy_usb_host::class::hub::{HubEvent, HubHandler};
-use embassy_usb_host::handler::HandlerEvent;
-use embassy_usb_synopsys_otg::host::{OtgHost, OtgHostAllocator};
+use embassy_usb_synopsys_otg::host::OtgHost;
 use hidshift::MirrorCandidateId;
 use hidshift::ids::{DeviceId, InterfaceId};
 use hidshift::input::KeyboardLedState;
@@ -33,22 +31,6 @@ use hidshift::storage::FixedName;
 use hidshift::usb_hid::host_interface::find_hid_interfaces;
 use hidshift::usb_hid::host_runtime::UsbHidInterfaceRuntimeSession;
 use hidshift::usb_hid::topology::{DefaultUsbTopologyManager, UsbDeviceRoute};
-
-pub(super) enum UsbHubTaskEvent {
-    DeviceEnumerated {
-        port: u8,
-        enum_info: embassy_usb_host::handler::EnumerationInfo,
-        config_len: usize,
-        config: [u8; CONFIG_DESCRIPTOR_BUF_LEN],
-    },
-    DeviceRemoved {
-        port: u8,
-    },
-    Failed,
-}
-
-pub(super) static USB_HUB_EVENT_QUEUE: Channel<CriticalSectionRawMutex, UsbHubTaskEvent, 2> =
-    Channel::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum UsbRootTaskEvent {
@@ -81,64 +63,11 @@ pub(super) async fn usb_root_event_task(
     }
 }
 
-#[embassy_executor::task]
-pub(super) async fn usb_hub_task(
-    mut hub: HubHandler<'static, OtgHostAllocator<'static>, MAX_HUB_PORTS>,
-    events: Sender<'static, CriticalSectionRawMutex, UsbHubTaskEvent, 2>,
-    ble_quiesce_request: Sender<'static, CriticalSectionRawMutex, (), 1>,
-    ble_quiesce_ready: Receiver<'static, CriticalSectionRawMutex, (), 1>,
-    ble_quiesce_done: Sender<'static, CriticalSectionRawMutex, (), 1>,
-) {
-    let mut config = [0; CONFIG_DESCRIPTOR_BUF_LEN];
-    loop {
-        match hub.wait_for_event().await {
-            Ok(HandlerEvent::HandlerEvent(HubEvent::DeviceDetected { port, speed })) => {
-                log::info!(
-                    "firmware: hub device detected port={} speed={:?}",
-                    port,
-                    speed
-                );
-                quiesce_ble_for_usb_enumeration(ble_quiesce_request, ble_quiesce_ready).await;
-                let result =
-                    enumerate_hub_port_with_retries(&mut hub, &mut config, port, speed).await;
-                resume_ble_after_usb_enumeration(ble_quiesce_done).await;
-                match result {
-                    Ok((enum_info, config_len)) => {
-                        events
-                            .send(UsbHubTaskEvent::DeviceEnumerated {
-                                port,
-                                enum_info,
-                                config_len,
-                                config,
-                            })
-                            .await;
-                    }
-                    Err(error) => log::warn!(
-                        "firmware: hub child enumerate failed port={} err={:?}",
-                        port,
-                        error
-                    ),
-                }
-            }
-            Ok(HandlerEvent::HandlerEvent(HubEvent::DeviceRemoved { port, .. })) => {
-                events.send(UsbHubTaskEvent::DeviceRemoved { port }).await;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                log::warn!("firmware: hub event task failed: {:?}", error);
-                events.send(UsbHubTaskEvent::Failed).await;
-                return;
-            }
-        }
-    }
-}
-
 pub(super) async fn handle_hub_device_enumerated<'d>(
     sender: &crate::runtime_task::ControlSender,
     bus_handle: &FirmwareBusHandle<'d>,
     topology: &mut DefaultUsbTopologyManager,
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
-    hub_port_devices: &mut [Option<DeviceId>; MAX_HUB_PORTS],
     hub_device_id: DeviceId,
     port: u8,
     child_info: embassy_usb_host::handler::EnumerationInfo,
@@ -156,6 +85,7 @@ pub(super) async fn handle_hub_device_enumerated<'d>(
             port,
             MAX_HUB_PORTS
         );
+        bus_handle.free_address(child_info.device_address);
         return;
     };
     let child_device_id = match topology.connect_device(
@@ -191,7 +121,6 @@ pub(super) async fn handle_hub_device_enumerated<'d>(
     .await
     .is_ok()
     {
-        hub_port_devices[port_index] = Some(child_device_id);
         return;
     }
 
@@ -199,28 +128,26 @@ pub(super) async fn handle_hub_device_enumerated<'d>(
         remove_device_and_notify(sender, bus_handle, topology, active_slots, child_device_id).await;
 }
 
-pub(super) async fn handle_hub_device_removed<'d>(
+pub(super) async fn remove_hub_child<'d>(
     sender: &crate::runtime_task::ControlSender,
     bus_handle: &FirmwareBusHandle<'d>,
     topology: &mut DefaultUsbTopologyManager,
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
-    hub_port_devices: &mut [Option<DeviceId>; MAX_HUB_PORTS],
+    hub_device_id: DeviceId,
     port: u8,
 ) {
-    log::info!("firmware: hub device removed port={}", port);
-    if let Some(port_index) =
-        hidshift::usb_hid::topology::tracked_hub_port_index::<MAX_HUB_PORTS>(port)
-    {
-        if let Some(child_device_id) = hub_port_devices[port_index].take() {
-            let _ = remove_device_and_notify(
-                sender,
-                bus_handle,
-                topology,
-                active_slots,
-                child_device_id,
-            )
-            .await;
-        }
+    let route = UsbDeviceRoute::Downstream {
+        hub_device_id,
+        port,
+    };
+    let child_device_id = topology
+        .devices()
+        .find(|child| child.route == route)
+        .map(|child| child.device_id);
+    if let Some(child_device_id) = child_device_id {
+        let _ =
+            remove_device_and_notify(sender, bus_handle, topology, active_slots, child_device_id)
+                .await;
     }
 }
 
@@ -260,7 +187,7 @@ pub(super) async fn handle_usb_reader_failure<'d>(
     .then_some(device_id)
 }
 
-async fn quiesce_ble_for_usb_enumeration(
+pub(super) async fn quiesce_ble_for_usb_enumeration(
     ble_quiesce_request: Sender<'static, CriticalSectionRawMutex, (), 1>,
     ble_quiesce_ready: Receiver<'static, CriticalSectionRawMutex, (), 1>,
 ) {
@@ -281,7 +208,7 @@ async fn quiesce_ble_for_usb_enumeration(
     log::debug!("firmware: usb ble quiesce ready for hub enumeration");
 }
 
-async fn resume_ble_after_usb_enumeration(
+pub(super) async fn resume_ble_after_usb_enumeration(
     ble_quiesce_done: Sender<'static, CriticalSectionRawMutex, (), 1>,
 ) {
     if with_timeout(
@@ -296,11 +223,13 @@ async fn resume_ble_after_usb_enumeration(
     }
 }
 
-async fn enumerate_hub_port_with_retries<'d, A: embassy_usb_driver::host::UsbHostAllocator<'d>>(
-    hub: &mut HubHandler<'d, A, MAX_HUB_PORTS>,
+pub(super) async fn enumerate_hub_port_with_retries<
+    'd,
+    A: embassy_usb_driver::host::UsbHostAllocator<'d>,
+>(
+    hub: &mut Hub<'d, A, MAX_HUB_PORTS>,
     config_buf: &mut [u8],
     port: u8,
-    speed: embassy_usb_driver::Speed,
 ) -> Result<(embassy_usb_host::handler::EnumerationInfo, usize), embassy_usb_host::EnumerationError>
 {
     const ATTEMPTS: usize = 4;
@@ -309,11 +238,14 @@ async fn enumerate_hub_port_with_retries<'d, A: embassy_usb_driver::host::UsbHos
         attempt += 1;
         let result = with_timeout(
             Duration::from_millis(HUB_CHILD_ENUMERATION_TIMEOUT_MS),
-            hub.enumerate_port(config_buf, port, speed),
+            hub.enumerate_port(config_buf, port),
         )
         .await;
         match result {
             Ok(Ok(result)) => return Ok(result),
+            Ok(Err(
+                error @ embassy_usb_host::EnumerationError::Transfer(PipeError::Disconnected),
+            )) => return Err(error),
             Ok(Err(error)) if attempt < ATTEMPTS => {
                 log::debug!(
                     "firmware: hub child enumerate retry port={} attempt={} err={:?}",
