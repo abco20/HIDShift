@@ -25,13 +25,14 @@ impl CompanionActor {
         self.queued.push_back(QueuedRequest {
             command,
             fresh: true,
+            internal: true,
             reply,
             automatic_route,
         });
     }
 
     pub(super) async fn queue_internal(&mut self, command: ManagementCommand) {
-        self.observe_requested_selection(command);
+        self.cancel_queued_automatic_selection(command);
         self.push_internal(command);
         self.start_next().await;
     }
@@ -43,11 +44,20 @@ impl CompanionActor {
     }
 
     pub(super) async fn start_next(&mut self) {
-        if self.current_request.is_some() {
+        if self.current_request.is_some() || self.pending_usb.is_some() {
             return;
         }
         while let Some(request) = self.queued.pop_front() {
             let command = request.command;
+            if request.reply.is_closed() && !request.internal {
+                continue;
+            }
+            if matches!(command, ManagementCommand::GetSettingsBatch { .. })
+                && !self.cache.settings_schema_matches()
+            {
+                self.reply_to_request(request, Err("firmware settings schema mismatch".into()));
+                continue;
+            }
             if !request.fresh
                 && let Some(response) = self.cache.get(command)
             {
@@ -71,43 +81,29 @@ impl CompanionActor {
                     Connection::Usb(_) => USB_REQUEST_TIMEOUT,
                     Connection::Bluetooth(_) => REQUEST_TIMEOUT,
                 };
-            let result = match connection {
-                Connection::Usb(connection) => connection.send(pending),
-                Connection::Bluetooth(connection) => {
-                    let result = tokio::time::timeout_at(
-                        deadline,
-                        connection.peripheral.write(
-                            &connection.request,
-                            &pending.encode(),
-                            WriteType::WithResponse,
-                        ),
-                    )
-                    .await;
-                    match result {
-                        Ok(result) => result.map_err(|error| error.to_string()),
-                        Err(_) => Err("Bluetooth management write timed out".into()),
-                    }
-                }
-            };
-            match result {
-                Ok(()) => {
-                    self.current_request = Some(request);
-                    self.request_deadline = Some(deadline);
-                    if matches!(connection, Connection::Bluetooth(_)) {
-                        self.response_read_deadline =
-                            Some(tokio::time::Instant::now() + RESPONSE_READ_FALLBACK_DELAY);
-                    }
-                    return;
-                }
-                Err(error) => {
-                    self.client.cancel();
-                    self.reply_to_request(request, Err(error));
-                    if self.usb_connected() {
+            match connection {
+                Connection::Usb(connection) => {
+                    if let Err(error) = connection.send(pending) {
+                        self.client.cancel();
+                        self.reply_to_request(request, Err(error));
                         self.disconnect();
                         return;
                     }
                 }
+                Connection::Bluetooth(connection) => {
+                    let peripheral = connection.peripheral.clone();
+                    let characteristic = connection.request.clone();
+                    self.request_write = Some(tokio::spawn(async move {
+                        peripheral
+                            .write(&characteristic, &pending.encode(), WriteType::WithResponse)
+                            .await
+                            .map_err(|error| error.to_string())
+                    }));
+                }
             }
+            self.current_request = Some(request);
+            self.request_deadline = Some(deadline);
+            return;
         }
     }
 
@@ -158,32 +154,70 @@ impl CompanionActor {
         if !self.session.accept_event(bytes).unwrap_or(false) {
             return;
         }
+        self.management_revision = self.management_revision.wrapping_add(1);
+        self.cache.invalidate_inventory();
+        self.host_info_loaded = [false; 4];
+        self.publish_snapshot();
         self.queue_summary().await;
     }
 
-    pub(super) async fn read_response_fallback(&mut self) {
+    pub(super) async fn finish_request_write(
+        &mut self,
+        result: Result<Result<(), String>, tokio::task::JoinError>,
+    ) {
+        match result {
+            Ok(Ok(())) => {
+                self.response_read_deadline =
+                    Some(tokio::time::Instant::now() + RESPONSE_READ_FALLBACK_DELAY);
+            }
+            Ok(Err(error)) => self.complete_request(Err(error)).await,
+            Err(error) => self.complete_request(Err(error.to_string())).await,
+        }
+    }
+
+    pub(super) fn start_response_read(&mut self) {
         self.response_read_deadline = None;
         let Some(Connection::Bluetooth(connection)) = self.connection.as_ref() else {
             return;
         };
-        let Some(deadline) = self.request_deadline else {
+        let peripheral = connection.peripheral.clone();
+        let response = connection.response.clone();
+        self.response_read = Some(tokio::spawn(async move {
+            peripheral
+                .read(&response)
+                .await
+                .map_err(|error| error.to_string())
+        }));
+    }
+
+    pub(super) async fn finish_response_read(&mut self, result: Option<Result<Vec<u8>, String>>) {
+        if self.current_request.is_none() {
             return;
-        };
-        // The value may still be empty or belong to an older request.
-        let response =
-            tokio::time::timeout_at(deadline, connection.peripheral.read(&connection.response))
-                .await;
-        if let Ok(Ok(bytes)) = response
-            && let Ok(Some(response)) = self.client.accept_notification(&bytes)
+        }
+        self.response_read_deadline =
+            Some(tokio::time::Instant::now() + RESPONSE_READ_FALLBACK_DELAY);
+        if let Some(Ok(bytes)) = result
+            && has_response_readback(&bytes)
         {
-            self.complete_request(Ok(response)).await;
+            // The client ignores older request IDs and reports invalid current replies.
+            self.accept_response(&bytes).await;
+        }
+    }
+
+    pub(super) fn cancel_exchange_io(&mut self) {
+        if let Some(write) = self.request_write.take() {
+            write.abort();
+        }
+        self.response_read_deadline = None;
+        if let Some(read) = self.response_read.take() {
+            read.abort();
         }
     }
 
     pub(super) async fn complete_request(&mut self, result: Result<ManagementResponse, String>) {
         self.client.cancel();
         self.request_deadline = None;
-        self.response_read_deadline = None;
+        self.cancel_exchange_io();
         if let Some(request) = self.current_request.take() {
             self.reply_to_request(request, result);
         }
@@ -199,7 +233,18 @@ impl CompanionActor {
             self.cache.observe(request.command, response);
             if response.result == ManagementResult::Ok {
                 if matches!(request.command, ManagementCommand::SelectOutputTarget(_)) {
-                    self.auto_notification = request.automatic_route;
+                    if request.automatic_route.is_none() {
+                        self.observe_successful_selection(request.command);
+                    }
+                    self.auto_notification = request.automatic_route.filter(|_| {
+                        !self.queued.iter().any(|queued| {
+                            queued.automatic_route.is_none()
+                                && matches!(
+                                    queued.command,
+                                    ManagementCommand::SelectOutputTarget(_)
+                                )
+                        })
+                    });
                 }
                 self.observe_response(response);
             }
@@ -283,6 +328,10 @@ impl CompanionActor {
     }
 }
 
+fn has_response_readback(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().any(|byte| *byte != 0)
+}
+
 fn take_activated_automatic_route(
     pending: &mut Option<AutomaticRouteSwitch>,
     status: ManagementOutputTargetStatus,
@@ -306,6 +355,17 @@ pub(super) fn parse_uuid(value: &str) -> Result<Uuid, String> {
 mod tests {
     use super::*;
     use hidshift::{ManagementUsbPresentationKind, OutputTargetAvailability};
+
+    #[test]
+    fn fallback_read_ignores_blank_values_but_passes_incompatible_replies_to_the_client() {
+        assert!(!has_response_readback(&[]));
+        assert!(!has_response_readback(
+            &[0; hidshift::MANAGEMENT_RESPONSE_LEN]
+        ));
+        let mut incompatible = [0; hidshift::MANAGEMENT_RESPONSE_LEN];
+        incompatible[0] = 0xff;
+        assert!(has_response_readback(&incompatible));
+    }
 
     #[test]
     fn automatic_route_notification_waits_for_the_requested_active_route() {

@@ -27,6 +27,7 @@ pub struct BrowserClient {
     requests: Mutex<()>,
     protocol: RefCell<ManagementClient>,
     transport: RefCell<Option<Rc<BrowserTransport>>>,
+    disconnect_sender: RefCell<Option<oneshot::Sender<()>>>,
     response_sender:
         RefCell<Option<oneshot::Sender<Result<ManagementResponse, BrowserClientError>>>>,
 }
@@ -38,6 +39,7 @@ impl BrowserClient {
             requests: Mutex::new(()),
             protocol: RefCell::new(ManagementClient::new(0)),
             transport: RefCell::new(None),
+            disconnect_sender: RefCell::new(None),
             response_sender: RefCell::new(None),
         })
     }
@@ -54,6 +56,9 @@ impl BrowserClient {
         self.connection_id
             .set(self.connection_id.get().wrapping_add(1));
         self.protocol.borrow_mut().cancel();
+        if let Some(sender) = self.disconnect_sender.borrow_mut().take() {
+            let _ = sender.send(());
+        }
         self.response_sender.borrow_mut().take();
         self.transport.borrow_mut().take();
     }
@@ -134,12 +139,15 @@ impl BrowserClient {
             let receiver = &mut exchange.receiver;
             let result = if transport.is_bluetooth() {
                 let fallback = async {
-                    TimeoutFuture::new(BLE_RESPONSE_FALLBACK_MS).await;
-                    if let Some(bytes) = transport
-                        .read_bluetooth_response(request.request().request_id)
-                        .await
-                    {
-                        self.receive(&bytes);
+                    loop {
+                        TimeoutFuture::new(BLE_RESPONSE_FALLBACK_MS).await;
+                        if let Some(bytes) = transport
+                            .read_bluetooth_response(request.request().request_id)
+                            .await
+                        {
+                            self.receive(&bytes);
+                            break;
+                        }
                     }
                 };
                 match select(receiver, Box::pin(fallback)).await {
@@ -151,9 +159,15 @@ impl BrowserClient {
             };
             result.map_err(|_| BrowserClientError::Disconnected)?
         };
-        match select(Box::pin(response), TimeoutFuture::new(timeout_ms)).await {
-            Either::Left((result, _)) => result,
-            Either::Right(((), _)) => Err(BrowserClientError::Timeout),
+        let deadline = async {
+            match select(&mut exchange.disconnected, TimeoutFuture::new(timeout_ms)).await {
+                Either::Left(_) => BrowserClientError::Disconnected,
+                Either::Right(_) => BrowserClientError::Timeout,
+            }
+        };
+        match select(Box::pin(deadline), Box::pin(response)).await {
+            Either::Left((error, _)) => Err(error),
+            Either::Right((result, _)) => result,
         }
     }
 
@@ -171,10 +185,13 @@ impl BrowserClient {
             .map_err(|error| BrowserClientError::Protocol(format!("{error:?}")))?;
         let (sender, receiver) = oneshot::channel();
         *self.response_sender.borrow_mut() = Some(sender);
+        let (sender, disconnected) = oneshot::channel();
+        *self.disconnect_sender.borrow_mut() = Some(sender);
         Ok((
             PendingExchange {
                 client: self,
                 receiver,
+                disconnected,
             },
             request,
         ))
@@ -188,10 +205,12 @@ impl BrowserClient {
 struct PendingExchange<'a> {
     client: &'a BrowserClient,
     receiver: oneshot::Receiver<Result<ManagementResponse, BrowserClientError>>,
+    disconnected: oneshot::Receiver<()>,
 }
 
 impl Drop for PendingExchange<'_> {
     fn drop(&mut self) {
+        self.client.disconnect_sender.borrow_mut().take();
         // `receive` and `detach` take the sender once the exchange is settled.
         if self.client.response_sender.borrow_mut().take().is_some() {
             self.client.protocol.borrow_mut().cancel();
@@ -229,6 +248,20 @@ mod tests {
             request.now_or_never(),
             Some(Err(BrowserClientError::Disconnected))
         );
+    }
+
+    #[test]
+    fn detaching_cancels_an_exchange_even_after_its_response_arrives() {
+        let client = BrowserClient::new();
+        let (mut exchange, request) = client.begin_exchange(ManagementCommand::GetStatus).unwrap();
+        client.receive(&response(request.request().request_id));
+        assert!((&mut exchange.disconnected).now_or_never().is_none());
+
+        client.detach();
+
+        assert_eq!((&mut exchange.disconnected).now_or_never(), Some(Ok(())));
+        drop(exchange);
+        assert!(client.begin_exchange(ManagementCommand::GetStatus).is_ok());
     }
 
     #[test]

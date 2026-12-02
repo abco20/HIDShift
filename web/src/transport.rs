@@ -22,6 +22,7 @@ type DisconnectCallback = Rc<dyn Fn(String)>;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NativeCompanionSnapshot {
     pub revision: u64,
+    pub management_revision: u64,
     pub connection_revision: u64,
     pub status: Option<ManagementStatus>,
     pub output_status: Option<ManagementOutputTargetStatus>,
@@ -138,15 +139,25 @@ impl BrowserTransport {
 pub struct TauriTransport {
     on_bytes: BytesCallback,
     label: String,
+    connection_revision: f64,
 }
 
 impl TauriTransport {
     async fn connect(on_bytes: BytesCallback) -> Result<Self, String> {
         let value = tauri_call("connect_hidshift", &Object::new()).await?;
-        let label = value
+        let label = Reflect::get(&value, &"label".into())
+            .map_err(js_error)?
             .as_string()
-            .unwrap_or_else(|| "Companion · HIDShift".into());
-        Ok(Self { on_bytes, label })
+            .ok_or("missing Companion transport label")?;
+        let connection_revision = Reflect::get(&value, &"revision".into())
+            .map_err(js_error)?
+            .as_f64()
+            .ok_or("missing Companion connection revision")?;
+        Ok(Self {
+            on_bytes,
+            label,
+            connection_revision,
+        })
     }
 
     async fn write(&self, request: PendingRequest, fresh: bool) -> Result<(), String> {
@@ -157,6 +168,12 @@ impl TauriTransport {
         }
         Reflect::set(&args, &"request".into(), &request_bytes).map_err(js_error)?;
         Reflect::set(&args, &"fresh".into(), &JsValue::from_bool(fresh)).map_err(js_error)?;
+        Reflect::set(
+            &args,
+            &"connectionRevision".into(),
+            &JsValue::from_f64(self.connection_revision),
+        )
+        .map_err(js_error)?;
         let value = tauri_call("management_request", &args).await?;
         let bytes = Uint8Array::new(&value).to_vec();
         (self.on_bytes)(&bytes);
@@ -267,6 +284,7 @@ fn parse_native_snapshot(value: &JsValue) -> Result<NativeCompanionSnapshot, Str
     let local_ble = Reflect::get(&computer, &"ble_host".into()).map_err(js_error)?;
     Ok(NativeCompanionSnapshot {
         revision: number(value, "revision")?,
+        management_revision: number(value, "management_revision").unwrap_or_default(),
         connection_revision: number(value, "connection_revision")?,
         status: match payload("status")? {
             Some(ManagementResponsePayload::Status(status)) => Some(status),
@@ -306,12 +324,21 @@ async fn tauri_call(command: &str, args: &Object) -> Result<JsValue, String> {
     JsFuture::from(promise).await.map_err(js_error)
 }
 
+struct BluetoothSession(JsValue);
+
+impl Drop for BluetoothSession {
+    fn drop(&mut self) {
+        let _ = call_method(&self.0, "disconnect", &[]);
+    }
+}
+
 pub struct BluetoothTransport {
     request_characteristic: JsValue,
     response_characteristic: JsValue,
     _notification: EventListener,
-    _event_notification: EventListener,
+    _event_notification: Option<EventListener>,
     _disconnect: EventListener,
+    _session: BluetoothSession,
 }
 
 impl BluetoothTransport {
@@ -349,8 +376,8 @@ impl BluetoothTransport {
         Reflect::set(&options, &"filters".into(), &filters).map_err(js_error)?;
 
         let device = await_method(&bluetooth, "requestDevice", &[options.into()]).await?;
-        let gatt = Reflect::get(&device, &"gatt".into()).map_err(js_error)?;
-        let server = await_method(&gatt, "connect", &[]).await?;
+        let session = BluetoothSession(Reflect::get(&device, &"gatt".into()).map_err(js_error)?);
+        let server = await_method(&session.0, "connect", &[]).await?;
         let service = await_method(
             &server,
             "getPrimaryService",
@@ -370,14 +397,6 @@ impl BluetoothTransport {
         )
         .await?;
         await_method(&response_characteristic, "startNotifications", &[]).await?;
-        let event_characteristic = await_method(
-            &service,
-            "getCharacteristic",
-            &[MANAGEMENT_EVENT_UUID.into()],
-        )
-        .await?;
-        await_method(&event_characteristic, "startNotifications", &[]).await?;
-
         let response_target: EventTarget = response_characteristic
             .clone()
             .dyn_into()
@@ -391,16 +410,27 @@ impl BluetoothTransport {
             },
         )?;
 
-        let event_target: EventTarget = event_characteristic
-            .dyn_into()
-            .map_err(|_| "Bluetooth event characteristic is not an EventTarget")?;
-        let event_notification =
-            EventListener::new(event_target, "characteristicvaluechanged", move |event| {
-                let bytes = bluetooth_event_bytes(&event).unwrap_or_default();
-                if bytes.len() == MANAGEMENT_EVENT_LEN {
+        let event_notification = async {
+            let characteristic = await_method(
+                &service,
+                "getCharacteristic",
+                &[MANAGEMENT_EVENT_UUID.into()],
+            )
+            .await?;
+            await_method(&characteristic, "startNotifications", &[]).await?;
+            let target = characteristic
+                .dyn_into::<EventTarget>()
+                .map_err(|_| "Bluetooth event characteristic is not an EventTarget")?;
+            EventListener::new(target, "characteristicvaluechanged", move |event| {
+                if let Some(bytes) = bluetooth_event_bytes(&event)
+                    && bytes.len() == MANAGEMENT_EVENT_LEN
+                {
                     on_event(&bytes);
                 }
-            })?;
+            })
+        }
+        .await
+        .ok();
 
         let device_target: EventTarget = device
             .dyn_into()
@@ -409,12 +439,20 @@ impl BluetoothTransport {
             on_disconnect("Bluetooth 接続が切れました".into());
         })?;
 
+        if Reflect::get(&server, &"connected".into())
+            .map_err(js_error)?
+            .as_bool()
+            == Some(false)
+        {
+            return Err("Bluetooth 接続が切れました".into());
+        }
         Ok(Self {
             request_characteristic,
             response_characteristic,
             _notification: notification,
             _event_notification: event_notification,
             _disconnect: disconnect,
+            _session: session,
         })
     }
 
@@ -430,10 +468,21 @@ impl BluetoothTransport {
     }
 }
 
+struct OpenHidDevice(JsValue);
+
+impl Drop for OpenHidDevice {
+    fn drop(&mut self) {
+        let device = self.0.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = await_method(&device, "close", &[]).await;
+        });
+    }
+}
+
 pub struct HidTransport {
-    device: JsValue,
     _input_report: EventListener,
     _disconnect: EventListener,
+    device: OpenHidDevice,
 }
 
 impl HidTransport {
@@ -484,8 +533,10 @@ impl HidTransport {
             return Err("HIDShiftが選択されませんでした".into());
         }
         await_method(&device, "open", &[]).await?;
+        let device = OpenHidDevice(device);
 
         let device_target: EventTarget = device
+            .0
             .clone()
             .dyn_into()
             .map_err(|_| "HID device is not an EventTarget")?;
@@ -503,7 +554,7 @@ impl HidTransport {
         let hid_target: EventTarget = hid
             .dyn_into()
             .map_err(|_| "WebHID manager is not an EventTarget")?;
-        let disconnected_device = device.clone();
+        let disconnected_device = device.0.clone();
         let disconnect = EventListener::new(hid_target, "disconnect", move |event| {
             let event_device = Reflect::get(&event, &"device".into()).unwrap_or_default();
             if Object::is(&event_device, &disconnected_device) {
@@ -522,7 +573,7 @@ impl HidTransport {
         let packet = encode_hid_request(request);
         let bytes = Uint8Array::from(&packet[1..]);
         await_method(
-            &self.device,
+            &self.device.0,
             "sendReport",
             &[
                 JsValue::from_f64(f64::from(MANAGEMENT_HID_REQUEST_REPORT_ID)),
@@ -544,7 +595,7 @@ fn hid_event_frame(event: &Event) -> Option<HidManagementFrame> {
 fn bluetooth_event_bytes(event: &Event) -> Option<Vec<u8>> {
     let target = event.target().or_else(|| event.current_target())?;
     let value = Reflect::get(&target, &"value".into()).ok()?;
-    bluetooth_value_bytes(&value)
+    data_view_bytes(&value)
 }
 
 fn bluetooth_value_bytes(value: &JsValue) -> Option<Vec<u8>> {
@@ -560,7 +611,9 @@ fn data_view_bytes(value: &JsValue) -> Option<Vec<u8>> {
 }
 
 fn response_matches_request(response: &[u8], request_id: u8) -> bool {
-    response.len() == MANAGEMENT_RESPONSE_LEN && response.get(1) == Some(&request_id)
+    response.len() == MANAGEMENT_RESPONSE_LEN
+        && response.get(1) == Some(&request_id)
+        && response.iter().any(|byte| *byte != 0)
 }
 
 async fn await_method(target: &JsValue, name: &str, args: &[JsValue]) -> Result<JsValue, String> {
@@ -596,7 +649,10 @@ mod tests {
 
     #[test]
     fn read_fallback_accepts_only_the_current_response() {
+        assert!(!response_matches_request(&[0; MANAGEMENT_RESPONSE_LEN], 0));
         let mut response = [0; MANAGEMENT_RESPONSE_LEN];
+        response[0] = hidshift::MANAGEMENT_PROTOCOL_VERSION;
+        assert!(response_matches_request(&response, 0));
         response[1] = 7;
 
         assert!(response_matches_request(&response, 7));

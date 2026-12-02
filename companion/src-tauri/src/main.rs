@@ -7,7 +7,7 @@ mod native_notification;
 mod native_state;
 mod native_tray;
 
-use companion_actor::{ActorCommand, CompanionActor};
+use companion_actor::{ActorCommand, CompanionActor, ConnectedTransport};
 use hidshift::HostId;
 use hidshift_manager_ui::DestinationRoute;
 use native_state::CompanionSnapshot;
@@ -21,7 +21,9 @@ use tauri_plugin_notification::NotificationExt;
 struct CompanionHandle(tokio::sync::mpsc::Sender<ActorCommand>);
 
 #[tauri::command]
-async fn connect_hidshift(state: tauri::State<'_, CompanionHandle>) -> Result<String, String> {
+async fn connect_hidshift(
+    state: tauri::State<'_, CompanionHandle>,
+) -> Result<ConnectedTransport, String> {
     let (send, receive) = tokio::sync::oneshot::channel();
     state
         .0
@@ -36,6 +38,7 @@ async fn management_request(
     state: tauri::State<'_, CompanionHandle>,
     request: Vec<u8>,
     fresh: Option<bool>,
+    connection_revision: u64,
 ) -> Result<Vec<u8>, String> {
     let request =
         hidshift::ManagementRequest::decode(&request).map_err(|error| format!("{error:?}"))?;
@@ -43,11 +46,12 @@ async fn management_request(
     let (send, receive) = tokio::sync::oneshot::channel();
     state
         .0
-        .send(ActorCommand::Request(
-            request.command,
-            fresh.unwrap_or(true),
-            send,
-        ))
+        .send(ActorCommand::Request {
+            command: request.command,
+            fresh: fresh.unwrap_or(true),
+            connection_revision,
+            reply: send,
+        })
         .await
         .map_err(|_| "companion stopped".to_string())?;
     receive

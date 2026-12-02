@@ -37,6 +37,28 @@ impl ManagementCache {
             .map(|(_, response)| *response)
     }
 
+    pub(super) fn settings_schema_matches(&self) -> bool {
+        self.get(ManagementCommand::GetSchema).is_some_and(|response| {
+            matches!(response.payload, ManagementResponsePayload::Schema(schema) if schema.matches_settings_schema())
+        })
+    }
+
+    pub(super) fn invalidate_inventory(&mut self) {
+        self.entries.retain(|(key, _)| {
+            !matches!(
+                key,
+                ManagementCommand::GetUsbDevice { .. }
+                    | ManagementCommand::GetMirrorCandidate(_)
+                    | ManagementCommand::GetHostInfo(_)
+                    | ManagementCommand::GetHostTiming(_)
+                    | ManagementCommand::GetSetting {
+                        target: SettingTarget::Input(_),
+                        ..
+                    }
+            )
+        });
+    }
+
     fn insert(&mut self, command: ManagementCommand, response: ManagementResponse) {
         if let Some((_, entry)) = self.entries.iter_mut().find(|(key, _)| *key == command) {
             *entry = response;
@@ -48,6 +70,11 @@ impl ManagementCache {
     pub(super) fn observe(&mut self, command: ManagementCommand, response: ManagementResponse) {
         use ManagementCommand::*;
         if response.result != ManagementResult::Ok {
+            if let GetUsbDevice { index, .. } = command
+                && response.result == ManagementResult::NotFound
+            {
+                self.invalidate_usb_device(index);
+            }
             if matches!(command, GetMirrorCandidate(_))
                 && response.result == ManagementResult::NotFound
             {
@@ -63,6 +90,9 @@ impl ManagementCache {
         }
         let key = match response.payload {
             ManagementResponsePayload::Status(status) => {
+                if let ForgetHost(host) = command {
+                    self.invalidate_host(host);
+                }
                 self.observe_status(status);
                 GetStatus
             }
@@ -94,10 +124,20 @@ impl ManagementCache {
                 }
                 return;
             }
-            ManagementResponsePayload::Schema(_) => GetSchema,
-            ManagementResponsePayload::UsbDevice(device)
-                if matches!(command, GetUsbDevice { .. }) =>
-            {
+            ManagementResponsePayload::Schema(schema) => {
+                if self.get(GetSchema) != Some(response) && !schema.matches_settings_schema() {
+                    self.entries
+                        .retain(|(key, _)| !matches!(key, GetSetting { .. }));
+                }
+                GetSchema
+            }
+            ManagementResponsePayload::UsbDevice(device) => {
+                let GetUsbDevice { index, name_offset } = command else {
+                    return;
+                };
+                if device.index != index || device.name_offset != name_offset {
+                    return;
+                }
                 self.observe_usb_device(command, device);
                 command
             }
@@ -139,28 +179,64 @@ impl ManagementCache {
                     .retain(|(key, _)| *key != ManagementCommand::GetHostTiming(host));
             }
             if old.known != new.known {
-                self.entries.retain(|(key, _)| !matches!(key,
-                    ManagementCommand::GetHostInfo(slot) |
-                    ManagementCommand::GetSetting { target: SettingTarget::Destination(OutputTarget::Ble(slot)), .. }
-                    if *slot == host
-                ));
+                self.invalidate_host(host);
             }
         }
     }
 
-    fn observe_usb_device(&mut self, command: ManagementCommand, device: ManagementUsbDevice) {
-        if let Some(ManagementResponse {
-            payload: ManagementResponsePayload::UsbDevice(old),
-            ..
-        }) = self.get(command)
-            && old != device
-        {
-            self.entries.retain(|(key, _)| {
-                !matches!(key,
-                    ManagementCommand::GetSetting { target: SettingTarget::Input(profile), .. }
-                        if *profile == old.input_profile_id || *profile == device.input_profile_id
-                )
+    fn invalidate_host(&mut self, host: HostId) {
+        self.entries.retain(|(key, _)| !matches!(key,
+            ManagementCommand::GetHostInfo(slot) |
+            ManagementCommand::GetHostTiming(slot) |
+            ManagementCommand::GetSetting { target: SettingTarget::Destination(OutputTarget::Ble(slot)), .. }
+            if *slot == host
+        ));
+    }
+
+    fn invalidate_usb_device(&mut self, index: u8) {
+        let first_page = ManagementCommand::GetUsbDevice {
+            index,
+            name_offset: 0,
+        };
+        let previous = self
+            .get(first_page)
+            .and_then(|response| match response.payload {
+                ManagementResponsePayload::UsbDevice(device) => Some(device.input_profile_id),
+                _ => None,
             });
+        self.entries.retain(|(command, _)| match command {
+            ManagementCommand::GetUsbDevice { index: cached, .. } => *cached != index,
+            ManagementCommand::GetSetting {
+                target: SettingTarget::Input(profile),
+                ..
+            } => Some(*profile) != previous,
+            _ => true,
+        });
+        self.invalidate_mirror();
+    }
+
+    fn observe_usb_device(&mut self, command: ManagementCommand, device: ManagementUsbDevice) {
+        let first_page = ManagementCommand::GetUsbDevice {
+            index: device.index,
+            name_offset: 0,
+        };
+        let changed_identity = self.get(first_page).is_some_and(|response| {
+            matches!(response.payload, ManagementResponsePayload::UsbDevice(old)
+                if old.device_id != device.device_id
+                    || old.vendor_id != device.vendor_id
+                    || old.product_id != device.product_id
+                    || old.input_profile_id != device.input_profile_id
+                    || old.name_len != device.name_len)
+        });
+        let changed_page = self.get(command).is_some_and(|response| {
+            matches!(response.payload, ManagementResponsePayload::UsbDevice(old) if old != device)
+        });
+        if changed_identity || changed_page {
+            self.invalidate_usb_device(device.index);
+            self.entries.retain(|(command, _)| !matches!(
+                command, ManagementCommand::GetSetting { target: SettingTarget::Input(profile), .. }
+                if *profile == device.input_profile_id
+            ));
         }
     }
 
@@ -294,6 +370,109 @@ mod tests {
         );
         assert!(cache.get(read).is_none());
         assert!(cache.get(single).is_none());
+    }
+
+    fn usb_device(device_id: u8, name_offset: u8) -> ManagementUsbDevice {
+        ManagementUsbDevice {
+            index: 0,
+            device_id,
+            flags: 1,
+            vendor_id: 1,
+            product_id: 2,
+            input_profile_id: hidshift::InputProfileId::new(1).unwrap(),
+            name_len: 8,
+            name_offset,
+            name_chunk_len: 4,
+            name_chunk: [b'a'; 4],
+        }
+    }
+
+    #[test]
+    fn replacing_a_usb_device_invalidates_cached_name_pages_at_the_same_index() {
+        let mut cache = ManagementCache::default();
+        let page = |name_offset| ManagementCommand::GetUsbDevice {
+            index: 0,
+            name_offset,
+        };
+        let usb_response = |device_id, name_offset| {
+            response(ManagementResponsePayload::UsbDevice(usb_device(
+                device_id,
+                name_offset,
+            )))
+        };
+        cache.observe(page(0), usb_response(1, 0));
+        cache.observe(page(4), usb_response(1, 4));
+        cache.observe(page(0), usb_response(2, 0));
+
+        assert_eq!(cache.get(page(0)), Some(usb_response(2, 0)));
+        assert_eq!(cache.get(page(4)), None);
+    }
+
+    #[test]
+    fn inventory_notification_invalidates_same_count_usb_and_host_details() {
+        let mut cache = ManagementCache::default();
+        let summary = response(ManagementResponsePayload::Status(ManagementStatus::empty(
+            4,
+        )));
+        cache.observe(ManagementCommand::GetStatus, summary);
+        let usb = ManagementCommand::GetUsbDevice {
+            index: 0,
+            name_offset: 0,
+        };
+        cache.observe(
+            usb,
+            response(ManagementResponsePayload::UsbDevice(usb_device(1, 0))),
+        );
+        let timing = ManagementCommand::GetHostTiming(HostId(1));
+        cache.observe(
+            timing,
+            response(ManagementResponsePayload::HostTiming(
+                hidshift::ManagementHostTiming {
+                    host_id: HostId(1),
+                    last_connected_seconds: 1,
+                    last_disconnected_seconds: 2,
+                    last_disconnect_reason: 0,
+                },
+            )),
+        );
+        cache.invalidate_inventory();
+        assert_eq!(cache.get(usb), None);
+        assert_eq!(cache.get(timing), None);
+        assert_eq!(cache.get(ManagementCommand::GetStatus), Some(summary));
+    }
+
+    #[test]
+    fn an_incompatible_schema_invalidates_previously_cached_settings() {
+        let mut cache = ManagementCache::default();
+        let mut schema = hidshift::ManagementSchema {
+            version: hidshift::SETTINGS_SCHEMA_VERSION,
+            setting_count: hidshift::SETTING_COUNT as u8,
+            history_capacity: 16,
+            usb_capacity: 4,
+            hash: hidshift::SETTINGS_SCHEMA_HASH,
+            firmware_major: 1,
+            firmware_minor: 0,
+            firmware_patch: 0,
+            capabilities: 0,
+        };
+        let schema_response = |schema| response(ManagementResponsePayload::Schema(schema));
+        cache.observe(ManagementCommand::GetSchema, schema_response(schema));
+        assert!(cache.settings_schema_matches());
+        let id = SettingId::DestinationPlatform;
+        let target = SettingTarget::Destination(OutputTarget::Wired);
+        let read = ManagementCommand::GetSetting { id, target };
+        cache.observe(
+            read,
+            response(ManagementResponsePayload::Setting(ManagementSetting {
+                id,
+                target,
+                value: 2,
+            })),
+        );
+        schema.hash ^= 1;
+        cache.observe(ManagementCommand::GetSchema, schema_response(schema));
+        assert!(!cache.settings_schema_matches());
+        assert!(cache.get(read).is_none());
     }
 
     #[test]

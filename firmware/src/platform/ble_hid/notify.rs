@@ -1,5 +1,5 @@
 use super::connection::{BleConnectionTaskSlot, disconnect_connection_slot};
-use super::gatt::Server;
+use super::gatt::{GattPublications, Server};
 use super::{BLE_CONNECTIONS_MAX, MANAGEMENT_NOTIFY_TIMEOUT_MS};
 use crate::{notification_queue, telemetry};
 use embassy_futures::select::select;
@@ -7,7 +7,9 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Receiver;
 use embassy_time::{Duration, with_timeout};
 use hidshift::ble::notify::hid_notify_timeout_ms;
+use hidshift::ble::runtime::BleManagementRequests;
 use hidshift::ids::HostId;
+use hidshift::reports::{BleHidReport, CONSUMER_REPORT_LEN, KEYBOARD_REPORT_LEN, MOUSE_REPORT_LEN};
 use hidshift::runtime::message::ControlMessage;
 use hidshift::runtime::{
     BleTaskCommand, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY, RuntimeDiagnosticsEvent,
@@ -50,6 +52,8 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
     connection_slots: &mut [BleConnectionTaskSlot<'_, '_>; BLE_CONNECTIONS_MAX],
     command: BleTaskCommand,
     sender: crate::runtime_task::ControlSender,
+    management_requests: &mut BleManagementRequests,
+    publications: &mut GattPublications,
 ) where
     C: Controller,
 {
@@ -61,42 +65,43 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
         log_missing_ble_slot(host_id);
         return;
     };
-    if connection_slots
-        .get(slot_index)
-        .and_then(|slot| slot.conn.as_ref())
-        .is_none()
-    {
+    let Some(conn) = connection_slots[slot_index].conn.as_ref() else {
         log_missing_ble_slot(host_id);
+        return;
+    };
+    if matches!(
+        command,
+        BleTaskCommand::Notify { .. }
+            | BleTaskCommand::ManagementResponse { .. }
+            | BleTaskCommand::ManagementEvent { .. }
+    ) && !conn
+        .raw()
+        .security_level()
+        .is_ok_and(|level| level.encrypted())
+    {
         return;
     }
     match command {
-        BleTaskCommand::RejectPairing { .. } => {
-            let Some(conn) = connection_slots
-                .get(slot_index)
-                .and_then(|slot| slot.conn.as_ref())
-            else {
-                return;
-            };
+        BleTaskCommand::RejectPairing { .. } | BleTaskCommand::ClearBond { .. } => {
             if let Err(err) = conn.raw().set_bondable(false) {
                 log::warn!("firmware: ble set_bondable(false) failed: {:?}", err);
             }
-        }
-        BleTaskCommand::ClearBond { .. } => {
-            if let Some(conn) = connection_slots
-                .get(slot_index)
-                .and_then(|slot| slot.conn.as_ref())
+            // SMP snapshots the bondable flag when it starts. Closing the
+            // pairing window must also end an unfinished pairing exchange.
+            if connection_slots[slot_index].pairing_candidate
+                || matches!(command, BleTaskCommand::ClearBond { .. })
             {
-                let _ = conn.raw().set_bondable(false);
+                disconnect_connection_slot(
+                    slots,
+                    connection_slots,
+                    slot_index,
+                    host_id,
+                    management_requests,
+                    publications,
+                );
             }
-            disconnect_connection_slot(slots, connection_slots, slot_index, host_id, sender).await;
         }
         BleTaskCommand::AllowPairing { .. } => {
-            let Some(conn) = connection_slots
-                .get(slot_index)
-                .and_then(|slot| slot.conn.as_ref())
-            else {
-                return;
-            };
             if let Err(err) = conn.raw().set_bondable(true) {
                 log::warn!("firmware: ble set_bondable(true) failed: {:?}", err);
             }
@@ -105,12 +110,6 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
         BleTaskCommand::Notify { report, reason, .. } => {
             let critical_release = reason != hidshift::NotifyReason::Input;
             let notify_result = {
-                let Some(conn) = connection_slots
-                    .get(slot_index)
-                    .and_then(|slot| slot.conn.as_ref())
-                else {
-                    return;
-                };
                 let params = conn.raw().params();
                 let timeout_ms = hid_notify_timeout_ms(
                     params.conn_interval.as_micros() as u32,
@@ -122,6 +121,9 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
                 )
                 .await
             };
+            // The direct-send API also writes the shared GATT attribute.
+            // Clear it before processing another ATT request, even on timeout.
+            clear_shared_hid_value(server, report);
             let failed = match notify_result {
                 Ok(true) => false,
                 Ok(false) => {
@@ -143,14 +145,13 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
                     true
                 }
             };
-            let Some(connection_slot) = connection_slots.get_mut(slot_index) else {
-                return;
-            };
+            let connection_slot = &mut connection_slots[slot_index];
             if !failed {
+                connection_slot.hid_readback.store(report);
                 connection_slot.notify_health.record_success();
                 return;
             }
-            let action = connection_slot.notify_health.record_failure();
+            let action = connection_slot.notify_health.record_report_failure(reason);
             let consecutive_failures = connection_slot.notify_health.consecutive_failures();
             if action == BleNotifyFailureAction::Disconnect {
                 log::warn!(
@@ -158,16 +159,20 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
                     host_id.0,
                     consecutive_failures
                 );
-                disconnect_connection_slot(slots, connection_slots, slot_index, host_id, sender)
-                    .await;
+                disconnect_connection_slot(
+                    slots,
+                    connection_slots,
+                    slot_index,
+                    host_id,
+                    management_requests,
+                    publications,
+                );
             }
         }
         BleTaskCommand::ManagementResponse { response, .. } => {
-            let slot = &mut connection_slots[slot_index];
-            let Some(conn) = slot.conn.as_ref() else {
-                return;
-            };
-            let bytes = slot.management_response.store(response);
+            let bytes = connection_slots[slot_index]
+                .management_response
+                .store(response);
             match with_timeout(
                 Duration::from_millis(MANAGEMENT_NOTIFY_TIMEOUT_MS),
                 server.management.response.notify_value(conn, bytes),
@@ -192,9 +197,6 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
             }
         }
         BleTaskCommand::ManagementEvent { event, .. } => {
-            let Some(conn) = connection_slots[slot_index].conn.as_ref() else {
-                return;
-            };
             let _ = with_timeout(
                 Duration::from_millis(MANAGEMENT_NOTIFY_TIMEOUT_MS),
                 server.management.event.notify_value(conn, &event.encode()),
@@ -259,11 +261,28 @@ pub(super) fn log_ble_command_without_connection(command: BleTaskCommand) {
     }
 }
 
+fn clear_shared_hid_value(server: &Server<'_>, report: BleHidReport) {
+    let _ = match report {
+        BleHidReport::Keyboard(_) => server
+            .hid
+            .keyboard_input_report
+            .set(server, &[0; KEYBOARD_REPORT_LEN]),
+        BleHidReport::Mouse(_) => server
+            .hid
+            .mouse_input_report
+            .set(server, &[0; MOUSE_REPORT_LEN]),
+        BleHidReport::Consumer(_) => server
+            .hid
+            .consumer_input_report
+            .set(server, &[0; CONSUMER_REPORT_LEN]),
+    };
+}
+
 async fn send_ble_hid_report<C, P>(
     stack: &Stack<'_, C, P>,
     server: &Server<'_>,
     conn: &GattConnection<'_, '_, P>,
-    report: hidshift::reports::BleHidReport,
+    report: BleHidReport,
 ) -> bool
 where
     C: Controller,
@@ -275,7 +294,7 @@ where
         // width. Avoid rebuilding a generic notification vector and validating it
         // a second time on this latency-sensitive path.
         let result = match report {
-            hidshift::reports::BleHidReport::Keyboard(report) => {
+            BleHidReport::Keyboard(report) => {
                 server
                     .hid
                     .keyboard_input_report
@@ -287,7 +306,7 @@ where
                     )
                     .await
             }
-            hidshift::reports::BleHidReport::Mouse(report) => {
+            BleHidReport::Mouse(report) => {
                 server
                     .hid
                     .mouse_input_report
@@ -299,7 +318,7 @@ where
                     )
                     .await
             }
-            hidshift::reports::BleHidReport::Consumer(report) => {
+            BleHidReport::Consumer(report) => {
                 server
                     .hid
                     .consumer_input_report

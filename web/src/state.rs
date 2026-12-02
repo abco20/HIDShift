@@ -76,8 +76,9 @@ pub(crate) struct AppState {
     pub schema: RwSignal<Option<ManagementSchema>>,
     pub history: RwSignal<Vec<ManagementHistoryEvent>>,
     settings: RwSignal<Vec<SettingEdit>>,
-    setting_edits: RwSignal<Vec<SettingEdit>>,
-    setting_jobs: RwSignal<Vec<SettingTarget>>,
+    setting_edits: RwSignal<Vec<(u64, SettingEdit)>>,
+    setting_jobs: RwSignal<Vec<(u64, SettingTarget)>>,
+    setting_job_id: RwSignal<u64>,
     setting_errors: RwSignal<Vec<SettingTarget>>,
     expanded: RwSignal<Vec<SettingTarget>>,
     pub usb_state: RwSignal<SectionState>,
@@ -101,11 +102,15 @@ pub(crate) struct AppState {
 
 impl AppState {
     pub fn new() -> Self {
+        Self::with_preferences(initial_locale(), initial_theme())
+    }
+
+    fn with_preferences(locale: Locale, theme: Theme) -> Self {
         Self {
             client: SendWrapper::new(BrowserClient::new()),
             page: RwSignal::new(Page::Home),
-            locale: RwSignal::new(initial_locale()),
-            theme: RwSignal::new(initial_theme()),
+            locale: RwSignal::new(locale),
+            theme: RwSignal::new(theme),
             status: RwSignal::new(None),
             summary_failed: RwSignal::new(false),
             schema_failed: RwSignal::new(false),
@@ -119,6 +124,7 @@ impl AppState {
             settings: RwSignal::new(Vec::new()),
             setting_edits: RwSignal::new(Vec::new()),
             setting_jobs: RwSignal::new(Vec::new()),
+            setting_job_id: RwSignal::new(0),
             setting_errors: RwSignal::new(Vec::new()),
             expanded: RwSignal::new(Vec::new()),
             usb_state: RwSignal::new(SectionState::Loading),
@@ -227,7 +233,7 @@ impl AppState {
     }
 
     pub fn connect(&self, bluetooth: bool) {
-        if self.busy.get_untracked() {
+        if self.connected.get_untracked() || self.busy.get_untracked() {
             return;
         }
         self.busy.set(true);
@@ -367,6 +373,13 @@ impl AppState {
                 self.names.set(names);
             }
         }
+        if previous
+            .as_ref()
+            .is_some_and(|old| old.management_revision != snapshot.management_revision)
+        {
+            self.usb_stale.set(true);
+            self.mirror_stale.set(true);
+        }
         let connected = snapshot.connected;
         self.native.set(Some(snapshot));
         if connected {
@@ -386,6 +399,8 @@ impl AppState {
             && self.connected.get_untracked()
         {
             self.last_event_sequence.set(Some(sequence));
+            self.usb_stale.set(true);
+            self.mirror_stale.set(true);
             self.queue_refresh(RefreshMode::Event);
         }
     }

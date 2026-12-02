@@ -254,6 +254,25 @@ mod tests {
     }
 
     #[test]
+    fn invalidation_discards_a_partially_sent_mouse_burst_without_losing_the_next_hosts_edge() {
+        let old = HostId(1);
+        let new = HostId(2);
+        let mut queue = BleNotificationQueue::<2>::new();
+        let motion = mouse(old, NotifyReason::Input, MouseButtons::LEFT, i16::MAX, 0);
+        let edge = mouse(new, NotifyReason::InputEdge, MouseButtons::empty(), 0, 0);
+        queue.push(motion).unwrap();
+        queue.push(motion).unwrap();
+        queue.push(edge).unwrap();
+
+        assert_eq!(queue.pop(), Some(motion));
+        assert_eq!(queue.len(), 2);
+        queue.discard(old);
+
+        assert_eq!(queue.pop(), Some(edge));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
     fn invalidation_discards_only_the_affected_hosts_entries() {
         let mut queue = BleNotificationQueue::<3>::new();
         let input = |host| mouse(host, NotifyReason::Input, MouseButtons::empty(), 30, 0);

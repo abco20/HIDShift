@@ -1,6 +1,7 @@
 use aes::Aes128;
 use aes::cipher::{Block, BlockEncrypt, KeyInit};
 
+use crate::NotifyReason;
 use crate::ids::HostId;
 use crate::storage::{StorageState, StoredAddressKind, StoredBond, StoredHostProfile};
 
@@ -33,6 +34,13 @@ impl<const HOSTS: usize> BleInputGate<HOSTS> {
             .and_then(|index| self.blocked.get(index))
             .copied()
             .unwrap_or(true)
+    }
+
+    pub fn should_drop_notification(&self, host_id: HostId, reason: NotifyReason) -> bool {
+        !matches!(
+            reason,
+            NotifyReason::TargetSwitchRelease | NotifyReason::SafetyRelease
+        ) && self.should_drop_input(host_id)
     }
 }
 
@@ -74,11 +82,19 @@ impl BleNotifyHealth {
     }
 
     pub fn record_failure(&mut self) -> BleNotifyFailureAction {
+        self.record_report_failure(NotifyReason::Input)
+    }
+
+    pub fn record_report_failure(&mut self, reason: NotifyReason) -> BleNotifyFailureAction {
         self.consecutive_failures = self
             .consecutive_failures
             .saturating_add(1)
             .min(BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD);
-        if self.consecutive_failures == BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD {
+        // An ordered press or release may be the last report of its kind.
+        // Progress on another characteristic cannot repair a dropped edge.
+        if reason != NotifyReason::Input
+            || self.consecutive_failures == BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD
+        {
             BleNotifyFailureAction::Disconnect
         } else {
             BleNotifyFailureAction::KeepConnection
@@ -208,21 +224,28 @@ pub struct BlePeerIdentity {
 
 impl BlePeerIdentity {
     pub fn matches_bond(self, bond: StoredBond) -> bool {
-        match (self.peer_irk, bond.peer_irk) {
-            (Some(peer_irk), Some(bond_irk)) if peer_irk == bond_irk => true,
-            _ => {
-                self.peer_address == bond.peer_address
-                    || bond
-                        .peer_irk
-                        .is_some_and(|irk| self.matches_private_address(irk))
-            }
-        }
+        self.matches_peer(Self {
+            peer_address: bond.peer_address,
+            peer_address_kind: bond.peer_address_kind,
+            peer_irk: bond.peer_irk,
+        })
     }
 
     pub fn matches_peer(self, other: Self) -> bool {
         match (self.peer_irk, other.peer_irk) {
-            (Some(irk), Some(other_irk)) if irk == other_irk => true,
-            _ => self.peer_address == other.peer_address,
+            (Some(irk), Some(other_irk)) if irk != [0; 16] && other_irk != [0; 16] => {
+                irk == other_irk
+            }
+            _ => {
+                (self.peer_address_kind == other.peer_address_kind
+                    && self.peer_address == other.peer_address)
+                    || other
+                        .peer_irk
+                        .is_some_and(|irk| self.matches_private_address(irk))
+                    || self
+                        .peer_irk
+                        .is_some_and(|irk| other.matches_private_address(irk))
+            }
         }
     }
 
@@ -584,10 +607,14 @@ pub fn resolve_bonded_host(
     storage: Option<&StorageState>,
     peer: BlePeerIdentity,
 ) -> Option<&StoredHostProfile> {
-    storage?
-        .hosts()
-        .iter()
-        .find(|host| host.bond.is_some_and(|bond| peer.matches_bond(bond)))
+    resolve_bonded_peer(storage?.hosts().iter(), peer)
+}
+
+pub fn resolve_bonded_peer<'a>(
+    mut hosts: impl Iterator<Item = &'a StoredHostProfile>,
+    peer: BlePeerIdentity,
+) -> Option<&'a StoredHostProfile> {
+    hosts.find(|host| host.bond.is_some_and(|bond| peer.matches_bond(bond)))
 }
 
 #[cfg(test)]
@@ -969,6 +996,51 @@ mod tests {
     }
 
     #[test]
+    fn public_and_random_addresses_with_identical_bytes_do_not_share_a_bond_or_slot() {
+        let public = address_peer(2);
+        let random = BlePeerIdentity {
+            peer_address_kind: StoredAddressKind::Random,
+            ..public
+        };
+        assert!(!random.matches_bond(stored_host(1, public).bond.unwrap()));
+        let mut slots = BleConnectionSlots::<2>::new();
+        slots.connect_first_free(HostId(1), public).unwrap();
+        assert!(slots.connect_first_free(HostId(2), random).is_ok());
+    }
+
+    #[test]
+    fn conflicting_irks_do_not_match_even_at_the_same_address() {
+        let first = peer(2);
+        let second = BlePeerIdentity {
+            peer_irk: Some([3; 16]),
+            ..first
+        };
+        assert!(!second.matches_bond(stored_host(1, first).bond.unwrap()));
+        assert!(!first.matches_peer(second));
+    }
+
+    #[test]
+    fn a_new_live_bond_matches_its_rotated_address_before_restart() {
+        let address = BlePeerIdentity {
+            peer_address: [0xaa, 0xfb, 0x0d, 0x94, 0x81, 0x70],
+            peer_address_kind: StoredAddressKind::Random,
+            peer_irk: None,
+        };
+        let bond = BlePeerIdentity {
+            peer_irk: Some([
+                0x9b, 0x7d, 0x39, 0x0a, 0xa6, 0x10, 0x10, 0x34, 0x05, 0xad, 0xc8, 0x57, 0xa3, 0x34,
+                0x02, 0xec,
+            ]),
+            ..address_peer(2)
+        };
+        let mut live = [StoredHostProfile::empty(); 2];
+        assert!(resolve_bonded_peer(live.iter(), address).is_none());
+        live[1] = stored_host(2, bond);
+        assert_eq!(resolve_bonded_peer(live.iter(), address), Some(&live[1]));
+        assert!(bond.matches_peer(address));
+    }
+
+    #[test]
     fn duplicate_host_and_peer_are_rejected_without_mutation() {
         let existing = BleConnectionEntry {
             host_id: HostId(1),
@@ -1023,6 +1095,45 @@ mod tests {
         gate.activate(HostId(1));
         assert!(!gate.should_drop_input(HostId(1)));
         assert!(gate.should_drop_input(HostId(0)));
+    }
+
+    #[test]
+    fn route_release_blocks_old_edges_without_blocking_the_release_itself() {
+        let old = HostId(1);
+        let new = HostId(2);
+        let mut gate = BleInputGate::<2>::new();
+        gate.block(old);
+        for reason in [
+            NotifyReason::Input,
+            NotifyReason::InputEdge,
+            NotifyReason::InputRelease,
+            NotifyReason::UsbDeviceRemovedRelease,
+        ] {
+            assert!(gate.should_drop_notification(old, reason));
+            assert!(!gate.should_drop_notification(new, reason));
+        }
+        assert!(!gate.should_drop_notification(old, NotifyReason::TargetSwitchRelease));
+        assert!(!gate.should_drop_notification(old, NotifyReason::SafetyRelease));
+        gate.activate(old);
+        assert!(!gate.should_drop_notification(old, NotifyReason::InputEdge));
+    }
+
+    #[test]
+    fn a_single_failed_ordered_report_disconnects_before_other_reports_can_mask_it() {
+        for reason in [
+            NotifyReason::InputEdge,
+            NotifyReason::InputRelease,
+            NotifyReason::TargetSwitchRelease,
+            NotifyReason::UsbDeviceRemovedRelease,
+            NotifyReason::SafetyRelease,
+        ] {
+            let mut health = BleNotifyHealth::new();
+            health.record_success();
+            assert_eq!(
+                health.record_report_failure(reason),
+                BleNotifyFailureAction::Disconnect
+            );
+        }
     }
 
     #[test]
