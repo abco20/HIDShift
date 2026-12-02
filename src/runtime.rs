@@ -23,12 +23,12 @@ use crate::usb_hid::output::{KeyboardLedOutputError, KeyboardLedOutputReport};
 use crate::usb_hid::power::UsbHostPowerPolicy;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub mod bootstrap;
 mod bridge_events;
 mod command;
 mod control;
 pub mod diagnostics;
-pub mod driver;
+#[cfg(test)]
+mod driver;
 mod management_handler;
 mod mirror;
 use mirror::MirrorRuntimeState;
@@ -227,7 +227,6 @@ pub struct BridgeRuntime<const HOSTS: usize, const USB_INTERFACES: usize> {
     wired_mapping: DestinationMappingSettings,
     now_ms: u64,
     diagnostics_state: RuntimeDiagnosticsState<HOSTS>,
-    pending_target_switch: Option<PendingTargetSwitch>,
     storage_health: StorageHealth,
     usb_host_power: UsbHostPowerPolicy,
     mirror: MirrorRuntimeState,
@@ -245,7 +244,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             wired_mapping: DestinationMappingSettings::DEFAULT,
             now_ms: 0,
             diagnostics_state: RuntimeDiagnosticsState::new(),
-            pending_target_switch: None,
             storage_health: StorageHealth::Persistent,
             usb_host_power: UsbHostPowerPolicy::new(),
             mirror: MirrorRuntimeState::new(),
@@ -479,7 +477,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         target: OutputTarget,
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
-        self.pending_target_switch = None;
         self.handle_bridge_event_append::<COMMANDS, ACTIONS>(
             BridgeEvent::SelectOutputTarget { target },
             commands,
@@ -587,12 +584,6 @@ pub const PAIRING_MODE_TIMEOUT_MS: u64 = 60_000;
 pub struct PairingModeState {
     pub host_id: HostId,
     pub deadline_ms: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PendingTargetSwitch {
-    target: HostId,
-    deadline_ms: u64,
 }
 
 pub type DefaultRuntimeCommandQueues = RuntimeCommandQueues<

@@ -70,13 +70,7 @@ fn setting_groups(
     locale: Locale,
 ) -> impl IntoView {
     use SettingId::*;
-    let basics: &[SettingId] = &[
-        BootTarget,
-        RestoreLastTarget,
-        AutoReconnect,
-        SwitchReleaseDelayMs,
-        LogLevel,
-    ];
+    let basics: &[SettingId] = &[BootTarget, RestoreLastTarget, AutoReconnect, LogLevel];
     let buttons: &[SettingId] = &[ButtonShortAction, ButtonLongAction, ButtonVeryLongAction];
     let layout: &[SettingId] = &[PhysicalKeyboardLayout];
     let platform: &[SettingId] = &[

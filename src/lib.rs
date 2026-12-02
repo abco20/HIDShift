@@ -47,7 +47,6 @@ pub mod mouse_accumulator;
 pub mod output_target;
 pub mod remote_wakeup;
 pub mod reports;
-pub mod routing;
 pub mod runtime;
 pub mod settings;
 pub mod storage;
@@ -108,16 +107,16 @@ pub use management::frame::{
 };
 pub use management::{
     MANAGEMENT_CAPABILITY_COMPANION_EVENTS, MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS,
-    MANAGEMENT_CAPABILITY_DUAL_S3_WIRED, MANAGEMENT_EVENT_LEN, MANAGEMENT_EVENT_UUID,
-    MANAGEMENT_HID_EVENT_PACKET_LEN, MANAGEMENT_HID_EVENT_REPORT_ID,
-    MANAGEMENT_HID_REQUEST_PACKET_LEN, MANAGEMENT_HID_REQUEST_REPORT_ID,
-    MANAGEMENT_HID_RESPONSE_PACKET_LEN, MANAGEMENT_HID_RESPONSE_REPORT_ID, MANAGEMENT_HID_USAGE,
-    MANAGEMENT_HID_USAGE_PAGE, MANAGEMENT_HOST_NAME_LEN, MANAGEMENT_PROTOCOL_VERSION,
-    MANAGEMENT_REQUEST_LEN, MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_LEN,
-    MANAGEMENT_RESPONSE_UUID, MANAGEMENT_SERIAL_EVENT_PREFIX, MANAGEMENT_SERVICE_UUID,
-    ManagementClientSession, ManagementCommand, ManagementDestination, ManagementDiagnostics,
-    ManagementEvent, ManagementHistoryEvent, ManagementHostInfo, ManagementHostName,
-    ManagementHostStatus, ManagementHostTiming, ManagementMirrorCandidate, ManagementOutputTarget,
+    MANAGEMENT_EVENT_LEN, MANAGEMENT_EVENT_UUID, MANAGEMENT_HID_EVENT_PACKET_LEN,
+    MANAGEMENT_HID_EVENT_REPORT_ID, MANAGEMENT_HID_REQUEST_PACKET_LEN,
+    MANAGEMENT_HID_REQUEST_REPORT_ID, MANAGEMENT_HID_RESPONSE_PACKET_LEN,
+    MANAGEMENT_HID_RESPONSE_REPORT_ID, MANAGEMENT_HID_USAGE, MANAGEMENT_HID_USAGE_PAGE,
+    MANAGEMENT_HOST_NAME_LEN, MANAGEMENT_PROTOCOL_VERSION, MANAGEMENT_REQUEST_LEN,
+    MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_LEN, MANAGEMENT_RESPONSE_UUID,
+    MANAGEMENT_SERIAL_EVENT_PREFIX, MANAGEMENT_SERVICE_UUID, ManagementClientSession,
+    ManagementCommand, ManagementDestination, ManagementDiagnostics, ManagementEvent,
+    ManagementHistoryEvent, ManagementHostInfo, ManagementHostName, ManagementHostStatus,
+    ManagementHostTiming, ManagementMirrorCandidate, ManagementOutputTarget,
     ManagementOutputTargetStatus, ManagementProtocolError, ManagementRequest, ManagementResponse,
     ManagementResponsePayload, ManagementResult, ManagementSchema, ManagementSetting,
     ManagementSettingsBatch, ManagementStatus, ManagementUsbDevice, ManagementUsbPresentationKind,
@@ -143,7 +142,6 @@ pub use reports::{
     OUTPUT_REPORT_TYPE, ReportKind, StandardHidReport, V1_COMBINED_REPORT_MAP,
     notifications_for_input_report, report_id, report_type,
 };
-pub use routing::{ActiveTargetError, HostRouter};
 pub use runtime::{
     BleCommandLane, BleTaskCommand, BleTaskCommandVec, BridgeRuntime, CommandClass,
     DEFAULT_RUNTIME_CAPACITIES, DefaultBridgeRuntime, DefaultRuntimeCommandQueues,
@@ -158,11 +156,6 @@ pub use runtime::{
     RuntimeError, RuntimeInput, RuntimeTransportMetrics, StatusSnapshot, StatusTaskCommand,
     StatusTaskCommandVec, StorageTaskCommand, StorageTaskCommandVec, UsbHidInterfaceRuntimeState,
     UsbHostTaskCommand, UsbHostTaskCommandVec,
-    bootstrap::prepare_ready_host,
-    driver::{
-        RuntimeDriverError, RuntimeTaskKind, RuntimeTaskSink, dispatch_runtime_queues,
-        drive_runtime_message,
-    },
     message::{
         ControlMessage, RealtimeInput, RuntimeBleGattWrite, RuntimeBleHostEvent,
         RuntimeInputMessage, RuntimeInputMessageError,

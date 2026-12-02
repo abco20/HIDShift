@@ -94,7 +94,6 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             BridgeEvent::EnterPairingMode { host_id } => self.enter_pairing_mode(host_id, out),
             BridgeEvent::PairingModeExpired { host_id } => self.expire_pairing_mode(host_id, out),
             BridgeEvent::ClearHost { host_id } => self.clear_host(host_id, out),
-            BridgeEvent::SwitchTarget { target } => self.switch_target(target, out),
             BridgeEvent::SelectOutputTarget { target } => self.select_output_target(target, out),
             BridgeEvent::WiredAvailabilityChanged { availability } => {
                 self.wired_availability_changed(availability, out)

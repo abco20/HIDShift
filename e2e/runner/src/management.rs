@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail, ensure};
 use hidshift::HostId;
 use hidshift::management::{
-    ManagementCommand, ManagementResponse, ManagementResponsePayload, ManagementResult,
+    ManagementCommand, ManagementOutputTarget, ManagementResponse, ManagementResponsePayload,
+    ManagementResult,
 };
 
 use crate::serial::Harness;
@@ -34,13 +35,20 @@ impl ManagementHarness for Harness {
 }
 
 pub(super) fn select_ble_host(harness: &mut Harness, host_id: HostId) -> Result<()> {
-    let request_id = harness.send_management(ManagementCommand::SelectHost(host_id))?;
+    let target = ManagementOutputTarget::Ble(host_id);
+    let request_id = harness.send_management(ManagementCommand::SelectOutputTarget(target))?;
     let response = harness.wait_management_response(request_id, Duration::from_secs(3))?;
     ensure!(
         response.result == ManagementResult::Ok,
         "DUT rejected selection of BLE host {}: {:?}",
         host_id.0,
         response.result
+    );
+    ensure!(
+        matches!(response.payload, ManagementResponsePayload::OutputTargetStatus(status) if status.selected == target),
+        "DUT did not select BLE host {}: {:?}",
+        host_id.0,
+        response.payload
     );
     Ok(())
 }

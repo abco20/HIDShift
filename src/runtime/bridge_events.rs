@@ -84,7 +84,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 }
                 self.record_history(2, host_id.0, 0, 0, 0);
             }
-            BridgeEvent::SwitchTarget { target } => self.record_history(5, target.0, 0, 0, 0),
             BridgeEvent::EnterPairingMode { host_id } => self.record_history(6, host_id.0, 0, 0, 0),
             _ => {}
         }
@@ -236,9 +235,7 @@ const fn storage_persist_priority_for_event(event: &BridgeEvent) -> Option<Stora
         | BridgeEvent::ClearHost { .. }
         | BridgeEvent::SetHostName { .. } => Some(StoragePersistPriority::Critical),
         BridgeEvent::CccdChanged { .. } => Some(StoragePersistPriority::Normal),
-        BridgeEvent::HostDisconnected { .. } | BridgeEvent::SwitchTarget { .. } => {
-            Some(StoragePersistPriority::Lazy)
-        }
+        BridgeEvent::HostDisconnected { .. } => Some(StoragePersistPriority::Lazy),
         _ => None,
     }
 }

@@ -11,7 +11,7 @@ test("settings load in batches for visible targets and paired edits can be undon
     ]);
     // Schema order and packed widths, indexed by the target scope.
     const batchFields = [
-      [[1, 8], [2, 1], [3, 1], [4, 16], [5, 8], [6, 8], [7, 8], [15, 8]],
+      [[1, 8], [2, 1], [3, 1], [5, 8], [6, 8], [7, 8], [15, 8]],
       [[8, 2], [9, 8], [10, 8], [11, 16], [12, 16], [13, 16], [14, 16], [16, 16],
         [28, 8], [29, 8], [30, 8], [31, 8], [32, 8], [33, 8], [34, 16], [35, 16]],
       [[17, 2], [18, 2], [19, 1], [20, 8], [21, 8], [22, 16], [23, 16],
@@ -54,8 +54,14 @@ test("settings load in batches for visible targets and paired edits can be undon
             response.set([3, 15, id, id + 1, 2, 1, 0, 1, 0, 4, 0, 4, id + 1], 3);
             response.set(new TextEncoder().encode(id === 0 ? "Keys" : "Pad2"), 16);
             break;
-          case 0x0b: // Management schema v1, 43 settings, hash 0x2ebdbfe9.
-            response.set([6, 8, 1, 0, 43, 16, 4, 0xe9, 0xbf, 0xbd, 0x2e], 3);
+          case 0x0b: // Settings schema v2, 42 settings, hash 0x5cbf39f7.
+            response.set([6, 8, 2, 0, 42, 16, 4, 0xf7, 0x39, 0xbf, 0x5c], 3);
+            break;
+          case 0x10: // BLE slot 1 active, both BLE slots ready, Wired unavailable.
+            response.set([9, 14, 1, 1, 1, 1, 0, 0, 3], 3);
+            break;
+          case 0x11: // No Mirror candidates.
+            response[2] = 7;
             break;
           case 0x17: {
             const [scope, target, start] = bytes.slice(4, 7);
@@ -169,6 +175,7 @@ test("settings load in batches for visible targets and paired edits can be undon
   expect(opcodes.filter((opcode) => opcode === 0x08)).toHaveLength(2);
   expect(opcodes.filter((opcode) => opcode === 0x0b)).toHaveLength(1);
   expect(opcodes.filter((opcode) => opcode === 0x05)).toHaveLength(2);
+  expect(opcodes.filter((opcode) => opcode === 0x10)).toHaveLength(1);
 
   await navigate("Destinations");
   const destinations = page.locator("section").filter({
@@ -211,11 +218,11 @@ test("an older settings schema leaves destination status available", async ({ pa
           case 0x01: // Status.
             response.set([1, 11, 0, 0, 4], 3);
             break;
-          case 0x0b: // Older settings schema with dual-S3 support.
-            response.set([6, 8, 1, 0, 43, 16, 4, 1, 0, 0, 0, 0, 3, 0, 1], 3);
+          case 0x0b: // Older settings schema.
+            response.set([6, 8, 1, 0, 43, 16, 4, 0xe9, 0xbf, 0xbd, 0x2e], 3);
             break;
-          case 0x10: // Output target status.
-            response.set([9, 14, 0, 0, 0, 0], 3);
+          case 0x10: // Wired selected and still connecting.
+            response.set([9, 14, 0, 0, 0xff, 0, 1], 3);
             break;
           default:
             throw new Error(`Unexpected management opcode ${opcode}`);
@@ -235,6 +242,7 @@ test("an older settings schema leaves destination status available", async ({ pa
   await page.goto("/");
   await page.getByRole("button", { name: "Connect with USB HID" }).click();
   await expect.poll(() => requests).toContain(0x10);
+  await expect(page.locator(".hero-route")).toContainText("Waiting");
   await page.locator(".nav-button:visible").getByText("Settings", { exact: true }).click();
   await expect(page.getByText("The device and app use different settings schemas.", { exact: false })).toBeVisible();
   expect(requests).not.toContain(0x17);

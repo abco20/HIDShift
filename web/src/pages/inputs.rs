@@ -14,8 +14,8 @@ pub(crate) fn inputs_page(state: AppState, send: CommandSender) -> impl IntoView
             <div class="section-heading"><h2>{text(locale, "接続中", "Connected")}</h2><span class="count">{move || state.usb_state.with(|status| (*status == SectionState::Loaded).then(|| state.usb_devices.with(|devices| devices.len().to_string())))}</span></div>
             <div class="row-list">{input_rows(input_state, locale)}</div>
         </section>
-        {move || (state.connected.get() && state.schema.get().is_some_and(|schema| schema.capabilities & hidshift::MANAGEMENT_CAPABILITY_DUAL_S3_WIRED != 0))
-            .then(|| section_status(state.connected.get(), state.mirror_state.get(), locale))}
+        {move || state.connected.get()
+            .then(|| section_status(true, state.mirror_state.get(), locale))}
         {move || (!state.mirror_candidates.get().is_empty()).then(|| view! {
             <section class="section">
                 <div class="section-heading"><div><h2>{text(locale, "有線互換モード", "Wired compatibility mode")}</h2><p>{text(locale, "Standardまたは元のUSB機器として提示します。", "Present Standard HID or the original USB device.")}</p></div></div>

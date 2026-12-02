@@ -139,8 +139,7 @@ checks that the Device re-enumerates as Wired HID. Set
 Update both images together for the USB completion
 measurements. To repeat a run, invoke `e2e/mirror-runner` with
 `--wired-performance-only --reuse-firmware` and the Host port.
-All Wired injections use the realtime input queue. `--wired-runtime-path`
-is retained for use with older firmware.
+All Wired injections use the realtime input queue.
 `--wired-async-uart` forces `write_async` even with FIFO space so its call
 duration can be compared with the default synchronous writes.
 
@@ -160,4 +159,3 @@ Device-local fields show queue-to-endpoint-write time for the oldest measured
 input in each USB transfer, and endpoint-write-to-XFRC time on the Device clock.
 Coalesced inputs share those values. Queue depths and `source_timing` distinguish
 pending Device inputs, Host injection deadline lateness, and runtime queue waits.
-Current firmware reports zero `source_timing.fast_retries`.

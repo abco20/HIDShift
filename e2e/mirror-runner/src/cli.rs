@@ -29,9 +29,6 @@ pub(super) struct Arguments {
     /// Measure the Wired path with latency instrumentation on both boards.
     #[arg(long, conflicts_with = "link_loss_only")]
     pub(super) wired_performance_only: bool,
-    /// Route measured injections through the ordinary runtime for comparison.
-    #[arg(long, requires = "wired_performance_only")]
-    pub(super) wired_runtime_path: bool,
     /// Use UART write_async even when the FIFO has space, to measure its call cost.
     #[arg(long, requires = "wired_performance_only")]
     pub(super) wired_async_uart: bool,

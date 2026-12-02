@@ -10,7 +10,7 @@ use crate::key_mapping::{
 };
 use crate::output_target::OutputTarget;
 
-pub const SETTINGS_SCHEMA_VERSION: u16 = 1;
+pub const SETTINGS_SCHEMA_VERSION: u16 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -272,10 +272,6 @@ settings_schema! {
         key: "auto_reconnect", label: "自動再接続", description: "保存済み接続先からの接続を起動時から受け付けます",
         kind: Bool, scope: Global, default: 1, min: 0, max: 1, step: 1, unit: "", choices: NO_CHOICES, restart: true, batch_bits: 1
     },
-    SwitchReleaseDelayMs = 4 => {
-        key: "switch_release_delay_ms", label: "切替時のキー解放待ち時間", description: "接続先切替前にrelease reportを処理する待ち時間です",
-        kind: Integer, scope: Global, default: 20, min: 0, max: 1000, step: 5, unit: " ms", choices: NO_CHOICES, restart: false, batch_bits: 16
-    },
     ButtonShortAction = 5 => {
         key: "button_short_action", label: "短押し操作", description: "0:なし 1:次の接続先 2:ペアリング 3:bond削除",
         kind: Choice, scope: Global, default: 1, min: 0, max: 3, step: 1, unit: "", choices: BUTTON_ACTION_CHOICES, restart: false, batch_bits: 8
@@ -470,6 +466,7 @@ pub struct GlobalSettings {
     pub boot_target: u8,
     pub restore_last_target: bool,
     pub auto_reconnect: bool,
+    // Retained for the persisted settings layout.
     pub switch_release_delay_ms: u16,
     pub button_short_action: u8,
     pub button_long_action: u8,
@@ -584,7 +581,7 @@ mod tests {
 
     #[test]
     fn generated_schema_has_stable_unique_ids_and_keys() {
-        assert_eq!(SETTING_COUNT, 43);
+        assert_eq!(SETTING_COUNT, 42);
         for (index, left) in SETTING_DESCRIPTORS.iter().enumerate() {
             assert_eq!(SettingId::from_u16(left.id as u16), Some(left.id));
             assert!(!left.key.is_empty());
@@ -656,7 +653,7 @@ mod tests {
 
     #[test]
     fn schema_hash_covers_wire_compatible_descriptor_fields() {
-        let original = [SETTING_DESCRIPTORS[10]];
+        let original = [*setting_descriptor(SettingId::MouseSensitivityPercent)];
         let stable = settings_schema_hash(SETTINGS_SCHEMA_VERSION, &original);
         assert_eq!(
             stable,

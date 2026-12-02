@@ -46,7 +46,6 @@ const OP_HELLO: u8 = 0x01;
 const OP_RELEASE_ALL: u8 = 0x02;
 const OP_READ_TIMESTAMP: u8 = 0x03;
 const OP_READ_WIRED_LATENCY: u8 = 0x04;
-const OP_SET_WIRED_RUNTIME_PATH: u8 = 0x05;
 const OP_SET_WIRED_ASYNC_UART: u8 = 0x07;
 pub const WIRED_LATENCY_REPORTS_MAX: u16 = 1_000;
 pub const WIRED_STAGE_SATURATED: u16 = u16::MAX;
@@ -225,9 +224,6 @@ pub enum E2eCommand {
         input_sequence: u32,
         reports: u16,
     },
-    SetWiredRuntimePath {
-        enabled: bool,
-    },
     SetWiredAsyncUart {
         enabled: bool,
     },
@@ -303,10 +299,6 @@ impl E2ePacket {
                 bytes[6..10].copy_from_slice(&input_sequence.to_le_bytes());
                 bytes[10..12].copy_from_slice(&reports.to_le_bytes());
             }
-            E2eCommand::SetWiredRuntimePath { enabled } => {
-                bytes[1] = OP_SET_WIRED_RUNTIME_PATH;
-                bytes[6] = u8::from(enabled);
-            }
             E2eCommand::SetWiredAsyncUart { enabled } => {
                 bytes[1] = OP_SET_WIRED_ASYNC_UART;
                 bytes[6] = u8::from(enabled);
@@ -373,9 +365,6 @@ impl E2ePacket {
             OP_READ_WIRED_LATENCY => E2eCommand::ReadWiredLatency {
                 input_sequence: u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]),
                 reports: u16::from_le_bytes([bytes[10], bytes[11]]),
-            },
-            OP_SET_WIRED_RUNTIME_PATH if bytes[6] <= 1 => E2eCommand::SetWiredRuntimePath {
-                enabled: bytes[6] != 0,
             },
             OP_SET_WIRED_ASYNC_UART if bytes[6] <= 1 => E2eCommand::SetWiredAsyncUart {
                 enabled: bytes[6] != 0,
@@ -447,9 +436,9 @@ impl E2ePacket {
         };
         match self.command {
             E2eCommand::Hello | E2eCommand::ReadTimestamp { .. } => Ok([None, None, None]),
-            E2eCommand::ReadWiredLatency { .. }
-            | E2eCommand::SetWiredRuntimePath { .. }
-            | E2eCommand::SetWiredAsyncUart { .. } => Ok([None, None, None]),
+            E2eCommand::ReadWiredLatency { .. } | E2eCommand::SetWiredAsyncUart { .. } => {
+                Ok([None, None, None])
+            }
             E2eCommand::ReleaseAll => Ok([
                 Some(standard(
                     Some(KeyboardFrame::new(ModifierState::empty())),

@@ -84,7 +84,9 @@ mod tests {
                 report: ReportKind::Keyboard,
                 enabled: true,
             },
-            crate::bridge::BridgeEvent::SwitchTarget { target: HostId(1) },
+            crate::bridge::BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
+            },
         ] {
             runtime
                 .handle_input::<8, 8, 2>(

@@ -152,7 +152,6 @@ fn run() -> Result<(), Box<dyn Error>> {
             events,
             arguments.latency_samples,
             &arguments.results_dir,
-            arguments.wired_runtime_path,
             arguments.wired_async_uart,
         )?;
         return Ok(());

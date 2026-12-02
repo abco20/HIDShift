@@ -10,7 +10,7 @@ use hidshift::{
     MANAGEMENT_HID_RESPONSE_PACKET_LEN, MANAGEMENT_HID_RESPONSE_REPORT_ID, MANAGEMENT_REQUEST_LEN,
     MANAGEMENT_RESPONSE_LEN, ManagementCommand, ManagementEvent, ManagementOutputTarget,
     ManagementOutputTargetStatus, ManagementProtocolError, ManagementRequest, ManagementResponse,
-    ManagementResponsePayload, ManagementResult, ManagementStatus,
+    ManagementResponsePayload, ManagementResult,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,24 +103,13 @@ impl ClientSessionTracker {
         self.refresh_pending
     }
 
-    pub fn observe_status(&mut self, status: ManagementStatus) -> Option<ActiveTargetChange> {
-        self.observe_target(status.active_host.map(ManagementOutputTarget::Ble))
-    }
-
     pub fn observe_output_status(
         &mut self,
         status: ManagementOutputTargetStatus,
     ) -> Option<ActiveTargetChange> {
-        self.observe_target(status.active)
-    }
-
-    fn observe_target(
-        &mut self,
-        target: Option<ManagementOutputTarget>,
-    ) -> Option<ActiveTargetChange> {
         self.refresh_pending = false;
         // A route can disappear while its transport is reconnecting or being prepared.
-        let current = target?;
+        let current = status.active?;
         let previous = self.active_target.replace(current)?;
         (previous != current).then_some(ActiveTargetChange { previous, current })
     }
@@ -390,7 +379,7 @@ mod tests {
     #[cfg(feature = "debug-serial")]
     use super::debug_serial::*;
     use super::*;
-    use hidshift::{HostId, ManagementSettingsBatch, SettingTarget};
+    use hidshift::{HostId, ManagementSettingsBatch, ManagementStatus, SettingTarget};
 
     fn response(request_id: u8) -> [u8; MANAGEMENT_RESPONSE_LEN] {
         ManagementResponse {
@@ -435,7 +424,9 @@ mod tests {
         client.accept(&response(255)).unwrap();
         assert_eq!(
             client
-                .begin(ManagementCommand::SelectHost(HostId(2)))
+                .begin(ManagementCommand::SelectOutputTarget(
+                    ManagementOutputTarget::Ble(HostId(2))
+                ))
                 .unwrap()
                 .request()
                 .request_id,
@@ -691,9 +682,8 @@ mod tests {
     #[test]
     fn event_refreshes_authoritative_status_without_notifying_initial_sync() {
         let mut tracker = ClientSessionTracker::default();
-        let mut status = ManagementStatus::empty(4);
-        status.active_host = Some(HostId(1));
-        assert_eq!(tracker.observe_status(status), None);
+        let mut status = ble_output(HostId(1));
+        assert_eq!(tracker.observe_output_status(status), None);
 
         assert!(
             tracker
@@ -701,9 +691,9 @@ mod tests {
                 .unwrap()
         );
         assert!(tracker.refresh_pending());
-        status.active_host = Some(HostId(2));
+        status = ble_output(HostId(2));
         assert_eq!(
-            tracker.observe_status(status),
+            tracker.observe_output_status(status),
             Some(ActiveTargetChange {
                 previous: ManagementOutputTarget::Ble(HostId(1)),
                 current: ManagementOutputTarget::Ble(HostId(2)),
@@ -720,9 +710,9 @@ mod tests {
                 .accept_event(&ManagementEvent::StatusChanged { sequence: 0 }.encode())
                 .unwrap()
         );
-        status.active_host = Some(HostId(3));
+        status = ble_output(HostId(3));
         assert_eq!(
-            tracker.observe_status(status),
+            tracker.observe_output_status(status),
             Some(ActiveTargetChange {
                 previous: ManagementOutputTarget::Ble(HostId(2)),
                 current: ManagementOutputTarget::Ble(HostId(3)),
@@ -733,32 +723,40 @@ mod tests {
     #[test]
     fn reconnect_uses_a_new_silent_baseline() {
         let mut tracker = ClientSessionTracker::default();
-        let mut status = ManagementStatus::empty(4);
-        status.active_host = Some(HostId(1));
-        tracker.observe_status(status);
+        let mut status = ble_output(HostId(1));
+        tracker.observe_output_status(status);
         tracker.disconnected();
-        status.active_host = Some(HostId(2));
-        assert_eq!(tracker.observe_status(status), None);
+        status = ble_output(HostId(2));
+        assert_eq!(tracker.observe_output_status(status), None);
     }
 
-    #[test]
-    fn dual_s3_tracker_distinguishes_wired_from_ble_destinations() {
-        let mut tracker = ClientSessionTracker::default();
-        let mut status = hidshift::ManagementOutputTargetStatus {
-            selected: hidshift::ManagementOutputTarget::Ble(HostId(1)),
-            active: Some(hidshift::ManagementOutputTarget::Ble(HostId(1))),
+    fn ble_output(host: HostId) -> ManagementOutputTargetStatus {
+        let target = ManagementOutputTarget::Ble(host);
+        ManagementOutputTargetStatus {
+            selected: target,
+            active: Some(target),
             availability: hidshift::OutputTargetAvailability::Ready,
             wired_ready: true,
-            ready_ble_mask: 1,
+            ready_ble_mask: 1 << (host.0 - 1),
             effective_presentation: hidshift::ManagementUsbPresentationKind::Fallback,
             mirror_configured: false,
             operation_id: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn tracker_distinguishes_wired_from_ble_destinations() {
+        let mut tracker = ClientSessionTracker::default();
+        let mut status = ble_output(HostId(1));
         assert_eq!(tracker.observe_output_status(status), None);
         status.selected = hidshift::ManagementOutputTarget::Wired;
         status.active = None;
+        status.availability = hidshift::OutputTargetAvailability::ConnectedNotReady;
+        status.wired_ready = false;
         assert_eq!(tracker.observe_output_status(status), None);
         status.active = Some(hidshift::ManagementOutputTarget::Wired);
+        status.availability = hidshift::OutputTargetAvailability::Ready;
+        status.wired_ready = true;
         assert_eq!(
             tracker.observe_output_status(status),
             Some(ActiveTargetChange {
@@ -771,9 +769,8 @@ mod tests {
     #[test]
     fn a_temporarily_inactive_route_does_not_notify_when_the_same_target_returns() {
         let mut tracker = ClientSessionTracker::default();
-        let mut status = ManagementStatus::empty(4);
-        status.active_host = Some(HostId(1));
-        assert_eq!(tracker.observe_status(status), None);
+        let mut status = ble_output(HostId(1));
+        assert_eq!(tracker.observe_output_status(status), None);
 
         for sequence in 1..=3 {
             assert!(
@@ -781,10 +778,10 @@ mod tests {
                     .accept_event(&ManagementEvent::StatusChanged { sequence }.encode())
                     .unwrap()
             );
-            status.active_host = None;
-            assert_eq!(tracker.observe_status(status), None);
-            status.active_host = Some(HostId(1));
-            assert_eq!(tracker.observe_status(status), None);
+            status.active = None;
+            assert_eq!(tracker.observe_output_status(status), None);
+            status = ble_output(HostId(1));
+            assert_eq!(tracker.observe_output_status(status), None);
         }
     }
 }

@@ -295,10 +295,6 @@ pub(super) fn setting_copy(
             "Reconnect automatically",
             "Accept connections from registered destinations at startup.",
         ),
-        SwitchReleaseDelayMs => (
-            "Key release delay",
-            "Wait for key releases before switching destinations.",
-        ),
         ButtonShortAction => (
             "Short press",
             "Choose what the device button does on a short press.",

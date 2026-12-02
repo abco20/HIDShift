@@ -630,22 +630,24 @@ fn management_can_pair_select_and_forget_a_host() {
 
     runtime
         .handle_input::<12, 12, 2>(
-            management_request(ManagementCommand::SelectHost(HostId(3)), 2),
+            management_request(
+                ManagementCommand::SelectOutputTarget(ManagementOutputTarget::Ble(HostId(3))),
+                2,
+            ),
             &mut commands,
         )
         .unwrap();
-    assert_eq!(management_status(&commands).active_host, None);
+    let response = management_response(&commands);
+    assert_eq!(response.result, ManagementResult::Ok);
+    let ManagementResponsePayload::OutputTargetStatus(output) = response.payload else {
+        panic!()
+    };
+    assert_eq!(output.selected, ManagementOutputTarget::Ble(HostId(3)));
+    assert_eq!(output.active, None);
     assert_eq!(
-        runtime.pending_target_switch,
-        Some(PendingTargetSwitch {
-            target: HostId(3),
-            deadline_ms: 1_020,
-        })
+        output.availability,
+        OutputTargetAvailability::ConnectedNotReady
     );
-
-    runtime
-        .handle_input::<12, 12, 2>(RuntimeInput::Tick { now_ms: 1_100 }, &mut commands)
-        .unwrap();
     assert_eq!(
         runtime.bridge.state().hosts.active_target(),
         Some(HostId(3))
@@ -1842,7 +1844,10 @@ fn management_rejects_invalid_or_destructive_slot_requests() {
 
     runtime
         .handle_input::<12, 12, 2>(
-            management_request(ManagementCommand::SelectHost(HostId(0)), 1),
+            management_request(
+                ManagementCommand::SelectOutputTarget(ManagementOutputTarget::Ble(HostId(0))),
+                1,
+            ),
             &mut commands,
         )
         .unwrap();
@@ -2151,7 +2156,9 @@ fn host_led_change_fans_out_to_all_registered_usb_interfaces() {
 
     runtime
         .handle_event::<16, 16>(
-            BridgeEvent::SwitchTarget { target: HostId(1) },
+            BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
+            },
             &mut commands,
         )
         .unwrap();
@@ -2209,7 +2216,9 @@ fn target_switch_persists_snapshot_with_incremented_generation() {
 
     runtime
         .handle_event::<8, 8>(
-            BridgeEvent::SwitchTarget { target: HostId(2) },
+            BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(2)),
+            },
             &mut commands,
         )
         .unwrap();
@@ -2223,7 +2232,7 @@ fn target_switch_persists_snapshot_with_incremented_generation() {
         matches!(
             command,
             RuntimeCommand::PersistStorage {
-                priority: StoragePersistPriority::Lazy
+                priority: StoragePersistPriority::Normal
             }
         )
     }));
@@ -2415,7 +2424,9 @@ fn runtime_input_handles_plain_bridge_control_event() {
 
     runtime
         .handle_input::<8, 8, 2>(
-            RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget { target: HostId(2) }),
+            RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(2)),
+            }),
             &mut commands,
         )
         .unwrap();
@@ -3068,7 +3079,9 @@ fn keyboard_mapping_combines_physical_layout_with_active_destination() {
             report: ReportKind::Keyboard,
             enabled: true,
         },
-        BridgeEvent::SwitchTarget { target: HostId(1) },
+        BridgeEvent::SelectOutputTarget {
+            target: crate::OutputTarget::Ble(HostId(1)),
+        },
     ] {
         runtime
             .handle_event::<16, 16>(event, &mut commands)
@@ -3126,7 +3139,9 @@ fn destination_setting_is_persisted_and_releases_current_input() {
             report: ReportKind::Keyboard,
             enabled: true,
         },
-        BridgeEvent::SwitchTarget { target: HostId(1) },
+        BridgeEvent::SelectOutputTarget {
+            target: crate::OutputTarget::Ble(HostId(1)),
+        },
     ] {
         runtime
             .handle_event::<16, 16>(event, &mut commands)
@@ -3238,7 +3253,9 @@ fn destination_remap_releases_multiple_keyboards_in_one_report() {
             report: ReportKind::Keyboard,
             enabled: true,
         },
-        BridgeEvent::SwitchTarget { target: HostId(1) },
+        BridgeEvent::SelectOutputTarget {
+            target: crate::OutputTarget::Ble(HostId(1)),
+        },
     ] {
         runtime.handle_event::<8, 8>(event, &mut setup).unwrap();
     }
@@ -3331,7 +3348,9 @@ fn destination_platform_metadata_does_not_interrupt_current_input() {
             report: ReportKind::Keyboard,
             enabled: true,
         },
-        BridgeEvent::SwitchTarget { target: HostId(1) },
+        BridgeEvent::SelectOutputTarget {
+            target: crate::OutputTarget::Ble(HostId(1)),
+        },
     ] {
         runtime
             .handle_event::<16, 16>(event, &mut commands)
@@ -3399,7 +3418,9 @@ fn keyboard_shortcut_releases_old_target_and_never_forwards_trigger_chord() {
     }
     runtime
         .handle_event::<16, 16>(
-            BridgeEvent::SwitchTarget { target: HostId(1) },
+            BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
+            },
             &mut commands,
         )
         .unwrap();
@@ -3480,7 +3501,9 @@ fn input_setting_change_releases_held_state_and_resets_the_device() {
             report: ReportKind::Keyboard,
             enabled: true,
         },
-        BridgeEvent::SwitchTarget { target: HostId(1) },
+        BridgeEvent::SelectOutputTarget {
+            target: crate::OutputTarget::Ble(HostId(1)),
+        },
     ] {
         runtime
             .handle_event::<16, 16>(event, &mut commands)
@@ -3585,7 +3608,9 @@ fn runtime_owns_pairing_timeout_from_button_intent() {
 
     runtime
         .handle_input::<8, 8, 2>(
-            RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget { target: HostId(2) }),
+            RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(2)),
+            }),
             &mut commands,
         )
         .unwrap();
@@ -3726,7 +3751,9 @@ fn default_runtime_capacities_cover_worst_case_target_switch_commands() {
 
     runtime
         .handle_default_input(
-            RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget { target: HostId(1) }),
+            RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
+            }),
             &mut commands,
         )
         .unwrap();
@@ -3780,7 +3807,9 @@ fn default_runtime_capacities_cover_worst_case_target_switch_commands() {
 
     runtime
         .handle_default_input(
-            RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget { target: HostId(2) }),
+            RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(2)),
+            }),
             &mut commands,
         )
         .unwrap();
@@ -3827,7 +3856,7 @@ fn default_runtime_capacities_cover_worst_case_target_switch_commands() {
     assert!(matches!(
         commands[13],
         RuntimeCommand::PersistStorage {
-            priority: StoragePersistPriority::Lazy,
+            priority: StoragePersistPriority::Normal,
             ..
         }
     ));
@@ -3845,7 +3874,9 @@ fn default_runtime_capacities_cover_worst_case_target_switch_commands() {
 
     runtime
         .handle_default_input(
-            RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget { target: HostId(1) }),
+            RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
+            }),
             &mut commands,
         )
         .unwrap();
@@ -4037,7 +4068,9 @@ fn ready_runtime() -> BridgeRuntime<2, 1> {
     let mut commands = heapless::Vec::<RuntimeCommand, 8>::new();
     runtime
         .handle_event::<8, 8>(
-            BridgeEvent::SwitchTarget { target: HostId(1) },
+            BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
+            },
             &mut commands,
         )
         .unwrap();

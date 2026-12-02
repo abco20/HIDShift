@@ -1,8 +1,4 @@
-//! Synchronous adapter driver for host integrations and deterministic tests.
-//!
-//! Firmware transports that must await critical channel capacity consume the
-//! same [`RuntimeCommandQueues`] through their async scheduler instead of
-//! implementing this non-blocking sink.
+//! Synchronous test harness for runtime outbox dispatch and batch reservation.
 
 use super::DeviceTaskCommand;
 use super::message::RuntimeInputMessage;
@@ -338,9 +334,11 @@ mod tests {
 
         let error = drive_runtime_message(
             &mut owner,
-            &RuntimeInputMessage::Control(ControlMessage::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(2),
-            })),
+            &RuntimeInputMessage::Control(ControlMessage::BridgeEvent(
+                BridgeEvent::SelectOutputTarget {
+                    target: crate::OutputTarget::Ble(HostId(2)),
+                },
+            )),
             &mut failing_sink,
         )
         .unwrap_err();
@@ -504,9 +502,11 @@ mod tests {
         let mut owner = TestOwner::new(0);
         let mut sink = RecordingSink::default();
         for message in [
-            RuntimeInputMessage::Control(ControlMessage::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(1),
-            })),
+            RuntimeInputMessage::Control(ControlMessage::BridgeEvent(
+                BridgeEvent::SelectOutputTarget {
+                    target: crate::OutputTarget::Ble(HostId(1)),
+                },
+            )),
             RuntimeInputMessage::Control(ControlMessage::BridgeEvent(BridgeEvent::HostConnected {
                 host_id: HostId(1),
             })),

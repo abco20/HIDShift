@@ -289,9 +289,9 @@ where
     let command = match parsed.command {
         CommandArgs::Destination { command } => match command {
             DestinationArgs::List => CliCommand::Destinations,
-            DestinationArgs::Select { id } => {
-                CliCommand::Request(ManagementCommand::SelectHost(HostId(id)))
-            }
+            DestinationArgs::Select { id } => CliCommand::Request(
+                ManagementCommand::SelectOutputTarget(ManagementOutputTarget::Ble(HostId(id))),
+            ),
             DestinationArgs::Add { id } => {
                 CliCommand::Request(ManagementCommand::StartPairing(HostId(id)))
             }
@@ -331,9 +331,9 @@ where
         CommandArgs::Devices => CliCommand::Devices,
         CommandArgs::Diagnostics => CliCommand::Diagnostics,
         CommandArgs::History => CliCommand::History,
-        CommandArgs::Select { slot } => {
-            CliCommand::Request(ManagementCommand::SelectHost(hidshift::HostId(slot)))
-        }
+        CommandArgs::Select { slot } => CliCommand::Request(ManagementCommand::SelectOutputTarget(
+            ManagementOutputTarget::Ble(HostId(slot)),
+        )),
         CommandArgs::Target { command } => match command {
             TargetArgs::Usb => CliCommand::Request(ManagementCommand::SelectOutputTarget(
                 ManagementOutputTarget::Wired,
@@ -415,7 +415,9 @@ mod tests {
             parse_arguments(["--hid", "select", "3"].map(str::to_owned)).unwrap(),
             Arguments {
                 transport: Transport::Hid,
-                command: CliCommand::Request(ManagementCommand::SelectHost(hidshift::HostId(3))),
+                command: CliCommand::Request(ManagementCommand::SelectOutputTarget(
+                    ManagementOutputTarget::Ble(HostId(3))
+                )),
                 json: false,
             }
         );
@@ -472,6 +474,14 @@ mod tests {
 
     #[test]
     fn parses_wired_and_ble_output_target_commands() {
+        assert_eq!(
+            parse_arguments(["destination", "select", "3"].map(str::to_owned))
+                .unwrap()
+                .command,
+            CliCommand::Request(ManagementCommand::SelectOutputTarget(
+                ManagementOutputTarget::Ble(HostId(3))
+            ))
+        );
         assert_eq!(
             parse_arguments(["--hid", "target", "usb"].map(str::to_owned))
                 .unwrap()

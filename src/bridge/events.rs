@@ -53,9 +53,6 @@ pub enum BridgeEvent {
     ClearHost {
         host_id: HostId,
     },
-    SwitchTarget {
-        target: HostId,
-    },
     SelectOutputTarget {
         target: OutputTarget,
     },

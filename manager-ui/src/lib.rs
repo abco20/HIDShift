@@ -122,22 +122,16 @@ impl DestinationView {
 /// destinations separate.
 pub fn ready_destinations(
     status: ManagementStatus,
-    output: Option<ManagementOutputTargetStatus>,
+    output: ManagementOutputTargetStatus,
     names: &[String; 4],
     local: Option<&LocalComputer>,
 ) -> Vec<DestinationView> {
-    let active = output
-        .and_then(|value| value.active)
-        .or_else(|| status.active_host.map(ManagementOutputTarget::Ble));
-    let selected = output
-        .map(|value| value.selected)
-        .or_else(|| status.active_host.map(ManagementOutputTarget::Ble));
-    let wired_ready = output.is_some_and(|value| value.wired_ready);
+    let active = output.active;
+    let selected = output.selected;
     let local_ble = local.and_then(|value| value.identity.ble_host);
-    let local_wired = local.is_some_and(|value| value.identity.wired && wired_ready)
-        && output.is_some_and(|value| {
-            value.effective_presentation == hidshift::ManagementUsbPresentationKind::Fallback
-        });
+    let local_wired = local.is_some_and(|value| value.identity.wired)
+        && output.wired_ready
+        && output.effective_presentation == hidshift::ManagementUsbPresentationKind::Fallback;
     let local_ble_ready = local_ble.is_some_and(|host| ble_ready(status, output, host));
     let mut destinations = Vec::new();
 
@@ -150,9 +144,8 @@ pub fn ready_destinations(
             _ => None,
         };
         let is_selected = match selected {
-            Some(ManagementOutputTarget::Wired) => local_wired,
-            Some(ManagementOutputTarget::Ble(host)) => Some(host) == local_ble,
-            None => false,
+            ManagementOutputTarget::Wired => local_wired,
+            ManagementOutputTarget::Ble(host) => Some(host) == local_ble,
         };
         destinations.push(DestinationView {
             id: DestinationId::ThisComputer,
@@ -167,7 +160,7 @@ pub fn ready_destinations(
         });
     }
 
-    if wired_ready && !local_wired {
+    if output.wired_ready && !local_wired {
         destinations.push(DestinationView {
             id: DestinationId::Wired,
             name: String::new(),
@@ -176,7 +169,7 @@ pub fn ready_destinations(
             ble_host: None,
             active_route: (active == Some(ManagementOutputTarget::Wired))
                 .then_some(DestinationRoute::Wired),
-            selected: selected == Some(ManagementOutputTarget::Wired),
+            selected: selected == ManagementOutputTarget::Wired,
         });
     }
 
@@ -197,7 +190,7 @@ pub fn ready_destinations(
             ble_host: Some(host),
             active_route: (active == Some(ManagementOutputTarget::Ble(host)))
                 .then_some(DestinationRoute::Ble(host)),
-            selected: selected == Some(ManagementOutputTarget::Ble(host)),
+            selected: selected == ManagementOutputTarget::Ble(host),
         });
     }
     destinations
@@ -208,13 +201,10 @@ pub fn ready_destinations(
 /// Home and the tray keep showing one row per computer.
 pub fn ready_routes(
     status: ManagementStatus,
-    output: Option<ManagementOutputTargetStatus>,
+    output: ManagementOutputTargetStatus,
     names: &[String; 4],
     local: Option<&LocalComputer>,
 ) -> Vec<ReadyRouteView> {
-    let selected = output
-        .map(|value| value.selected)
-        .or_else(|| status.active_host.map(ManagementOutputTarget::Ble));
     let mut routes = Vec::new();
 
     for destination in ready_destinations(status, output, names, local) {
@@ -225,7 +215,7 @@ pub fn ready_routes(
                 name: destination.name.clone(),
                 this_computer: destination.this_computer,
                 active: destination.active_route == Some(route),
-                selected: selected == Some(route.target()),
+                selected: output.selected == route.target(),
             });
         }
         if let Some(host) = destination.ble_host {
@@ -235,7 +225,7 @@ pub fn ready_routes(
                 name: destination.name,
                 this_computer: destination.this_computer,
                 active: destination.active_route == Some(route),
-                selected: selected == Some(route.target()),
+                selected: output.selected == route.target(),
             });
         }
     }
@@ -243,30 +233,15 @@ pub fn ready_routes(
     routes
 }
 
-pub const fn select_destination_command(
-    route: DestinationRoute,
-    dual_s3: bool,
-) -> ManagementCommand {
-    match (dual_s3, route) {
-        (false, DestinationRoute::Ble(host)) => ManagementCommand::SelectHost(host),
-        (_, route) => ManagementCommand::SelectOutputTarget(route.target()),
-    }
+pub const fn select_destination_command(route: DestinationRoute) -> ManagementCommand {
+    ManagementCommand::SelectOutputTarget(route.target())
 }
 
-fn ble_ready(
-    status: ManagementStatus,
-    output: Option<ManagementOutputTargetStatus>,
-    host: HostId,
-) -> bool {
+fn ble_ready(status: ManagementStatus, output: ManagementOutputTargetStatus, host: HostId) -> bool {
     let Some(index) = host.0.checked_sub(1).map(usize::from) else {
         return false;
     };
-    if index >= status.host_count.min(4) as usize {
-        return false;
-    }
-    output.map_or(status.hosts[index].connected, |value| {
-        value.ready_ble_mask & (1 << index) != 0
-    })
+    index < status.host_count.min(4) as usize && output.ready_ble_mask & (1 << index) != 0
 }
 
 pub fn shortcut_from_code(
@@ -596,7 +571,7 @@ mod tests {
         let local = local_computer(Some(HostId(1)), true);
         let destinations = ready_destinations(
             connected_status(),
-            Some(ready_output()),
+            ready_output(),
             &["Desk".into(), "Laptop".into(), "".into(), "".into()],
             Some(&local),
         );
@@ -620,7 +595,7 @@ mod tests {
         let local = local_computer(Some(HostId(1)), true);
         let routes = ready_routes(
             connected_status(),
-            Some(output),
+            output,
             &["Desk".into(), "Laptop".into(), "".into(), "".into()],
             Some(&local),
         );
@@ -642,7 +617,7 @@ mod tests {
     fn browser_and_unidentified_wired_output_remain_separate() {
         let destinations = ready_destinations(
             connected_status(),
-            Some(ready_output()),
+            ready_output(),
             &["Desk".into(), "Laptop".into(), "".into(), "".into()],
             None,
         );
@@ -659,7 +634,7 @@ mod tests {
         let local = local_computer(Some(HostId(1)), true);
         let destinations = ready_destinations(
             connected_status(),
-            Some(output),
+            output,
             &["Desk".into(), "Laptop".into(), "".into(), "".into()],
             Some(&local),
         );
@@ -679,7 +654,7 @@ mod tests {
         let local = local_computer(Some(HostId(1)), true);
         let destinations = ready_destinations(
             connected_status(),
-            Some(output),
+            output,
             &["Desk".into(), "Laptop".into(), "".into(), "".into()],
             Some(&local),
         );
@@ -690,32 +665,35 @@ mod tests {
     }
 
     #[test]
-    fn destination_commands_preserve_legacy_and_dual_s3_boundaries() {
+    fn wired_and_ble_routes_use_output_target_commands() {
         assert_eq!(
-            select_destination_command(DestinationRoute::Ble(HostId(2)), false),
-            ManagementCommand::SelectHost(HostId(2))
+            select_destination_command(DestinationRoute::Ble(HostId(2))),
+            ManagementCommand::SelectOutputTarget(ManagementOutputTarget::Ble(HostId(2)))
         );
         assert_eq!(
-            select_destination_command(DestinationRoute::Wired, true),
+            select_destination_command(DestinationRoute::Wired),
             ManagementCommand::SelectOutputTarget(ManagementOutputTarget::Wired)
         );
     }
 
     #[test]
-    fn single_s3_can_still_identify_this_computer() {
-        let status = connected_status();
-        let local = local_computer(Some(HostId(1)), false);
+    fn connecting_output_does_not_infer_an_active_route_from_host_status() {
+        let mut output = ready_output();
+        output.selected = ManagementOutputTarget::Wired;
+        output.active = None;
+        output.availability = OutputTargetAvailability::ConnectedNotReady;
+        output.wired_ready = false;
+        output.ready_ble_mask = 0b0010;
         let destinations = ready_destinations(
-            status,
-            None,
+            connected_status(),
+            output,
             &["Desk".into(), "Laptop".into(), "".into(), "".into()],
-            Some(&local),
+            None,
         );
 
-        assert_eq!(destinations[0].id, DestinationId::ThisComputer);
-        assert_eq!(
-            destinations[0].active_route,
-            Some(DestinationRoute::Ble(HostId(1)))
-        );
+        assert_eq!(destinations.len(), 1);
+        assert_eq!(destinations[0].id, DestinationId::Ble(HostId(2)));
+        assert_eq!(destinations[0].active_route, None);
+        assert!(!destinations[0].selected);
     }
 }

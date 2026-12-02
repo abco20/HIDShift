@@ -11,7 +11,6 @@ use send_wrapper::SendWrapper;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::browser_client::{BrowserClient, BrowserClientError};
-use crate::command_effect::{CommandEffect, immediate_command_effect};
 use crate::transport::{BrowserTransport, NativeCompanionSnapshot};
 
 mod refresh;
@@ -163,17 +162,13 @@ impl AppState {
             let result = async {
                 let response = state.client.request(connection, command, false).await?;
                 ensure_ok(response)?;
-                match immediate_command_effect(command, response.payload) {
-                    Some(CommandEffect::Status(status)) => state.update_status(status),
-                    Some(CommandEffect::OutputTarget(status)) => state.update_output(status),
-                    None => match response.payload {
-                        ManagementResponsePayload::Status(status) => state.update_status(status),
-                        ManagementResponsePayload::OutputTargetStatus(status) => {
-                            state.update_output(status)
-                        }
-                        ManagementResponsePayload::HostInfo(info) => state.update_host_info(info),
-                        _ => {}
-                    },
+                match response.payload {
+                    ManagementResponsePayload::Status(status) => state.update_status(status),
+                    ManagementResponsePayload::OutputTargetStatus(status) => {
+                        state.update_output(status)
+                    }
+                    ManagementResponsePayload::HostInfo(info) => state.update_host_info(info),
+                    _ => {}
                 }
                 match command {
                     ManagementCommand::ForgetHost(host) => {

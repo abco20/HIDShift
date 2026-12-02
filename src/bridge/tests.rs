@@ -20,7 +20,12 @@ fn keyboard_input_is_not_sent_until_active_host_is_ready() {
     let mut actions = heapless::Vec::<BridgeAction, 4>::new();
 
     bridge
-        .handle_event(BridgeEvent::SwitchTarget { target: HOST_A }, &mut actions)
+        .handle_event(
+            BridgeEvent::SelectOutputTarget {
+                target: OutputTarget::Ble(HOST_A),
+            },
+            &mut actions,
+        )
         .unwrap();
     actions.clear();
 
@@ -170,7 +175,12 @@ fn disconnect_fallback_skips_connected_host_that_is_not_report_ready() {
     let mut actions = heapless::Vec::<BridgeAction, 12>::new();
     make_ready(&mut bridge, HOST_A);
     bridge
-        .handle_event(BridgeEvent::SwitchTarget { target: HOST_A }, &mut actions)
+        .handle_event(
+            BridgeEvent::SelectOutputTarget {
+                target: OutputTarget::Ble(HOST_A),
+            },
+            &mut actions,
+        )
         .unwrap();
     bridge
         .handle_event(BridgeEvent::HostConnected { host_id: HOST_B }, &mut actions)
@@ -540,7 +550,12 @@ fn target_switch_releases_old_host_and_suppresses_held_keys_for_new_host() {
 
     make_ready(&mut bridge, HOST_B);
     bridge
-        .handle_event(BridgeEvent::SwitchTarget { target: HOST_B }, &mut actions)
+        .handle_event(
+            BridgeEvent::SelectOutputTarget {
+                target: OutputTarget::Ble(HOST_B),
+            },
+            &mut actions,
+        )
         .unwrap();
 
     assert_eq!(
@@ -661,7 +676,12 @@ fn target_switch_releases_mouse_and_suppresses_held_buttons_for_new_host() {
         &[ReportKind::Keyboard, ReportKind::Mouse],
     );
     bridge
-        .handle_event(BridgeEvent::SwitchTarget { target: HOST_B }, &mut actions)
+        .handle_event(
+            BridgeEvent::SelectOutputTarget {
+                target: OutputTarget::Ble(HOST_B),
+            },
+            &mut actions,
+        )
         .unwrap();
 
     assert!(actions.contains(&BridgeAction::Notify {
@@ -756,7 +776,12 @@ fn target_switch_releases_consumer_and_suppresses_held_usage_for_new_host() {
         &[ReportKind::Keyboard, ReportKind::Consumer],
     );
     bridge
-        .handle_event(BridgeEvent::SwitchTarget { target: HOST_B }, &mut actions)
+        .handle_event(
+            BridgeEvent::SelectOutputTarget {
+                target: OutputTarget::Ble(HOST_B),
+            },
+            &mut actions,
+        )
         .unwrap();
 
     assert!(actions.contains(&BridgeAction::Notify {
@@ -1104,7 +1129,12 @@ fn inactive_host_keyboard_led_write_is_stored_but_not_applied_until_target_switc
     assert!(actions.is_empty());
 
     bridge
-        .handle_event(BridgeEvent::SwitchTarget { target: HOST_B }, &mut actions)
+        .handle_event(
+            BridgeEvent::SelectOutputTarget {
+                target: OutputTarget::Ble(HOST_B),
+            },
+            &mut actions,
+        )
         .unwrap();
 
     assert!(
@@ -1136,7 +1166,12 @@ fn target_switch_applies_all_off_when_host_has_no_stored_led_state() {
     actions.clear();
 
     bridge
-        .handle_event(BridgeEvent::SwitchTarget { target: HOST_B }, &mut actions)
+        .handle_event(
+            BridgeEvent::SelectOutputTarget {
+                target: OutputTarget::Ble(HOST_B),
+            },
+            &mut actions,
+        )
         .unwrap();
 
     assert!(
@@ -1319,7 +1354,12 @@ fn target_switch_requests_last_active_persistence() {
     let mut actions = heapless::Vec::<BridgeAction, 8>::new();
 
     bridge
-        .handle_event(BridgeEvent::SwitchTarget { target: HOST_A }, &mut actions)
+        .handle_event(
+            BridgeEvent::SelectOutputTarget {
+                target: OutputTarget::Ble(HOST_A),
+            },
+            &mut actions,
+        )
         .unwrap();
 
     assert!(actions.as_slice().contains(&BridgeAction::PersistProfiles));
@@ -1542,7 +1582,12 @@ fn no_ready_target_keeps_button_and_consumer_state_but_drops_mouse_movement() {
     let mut actions = heapless::Vec::<BridgeAction, 8>::new();
 
     bridge
-        .handle_event(BridgeEvent::SwitchTarget { target: HOST_A }, &mut actions)
+        .handle_event(
+            BridgeEvent::SelectOutputTarget {
+                target: OutputTarget::Ble(HOST_A),
+            },
+            &mut actions,
+        )
         .unwrap();
     actions.clear();
 
@@ -1637,7 +1682,12 @@ fn ready_bridge_with(kinds: &[ReportKind]) -> Bridge<2> {
     make_ready_with(&mut bridge, HOST_A, kinds);
     let mut actions = heapless::Vec::<BridgeAction, 8>::new();
     bridge
-        .handle_event(BridgeEvent::SwitchTarget { target: HOST_A }, &mut actions)
+        .handle_event(
+            BridgeEvent::SelectOutputTarget {
+                target: OutputTarget::Ble(HOST_A),
+            },
+            &mut actions,
+        )
         .unwrap();
     bridge
 }

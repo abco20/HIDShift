@@ -16,7 +16,6 @@ use crate::settings::{SettingId, SettingTarget};
 use crate::storage::StorageHealth;
 
 const OP_GET_STATUS: u8 = 0x01;
-const OP_SELECT_HOST: u8 = 0x02;
 const OP_START_PAIRING: u8 = 0x03;
 const OP_FORGET_HOST: u8 = 0x04;
 const OP_GET_HOST_INFO: u8 = 0x05;
@@ -79,7 +78,6 @@ impl ManagementRequest {
         let payload = &bytes[4..4 + payload_len];
         let command = match (bytes[2], payload) {
             (OP_GET_STATUS, []) => ManagementCommand::GetStatus,
-            (OP_SELECT_HOST, [host]) => ManagementCommand::SelectHost(HostId(*host)),
             (OP_START_PAIRING, [host]) => ManagementCommand::StartPairing(HostId(*host)),
             (OP_FORGET_HOST, [host]) => ManagementCommand::ForgetHost(HostId(*host)),
             (OP_GET_HOST_INFO, [host]) => ManagementCommand::GetHostInfo(HostId(*host)),
@@ -149,7 +147,6 @@ impl ManagementRequest {
             }
             (
                 OP_GET_STATUS
-                | OP_SELECT_HOST
                 | OP_START_PAIRING
                 | OP_FORGET_HOST
                 | OP_GET_HOST_INFO
@@ -193,9 +190,6 @@ impl ManagementRequest {
         bytes[1] = self.request_id;
         match self.command {
             ManagementCommand::GetStatus => bytes[2] = OP_GET_STATUS,
-            ManagementCommand::SelectHost(host_id) => {
-                encode_host_command(&mut bytes, OP_SELECT_HOST, host_id)
-            }
             ManagementCommand::StartPairing(host_id) => {
                 encode_host_command(&mut bytes, OP_START_PAIRING, host_id)
             }

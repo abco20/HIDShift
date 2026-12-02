@@ -14,7 +14,7 @@ pub(crate) fn home_page(state: AppState, send: CommandSender) -> impl IntoView {
     let locale = state.locale.get();
     view! {
         {page_header(locale, "ホーム", "Home", "現在の送信先と接続中の機器を確認します。", "See the current route and connected devices.")}
-        {move || if state.connected.get() && state.status.get().is_none() {
+        {move || if state.connected.get() && (state.status.get().is_none() || state.output_status.get().is_none()) {
             if state.summary_failed.get() {
                 section_status(true, SectionState::Failed, locale).into_any()
             } else {
@@ -22,15 +22,16 @@ pub(crate) fn home_page(state: AppState, send: CommandSender) -> impl IntoView {
             }
         } else {
             let status = state.status.get();
+            let output = state.output_status.get();
             view! {
                 <section>
                     <div class="hero-route">
                         <span class="row-icon active"><RouteIcon/></span>
                         <div class="row-copy">
                             <small>{text(locale, "現在の送信先", "Current destination")}</small>
-                            <strong>{current_target(status, state.output_status.get(), &state.names.get(), state.native.get().as_ref(), locale)}</strong>
+                            <strong>{current_target(output, &state.names.get(), state.native.get().as_ref(), locale)}</strong>
                         </div>
-                        <div class="row-meta">{route_state(status, state.output_status.get(), locale)}</div>
+                        <div class="row-meta">{route_state(output, locale)}</div>
                     </div>
                 </section>
                 <section class="section">
@@ -59,17 +60,11 @@ pub(crate) fn home_page(state: AppState, send: CommandSender) -> impl IntoView {
 }
 
 fn home_destination_rows(state: AppState, send: CommandSender, locale: Locale) -> impl IntoView {
-    let Some(status) = state.status.get() else {
+    let Some((status, output)) = state.status.get().zip(state.output_status.get()) else {
         return view! { <div class="empty-row">{text(locale, "HIDShiftへ接続してください", "Connect to HIDShift")}</div> }.into_any();
     };
     let local = local_computer(&state);
-    let dual_s3 = state.output_status.get().is_some();
-    let destinations = ready_destinations(
-        status,
-        state.output_status.get(),
-        &state.names.get(),
-        local.as_ref(),
-    );
+    let destinations = ready_destinations(status, output, &state.names.get(), local.as_ref());
     if destinations.is_empty() {
         return view! { <div class="empty-row">{text(locale, "接続中の接続先はありません", "No connected destinations")}</div> }.into_any();
     }
@@ -77,7 +72,7 @@ fn home_destination_rows(state: AppState, send: CommandSender, locale: Locale) -
         .into_iter()
         .filter_map(|destination| {
             let route = destination.preferred_route()?;
-            let command = select_route_command(route, dual_s3);
+            let command = select_route_command(route);
             let title = if destination.this_computer {
                 this_computer_title(&destination.name, locale)
             } else if destination.wired {

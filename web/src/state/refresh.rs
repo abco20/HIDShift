@@ -1,6 +1,4 @@
-use hidshift::{
-    MANAGEMENT_CAPABILITY_DUAL_S3_WIRED, ManagementHostInfo, MirrorCandidateId, OutputTarget,
-};
+use hidshift::{ManagementHostInfo, MirrorCandidateId, OutputTarget};
 
 use super::*;
 
@@ -46,12 +44,13 @@ impl AppState {
         page: Page,
         mode: RefreshMode,
     ) -> Result<(), BrowserClientError> {
-        let previous_status = self.status.get_untracked();
         let previous_output = self.output_status.get_untracked();
         let summary = self.load_summary(connection, mode).await;
         if summary.is_err() && self.client.connection_id() == connection {
-            self.summary_failed
-                .set(self.status.with_untracked(Option::is_none));
+            self.summary_failed.set(
+                self.status.with_untracked(Option::is_none)
+                    || self.output_status.with_untracked(Option::is_none),
+            );
             self.schema_failed
                 .set(self.schema.with_untracked(Option::is_none));
             if self.page.get_untracked() == Page::Inputs
@@ -66,38 +65,24 @@ impl AppState {
             }
         }
         summary?;
-        if mode == RefreshMode::Event && previous_status.is_some() {
-            let active = |status: Option<ManagementStatus>,
-                          output: Option<ManagementOutputTargetStatus>| {
-                output.map_or_else(
-                    || {
-                        status
-                            .and_then(|value| value.active_host)
-                            .map(hidshift::ManagementOutputTarget::Ble)
-                    },
-                    |value| value.active,
-                )
-            };
-            if active(previous_status, previous_output)
-                != active(
-                    self.status.get_untracked(),
-                    self.output_status.get_untracked(),
-                )
-            {
-                let locale = self.locale.get_untracked();
-                let target = crate::app::current_target(
-                    self.status.get_untracked(),
-                    self.output_status.get_untracked(),
-                    &self.names.get_untracked(),
-                    self.native.get_untracked().as_ref(),
-                    locale,
-                );
-                self.is_error.set(false);
-                self.message.set(match locale {
-                    Locale::Ja => format!("入力先を「{target}」へ切り替えました"),
-                    Locale::En => format!("Input switched to {target}"),
-                });
-            }
+        let output = self.output_status.get_untracked();
+        if mode == RefreshMode::Event
+            && let Some(previous) = previous_output
+            && let Some(active) = output.and_then(|value| value.active)
+            && previous.active != Some(active)
+        {
+            let locale = self.locale.get_untracked();
+            let target = crate::app::current_target(
+                output,
+                &self.names.get_untracked(),
+                self.native.get_untracked().as_ref(),
+                locale,
+            );
+            self.is_error.set(false);
+            self.message.set(match locale {
+                Locale::Ja => format!("入力先を「{target}」へ切り替えました"),
+                Locale::En => format!("Input switched to {target}"),
+            });
         }
         if self.page.get_untracked() != page {
             return Ok(());
@@ -144,10 +129,7 @@ impl AppState {
             };
             self.update_status(status);
         }
-        let schema = self.load_schema(connection).await?;
-        if schema.capabilities & MANAGEMENT_CAPABILITY_DUAL_S3_WIRED != 0
-            && (mode != RefreshMode::Cached || self.output_status.get_untracked().is_none())
-        {
+        if mode != RefreshMode::Cached || self.output_status.get_untracked().is_none() {
             let payload = self
                 .read(connection, ManagementCommand::GetOutputTargetStatus, fresh)
                 .await?;
@@ -156,6 +138,7 @@ impl AppState {
             };
             self.update_output(output);
         }
+        self.load_schema(connection).await?;
         if let Some(status) = self.status.get_untracked() {
             for (index, slot) in status
                 .hosts
@@ -223,6 +206,7 @@ impl AppState {
         }) {
             self.mirror_stale.set(true);
         }
+        self.summary_failed.set(false);
         self.output_status.set(Some(output));
     }
 
@@ -393,31 +377,25 @@ impl AppState {
         fresh: bool,
     ) -> Result<(), BrowserClientError> {
         let mut candidates = Vec::new();
-        if self
-            .schema
-            .get_untracked()
-            .is_some_and(|schema| schema.capabilities & MANAGEMENT_CAPABILITY_DUAL_S3_WIRED != 0)
-        {
-            for index in 0..4 {
-                if self.page.get_untracked() != Page::Inputs {
-                    self.mirror_stale.set(true);
-                    return Ok(());
-                }
-                let response = self
-                    .client
-                    .request(
-                        connection,
-                        ManagementCommand::GetMirrorCandidate(MirrorCandidateId(index)),
-                        fresh,
-                    )
-                    .await?;
-                if response.result == ManagementResult::NotFound {
-                    continue;
-                }
-                ensure_ok(response)?;
-                if let ManagementResponsePayload::MirrorCandidate(candidate) = response.payload {
-                    candidates.push(candidate);
-                }
+        for index in 0..4 {
+            if self.page.get_untracked() != Page::Inputs {
+                self.mirror_stale.set(true);
+                return Ok(());
+            }
+            let response = self
+                .client
+                .request(
+                    connection,
+                    ManagementCommand::GetMirrorCandidate(MirrorCandidateId(index)),
+                    fresh,
+                )
+                .await?;
+            if response.result == ManagementResult::NotFound {
+                continue;
+            }
+            ensure_ok(response)?;
+            if let ManagementResponsePayload::MirrorCandidate(candidate) = response.payload {
+                candidates.push(candidate);
             }
         }
         if self

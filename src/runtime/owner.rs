@@ -30,6 +30,7 @@ pub type DefaultRuntimeOwner = RuntimeOwner<
 pub(super) struct PreparedRealtime {
     input: PreparedInput,
     target: Option<OutputTarget>,
+    #[cfg(test)]
     pub(super) demand: ControlDemand,
 }
 
@@ -126,7 +127,7 @@ impl<
     pub(super) fn control_demand(
         &self,
         input: &RuntimeInput<'_>,
-    ) -> Result<crate::bridge::ControlDemand, RuntimeOwnerError> {
+    ) -> Result<ControlDemand, RuntimeOwnerError> {
         let demand = self.runtime.control_demand::<ACTIONS, EVENTS>(input)?;
         if demand.total() > COMMANDS {
             return Err(RuntimeError::CommandCapacity.into());
@@ -171,6 +172,7 @@ impl<
         Ok(PreparedRealtime {
             input,
             target,
+            #[cfg(test)]
             demand,
         })
     }
@@ -362,8 +364,8 @@ mod tests {
         let mut owner = TestOwner::new(0);
 
         let queues = owner
-            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(1),
+            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
             }))
             .unwrap();
         assert_eq!(queues.storage.len(), 1);
@@ -371,7 +373,7 @@ mod tests {
         let (snapshot, priority) = owner.pending_storage_snapshot().unwrap().unwrap();
         assert_eq!(snapshot.generation, 1);
         assert_eq!(snapshot.last_active_host, Some(HostId(1)));
-        assert_eq!(priority, StoragePersistPriority::Lazy);
+        assert_eq!(priority, StoragePersistPriority::Normal);
 
         let queues = owner
             .process_input(RuntimeInput::BridgeEvent(BridgeEvent::HostConnected {
@@ -510,8 +512,8 @@ mod tests {
         let before = owner.clone();
 
         let err = owner
-            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(1),
+            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
             }))
             .unwrap_err();
 
@@ -527,9 +529,11 @@ mod tests {
         let mut action_limited = RuntimeOwner::<2, 1, 16, 0, 2, 16, 16, 16, 16>::new(0);
         let before = action_limited.clone();
         assert!(matches!(
-            action_limited.process_input(RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(1)
-            })),
+            action_limited.process_input(RuntimeInput::BridgeEvent(
+                BridgeEvent::SelectOutputTarget {
+                    target: crate::OutputTarget::Ble(HostId(1))
+                }
+            )),
             Err(RuntimeOwnerError::Runtime(RuntimeError::Bridge(
                 BridgeError::ActionCapacity
             )))
@@ -539,9 +543,11 @@ mod tests {
         let mut command_limited = RuntimeOwner::<2, 1, 0, 16, 2, 16, 16, 16, 16>::new(0);
         let before = command_limited.clone();
         assert_eq!(
-            command_limited.process_input(RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(1)
-            })),
+            command_limited.process_input(RuntimeInput::BridgeEvent(
+                BridgeEvent::SelectOutputTarget {
+                    target: crate::OutputTarget::Ble(HostId(1))
+                }
+            )),
             Err(RuntimeOwnerError::Runtime(RuntimeError::CommandCapacity))
         );
         assert_eq!(command_limited, before);
@@ -563,8 +569,8 @@ mod tests {
 
         let mut usb_limited = RuntimeOwner::<2, 1, 16, 16, 2, 16, 0, 16, 16>::new(0);
         usb_limited
-            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(1),
+            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
             }))
             .unwrap();
         let before = usb_limited.clone();
@@ -582,7 +588,9 @@ mod tests {
 
         let mut setup = RuntimeOwner::<2, 1, 16, 16, 2, 16, 16, 16, 16>::new(0);
         for event in [
-            BridgeEvent::SwitchTarget { target: HostId(1) },
+            BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
+            },
             BridgeEvent::HostConnected { host_id: HostId(1) },
             BridgeEvent::HostSecurityChanged {
                 host_id: HostId(1),
@@ -728,8 +736,8 @@ mod tests {
     fn ready_owner() -> TestOwner {
         let mut owner = TestOwner::new(0);
         owner
-            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(1),
+            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
             }))
             .unwrap();
         owner

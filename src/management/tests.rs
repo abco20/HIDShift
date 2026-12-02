@@ -28,11 +28,27 @@ fn protocol_stays_at_initial_version_during_early_development() {
 }
 
 #[test]
+fn retired_host_selection_and_release_delay_setting_are_rejected() {
+    let mut request = ManagementRequest {
+        request_id: 1,
+        command: ManagementCommand::GetStatus,
+    }
+    .encode();
+    request[2..5].copy_from_slice(&[0x02, 1, 2]);
+    assert_eq!(
+        ManagementRequest::decode(&request),
+        Err(ManagementProtocolError::UnknownCommand)
+    );
+    assert_eq!(SettingId::from_u16(4), None);
+}
+
+#[test]
 fn every_request_round_trips_in_one_att_packet() {
     let name = ManagementHostName::from_ascii("Work laptop").unwrap();
     for command in [
         ManagementCommand::GetStatus,
-        ManagementCommand::SelectHost(HostId(2)),
+        ManagementCommand::SelectOutputTarget(ManagementOutputTarget::Ble(HostId(2))),
+        ManagementCommand::SelectOutputTarget(ManagementOutputTarget::Wired),
         ManagementCommand::StartPairing(HostId(3)),
         ManagementCommand::ForgetHost(HostId(4)),
         ManagementCommand::GetHostInfo(HostId(1)),
@@ -356,7 +372,7 @@ fn extended_payloads_round_trip_in_default_att_packet() {
             firmware_major: 0,
             firmware_minor: 1,
             firmware_patch: 0,
-            capabilities: MANAGEMENT_CAPABILITY_DUAL_S3_WIRED,
+            capabilities: MANAGEMENT_CAPABILITY_COMPANION_EVENTS,
         }),
         ManagementResponsePayload::Setting(ManagementSetting {
             id: SettingId::AutoReconnect,

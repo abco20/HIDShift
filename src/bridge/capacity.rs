@@ -153,9 +153,6 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
                     demand.status = 1;
                 }
             }
-            BridgeEvent::SwitchTarget { target } => {
-                demand = self.transition_demand(OutputTarget::Ble(target), true, led_sinks)?;
-            }
             BridgeEvent::SelectOutputTarget { target } => {
                 demand = self.transition_demand(target, true, led_sinks)?;
             }

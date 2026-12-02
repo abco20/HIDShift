@@ -92,7 +92,6 @@ pub struct CompanionActor {
     queued: VecDeque<QueuedRequest>,
     cache: ManagementCache,
     host_names: [Option<String>; 4],
-    dual_s3: bool,
     computer_target_links: bool,
     reconnect_deadline: Option<tokio::time::Instant>,
     reconnect_backoff: ReconnectBackoff,
@@ -171,7 +170,6 @@ impl CompanionActor {
             queued: VecDeque::new(),
             cache: ManagementCache::default(),
             host_names: core::array::from_fn(|_| None),
-            dual_s3: false,
             computer_target_links: false,
             reconnect_deadline: None,
             reconnect_backoff: ReconnectBackoff::new(),
@@ -364,7 +362,6 @@ impl CompanionActor {
         self.wired_host_link.reset();
         self.computer_metadata_registration.reset();
         self.computer_target_links = false;
-        self.dual_s3 = false;
         self.cache = ManagementCache::default();
         self.status = None;
         self.output_status = None;
@@ -375,8 +372,7 @@ impl CompanionActor {
         self.host_name_write_attempted = None;
         self.push_internal(ManagementCommand::GetClientSession);
         self.push_internal(ManagementCommand::GetSchema);
-        self.push_internal(ManagementCommand::GetStatus);
-        self.start_next().await;
+        self.queue_summary().await;
     }
 
     fn usb_connected(&self) -> bool {
@@ -452,7 +448,7 @@ impl CompanionActor {
         if matches!(self.connection, Some(Connection::Bluetooth(_))) && self.usb_probe.is_none() {
             self.usb_probe = Some(tokio::task::spawn_blocking(NativeHid::connect));
         }
-        if self.dual_s3 && self.wired_probe.is_none() {
+        if self.wired_probe.is_none() {
             self.wired_probe = Some(tokio::task::spawn_blocking(standard_wired_present));
         }
         if self.usb_connected()
@@ -520,12 +516,7 @@ impl CompanionActor {
     }
 
     fn observe_requested_selection(&mut self, command: ManagementCommand) {
-        let target = match command {
-            ManagementCommand::SelectHost(host) => Some(ManagementOutputTarget::Ble(host)),
-            ManagementCommand::SelectOutputTarget(target) => Some(target),
-            _ => None,
-        };
-        let Some(target) = target else {
+        let ManagementCommand::SelectOutputTarget(target) = command else {
             return;
         };
         let belongs_here =
@@ -544,13 +535,11 @@ impl CompanionActor {
             self.local_ble_host.map(DestinationRoute::Ble)
         };
         let Some(route) = route else { return };
-        self.queue_internal(select_destination_command(route, self.dual_s3))
-            .await;
+        self.queue_internal(select_destination_command(route)).await;
     }
 
     async fn select_destination(&mut self, route: DestinationRoute) {
-        self.queue_internal(select_destination_command(route, self.dual_s3))
-            .await;
+        self.queue_internal(select_destination_command(route)).await;
     }
 
     fn maybe_write_local_host_name(&mut self) {
@@ -628,7 +617,7 @@ impl CompanionActor {
         let Some(switch) = self.route_policy.reconcile(output, local) else {
             return;
         };
-        let command = select_destination_command(switch.route, self.dual_s3);
+        let command = select_destination_command(switch.route);
         self.push_internal_request(command, Some(switch));
     }
 

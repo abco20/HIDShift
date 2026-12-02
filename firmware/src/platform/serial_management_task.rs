@@ -124,7 +124,9 @@ mod tests {
         assert!(REQUEST_LINE_LEN <= 64);
         let request = ManagementRequest {
             request_id: 0x2a,
-            command: ManagementCommand::SelectHost(HostId(3)),
+            command: ManagementCommand::SelectOutputTarget(hidshift::ManagementOutputTarget::Ble(
+                HostId(3),
+            )),
         };
         assert_eq!(decode_request_line(&request_line(request)), Some(request));
     }
@@ -145,7 +147,7 @@ mod tests {
     fn uart_line_accepts_uppercase_hex_and_all_commands() {
         for command in [
             ManagementCommand::GetStatus,
-            ManagementCommand::SelectHost(HostId(1)),
+            ManagementCommand::SelectOutputTarget(hidshift::ManagementOutputTarget::Ble(HostId(1))),
             ManagementCommand::StartPairing(HostId(2)),
             ManagementCommand::ForgetHost(HostId(4)),
             ManagementCommand::GetHostInfo(HostId(3)),

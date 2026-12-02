@@ -8,14 +8,6 @@ use crate::reports::{
 };
 
 impl<const HOSTS: usize> Bridge<HOSTS> {
-    pub(super) fn switch_target<const ACTIONS: usize>(
-        &mut self,
-        target: HostId,
-        out: &mut heapless::Vec<BridgeAction, ACTIONS>,
-    ) -> Result<(), BridgeError> {
-        self.select_output_target(OutputTarget::Ble(target), out)
-    }
-
     pub(super) fn select_output_target<const ACTIONS: usize>(
         &mut self,
         target: OutputTarget,

@@ -94,14 +94,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 }
             }
             RuntimeInput::Tick { now_ms } => {
-                if let Some(pending) = self
-                    .pending_target_switch
-                    .filter(|pending| *now_ms >= pending.deadline_ms)
-                {
-                    demand.append(event(&BridgeEvent::SwitchTarget {
-                        target: pending.target,
-                    })?);
-                }
                 if let Some(pairing) = self
                     .pairing_mode
                     .filter(|pairing| *now_ms >= pairing.deadline_ms)
@@ -301,13 +293,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         let hosts = &self.bridge.state().hosts;
         let selected = self.bridge.state().output_target.selected;
         let event = match command {
-            ManagementCommand::SelectHost(host)
-                if valid_management_host::<HOSTS>(host)
-                    && hosts.host(host).is_some()
-                    && self.global_settings.switch_release_delay_ms == 0 =>
-            {
-                Some(BridgeEvent::SwitchTarget { target: host })
-            }
             ManagementCommand::SelectOutputTarget(target) => {
                 let target = target.to_output_target();
                 (target.validate().is_ok() && !matches!(target, OutputTarget::Ble(host) if !valid_management_host::<HOSTS>(host)))
@@ -576,7 +561,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     commands.clear();
                     return Ok(());
                 };
-                self.pending_target_switch = None;
                 self.handle_bridge_event::<COMMANDS, ACTIONS>(
                     BridgeEvent::SelectOutputTarget { target },
                     commands,
@@ -618,17 +602,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
         commands.clear();
-        if let Some(pending) = self.pending_target_switch
-            && now_ms >= pending.deadline_ms
-        {
-            self.pending_target_switch = None;
-            self.handle_bridge_event_append::<COMMANDS, ACTIONS>(
-                BridgeEvent::SwitchTarget {
-                    target: pending.target,
-                },
-                commands,
-            )?;
-        }
         if let Some(pairing_mode) = self.pairing_mode
             && now_ms >= pairing_mode.deadline_ms
         {
@@ -640,27 +613,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 commands,
             )?;
         }
-        Ok(())
-    }
-
-    pub(super) fn request_target_switch_append<const COMMANDS: usize, const ACTIONS: usize>(
-        &mut self,
-        target: HostId,
-        now_ms: u64,
-        commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
-    ) -> Result<(), RuntimeError> {
-        let delay_ms = self.global_settings.switch_release_delay_ms as u64;
-        if delay_ms == 0 {
-            self.pending_target_switch = None;
-            return self.handle_bridge_event_append::<COMMANDS, ACTIONS>(
-                BridgeEvent::SwitchTarget { target },
-                commands,
-            );
-        }
-        self.pending_target_switch = Some(PendingTargetSwitch {
-            target,
-            deadline_ms: now_ms.saturating_add(delay_ms),
-        });
         Ok(())
     }
 }

@@ -21,10 +21,10 @@ pub fn update(app: &tauri::AppHandle, state: TraySnapshot<'_>) {
         .unwrap_or_else(|| "HIDShiftを検索中".into());
     append_item(app, &menu, "connection-status", status_text, false);
 
-    if let Some(status) = state.status {
+    if let Some((status, output)) = state.status.zip(state.output) {
         let names =
             core::array::from_fn(|index| state.host_names[index].clone().unwrap_or_default());
-        for destination in ready_destinations(status, state.output, &names, Some(state.computer)) {
+        for destination in ready_destinations(status, output, &names, Some(state.computer)) {
             let (id, route) = match destination.id {
                 DestinationId::ThisComputer => {
                     ("target-this-computer".into(), destination.preferred_route())

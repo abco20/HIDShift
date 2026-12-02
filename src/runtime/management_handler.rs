@@ -68,18 +68,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         } else {
             match command {
                 ManagementCommand::GetStatus => ManagementResult::Ok,
-                ManagementCommand::SelectHost(host_id) => {
-                    if !valid_management_host::<HOSTS>(host_id) {
-                        ManagementResult::InvalidHost
-                    } else if self.bridge.state().hosts.host(host_id).is_none() {
-                        ManagementResult::HostNotFound
-                    } else {
-                        self.request_target_switch_append::<COMMANDS, ACTIONS>(
-                            host_id, now_ms, commands,
-                        )?;
-                        ManagementResult::Ok
-                    }
-                }
                 ManagementCommand::StartPairing(host_id) => {
                     if !valid_management_host::<HOSTS>(host_id) {
                         ManagementResult::InvalidHost
@@ -239,7 +227,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     {
                         ManagementResult::InvalidHost
                     } else {
-                        self.pending_target_switch = None;
                         self.handle_bridge_event_append::<COMMANDS, ACTIONS>(
                             BridgeEvent::SelectOutputTarget {
                                 target: output_target,
@@ -369,7 +356,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 firmware_minor: crate::FIRMWARE_VERSION_MINOR,
                 firmware_patch: crate::FIRMWARE_VERSION_PATCH,
                 capabilities: crate::management::MANAGEMENT_CAPABILITY_COMPANION_EVENTS
-                    | crate::management::MANAGEMENT_CAPABILITY_DUAL_S3_WIRED
                     | crate::management::MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS,
             }),
             ManagementCommand::GetClientSession => ManagementResponsePayload::ClientSession(
@@ -588,9 +574,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             (SettingId::AutoReconnect, SettingTarget::Global) => {
                 self.global_settings.auto_reconnect as i32
             }
-            (SettingId::SwitchReleaseDelayMs, SettingTarget::Global) => {
-                self.global_settings.switch_release_delay_ms as i32
-            }
             (SettingId::ButtonShortAction, SettingTarget::Global) => {
                 self.global_settings.button_short_action as i32
             }
@@ -645,9 +628,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             }
             (SettingId::AutoReconnect, SettingTarget::Global) => {
                 self.global_settings.auto_reconnect = value != 0
-            }
-            (SettingId::SwitchReleaseDelayMs, SettingTarget::Global) => {
-                self.global_settings.switch_release_delay_ms = value as u16
             }
             (SettingId::ButtonShortAction, SettingTarget::Global) => {
                 self.global_settings.button_short_action = value as u8
@@ -827,8 +807,7 @@ pub(super) const fn valid_management_host<const HOSTS: usize>(host_id: HostId) -
 pub(super) const fn management_command_requires_storage(command: &ManagementCommand) -> bool {
     matches!(
         command,
-        ManagementCommand::SelectHost(_)
-            | ManagementCommand::StartPairing(_)
+        ManagementCommand::StartPairing(_)
             | ManagementCommand::ForgetHost(_)
             | ManagementCommand::SetHostName { .. }
             | ManagementCommand::SetSetting { .. }

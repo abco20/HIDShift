@@ -16,7 +16,6 @@ pub struct ManagementRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManagementCommand {
     GetStatus,
-    SelectHost(HostId),
     StartPairing(HostId),
     ForgetHost(HostId),
     GetHostInfo(HostId),

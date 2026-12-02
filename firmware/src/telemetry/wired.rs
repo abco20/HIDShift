@@ -137,7 +137,7 @@ static COMPLETED: Mutex<RefCell<Completed>> = Mutex::new(RefCell::new(Completed 
     valid: [0; SAMPLE_WORDS],
 }));
 
-pub fn begin(sequence: u32, count: u16) {
+fn begin(sequence: u32, count: u16) {
     critical_section::with(|cs| {
         let mut batch = COMPLETED.borrow_ref_mut(cs);
         if count <= WIRED_LATENCY_REPORTS_MAX {

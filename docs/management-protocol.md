@@ -48,9 +48,9 @@ showing a route-change notification. The same event is emitted as an HID input
 report, so a USB-connected Companion does not poll for normal changes. Initial
 synchronization and reconnection establish a silent baseline.
 
-When schema capability bit 0 (`dual_s3_wired`) is set, clients may also use
-`SELECT_OUTPUT_TARGET`, `GET_OUTPUT_TARGET_STATUS`, `GET_MIRROR_CANDIDATE`,
-`SET_MIRROR_TARGET`, `CLEAR_MIRROR_TARGET`, and `FORCE_FALLBACK`.
+Clients select Wired USB and BLE destinations with `SELECT_OUTPUT_TARGET`
+and read their state with `GET_OUTPUT_TARGET_STATUS`. Mirror configuration uses
+`GET_MIRROR_CANDIDATE`, `SET_MIRROR_TARGET`, and `CLEAR_MIRROR_TARGET`.
 
 Output and Mirror selections are independent persisted values. Selecting BLE
 keeps the Mirror target but presents neutral Fallback USB. No command performs

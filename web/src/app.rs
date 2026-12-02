@@ -1,9 +1,6 @@
 use std::rc::Rc;
 
-use hidshift::{
-    HostId, ManagementCommand, ManagementOutputTarget, ManagementOutputTargetStatus,
-    ManagementStatus,
-};
+use hidshift::{HostId, ManagementCommand, ManagementOutputTarget, ManagementOutputTargetStatus};
 use hidshift_manager_ui::LocalComputer;
 use leptos::prelude::*;
 use send_wrapper::SendWrapper;
@@ -93,7 +90,7 @@ pub fn App() -> impl IntoView {
                             } else {
                                 text(state.locale.get(), "未接続", "Not connected").into()
                             }}</strong>
-                            <small>{move || current_target(state.status.get(), state.output_status.get(), &state.names.get(), state.native.get().as_ref(), state.locale.get())}</small>
+                            <small>{move || current_target(state.output_status.get(), &state.names.get(), state.native.get().as_ref(), state.locale.get())}</small>
                         </span>
                     </div>
                     <div class="top-actions">
@@ -257,7 +254,6 @@ pub(crate) fn this_computer_title(name: &str, locale: Locale) -> String {
 }
 
 pub(crate) fn current_target(
-    status: Option<ManagementStatus>,
     output: Option<ManagementOutputTargetStatus>,
     names: &[String; 4],
     native: Option<&crate::transport::NativeCompanionSnapshot>,
@@ -277,16 +273,7 @@ pub(crate) fn current_target(
         }
         Some(ManagementOutputTarget::Ble(host)) => host_name(host, names, locale),
         None if output.is_some() => text(locale, "準備待ち", "Waiting").into(),
-        None => status
-            .and_then(|status| status.active_host)
-            .map(|host| {
-                if native.and_then(|value| value.computer.identity.ble_host) == Some(host) {
-                    this_computer_name(native.expect("guarded"), locale)
-                } else {
-                    host_name(host, names, locale)
-                }
-            })
-            .unwrap_or_else(|| text(locale, "送信先なし", "No destination").into()),
+        None => text(locale, "送信先なし", "No destination").into(),
     }
 }
 
@@ -302,13 +289,10 @@ pub(crate) fn this_computer_name(
 }
 
 pub(crate) fn route_state(
-    status: Option<ManagementStatus>,
     output: Option<ManagementOutputTargetStatus>,
     locale: Locale,
 ) -> &'static str {
-    if output.is_some_and(|output| output.active.is_some())
-        || output.is_none() && status.and_then(|status| status.active_host).is_some()
-    {
+    if output.is_some_and(|output| output.active.is_some()) {
         text(locale, "送信可能", "Ready")
     } else {
         text(locale, "接続待ち", "Waiting")

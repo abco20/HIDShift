@@ -1,9 +1,8 @@
 use std::error::Error;
 
 use hidshift::{
-    HostId, MANAGEMENT_CAPABILITY_DUAL_S3_WIRED, ManagementCommand, ManagementResponsePayload,
-    ManagementSchema, ManagementSetting, OutputTarget, SETTING_DESCRIPTORS, SettingScope,
-    SettingTarget, setting_by_key,
+    HostId, ManagementCommand, ManagementResponsePayload, ManagementSchema, ManagementSetting,
+    OutputTarget, SETTING_DESCRIPTORS, SettingScope, SettingTarget, setting_by_key,
 };
 
 use crate::transport::{ManagementTransport, ensure_ok, request};
@@ -232,9 +231,7 @@ pub(super) async fn list_settings(
             targets.push(target);
         }
     }
-    if schema.capabilities & MANAGEMENT_CAPABILITY_DUAL_S3_WIRED != 0 {
-        targets.push(SettingTarget::Destination(OutputTarget::Wired));
-    }
+    targets.push(SettingTarget::Destination(OutputTarget::Wired));
     for (index, host) in status.hosts[..status.host_count.min(4) as usize]
         .iter()
         .enumerate()

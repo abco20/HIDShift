@@ -349,7 +349,7 @@ pub(super) async fn serial_line(line: &[u8], boot_session_id: u32) {
             let timing = super::wired::wait_for_injection().await;
             if interval_us != 0 {
                 log::info!(
-                    "@HIDSHIFT-E2E:STREAM,{sequence},{reports},{},{},{},{},{},{},{},{}",
+                    "@HIDSHIFT-E2E:STREAM,{sequence},{reports},{},{},{},{},{},{},{}",
                     timing.duration_us,
                     timing.deadline_late_total_us,
                     timing.deadline_late_max_us,
@@ -357,7 +357,6 @@ pub(super) async fn serial_line(line: &[u8], boot_session_id: u32) {
                     timing.runtime_queue_full,
                     timing.runtime_submit_total_us,
                     timing.runtime_submit_count,
-                    0,
                 );
             }
             return;
@@ -377,13 +376,6 @@ pub(super) async fn serial_line(line: &[u8], boot_session_id: u32) {
         } = packet.command
         {
             super::wired::print_results(sequence, input_sequence, reports).await;
-            return;
-        }
-        // Older runners still send this selector and expect an acknowledgement.
-        // All injections now use the same realtime queue.
-        if let E2eCommand::SetWiredRuntimePath { enabled } = packet.command {
-            super::wired::begin(0, 0);
-            log::info!("@HIDSHIFT-E2E:WIRED_PATH,{sequence},{}", u8::from(enabled));
             return;
         }
         if let E2eCommand::SetWiredAsyncUart { enabled } = packet.command {

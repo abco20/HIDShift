@@ -517,7 +517,12 @@ mod tests {
             )
             .unwrap();
         bridge
-            .handle_event(BridgeEvent::SwitchTarget { target: HOST }, &mut actions)
+            .handle_event(
+                BridgeEvent::SelectOutputTarget {
+                    target: crate::OutputTarget::Ble(HOST),
+                },
+                &mut actions,
+            )
             .unwrap();
         bridge
     }

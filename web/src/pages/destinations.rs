@@ -1,6 +1,6 @@
 use hidshift::{
     HostId, ManagementCommand, ManagementHostName, ManagementHostStatus, ManagementOutputTarget,
-    ManagementOutputTargetStatus, ManagementStatus, OutputTarget, SettingTarget,
+    ManagementStatus, OutputTarget, OutputTargetAvailability, SettingTarget,
 };
 use hidshift_manager_ui::{
     DestinationRoute, ready_routes, select_destination_command as select_route_command,
@@ -19,7 +19,6 @@ pub(crate) fn destinations_page(state: AppState, send: CommandSender) -> impl In
     let cancel_send = send.clone();
     let wired_state = state.clone();
     let route_state = state.clone();
-    let wired_send = send.clone();
     let route_send = send.clone();
     let registered_send = send.clone();
     view! {
@@ -36,7 +35,7 @@ pub(crate) fn destinations_page(state: AppState, send: CommandSender) -> impl In
                 <button class="secondary" disabled=move || state.busy.get() || state.status.get().and_then(|status| status.pairing_host).is_none() on:click=move |_| cancel_send(ManagementCommand::CancelPairing)>{text(locale, "中止", "Cancel")}</button>
             </div>
         </div>
-        {move || wired_destination_section(wired_state.clone(), wired_send.clone(), locale)}
+        {move || wired_destination_section(wired_state.clone(), locale)}
         <section class="section">
             <div class="section-heading"><h2>{text(locale, "接続中", "Connected")}</h2></div>
             <div class="row-list">{move || destination_route_rows(route_state.clone(), route_send.clone(), locale)}</div>
@@ -53,14 +52,11 @@ fn destination_route_rows(state: AppState, send: CommandSender, locale: Locale) 
     let Some(status) = state.status.get() else {
         return view! { <div class="empty-row">{text(locale, "HIDShiftへ接続してください", "Connect to HIDShift")}</div> }.into_any();
     };
+    let Some(output) = state.output_status.get() else {
+        return view! { <div class="empty-row">{text(locale, "出力状態を確認中", "Waiting for output status")}</div> }.into_any();
+    };
     let local = local_computer(&state);
-    let dual_s3 = state.output_status.get().is_some();
-    let routes = ready_routes(
-        status,
-        state.output_status.get(),
-        &state.names.get(),
-        local.as_ref(),
-    );
+    let routes = ready_routes(status, output, &state.names.get(), local.as_ref());
     if routes.is_empty() {
         return view! { <div class="empty-row">{text(locale, "接続中の経路はありません", "No connected routes")}</div> }.into_any();
     }
@@ -69,7 +65,7 @@ fn destination_route_rows(state: AppState, send: CommandSender, locale: Locale) 
         .into_iter()
         .map(|route_view| {
             let route = route_view.route;
-            let command = select_route_command(route, dual_s3);
+            let command = select_route_command(route);
             let title = if route_view.this_computer {
                 this_computer_title(&route_view.name, locale)
             } else {
@@ -118,13 +114,13 @@ fn destination_route_rows(state: AppState, send: CommandSender, locale: Locale) 
 
 fn destination_keyboard_settings(state: AppState, locale: Locale) -> impl IntoView {
     let targets = Memo::new(move |_| {
-        let mut targets = Vec::new();
-        if state.output_status.with(|output| output.is_some()) {
-            targets.push((
-                text(locale, "有線USB", "Wired USB").to_string(),
-                OutputTarget::Wired,
-            ));
+        if !state.connected.get() {
+            return Vec::new();
         }
+        let mut targets = vec![(
+            text(locale, "有線USB", "Wired USB").to_string(),
+            OutputTarget::Wired,
+        )];
         if let Some(status) = state.status.get() {
             let names = state.names.get();
             for (index, slot) in status
@@ -173,13 +169,16 @@ fn registered_destination_rows(
     let rows = status.hosts[..status.host_count.min(4) as usize]
         .iter()
         .enumerate()
-        .filter(|(_, host)| host.known && !host.connected)
+        .filter(|(index, host)| {
+            host.known && !output.is_some_and(|value| value.ready_ble_mask & (1 << index) != 0)
+        })
         .map(|(index, host)| {
             destination_row(
                 index,
                 *host,
-                status,
-                output,
+                output.is_some_and(|value| {
+                    value.selected == ManagementOutputTarget::Ble(HostId((index + 1) as u8))
+                }),
                 names[index].clone(),
                 timings[index],
                 state.busy,
@@ -189,7 +188,7 @@ fn registered_destination_rows(
         })
         .collect::<Vec<_>>();
     if rows.is_empty() {
-        view! { <div class="empty-row">{text(locale, "切断中の登録済み接続先はありません", "No disconnected registered destinations")}</div> }.into_any()
+        view! { <div class="empty-row">{text(locale, "準備待ちの登録済み接続先はありません", "No registered destinations waiting to connect")}</div> }.into_any()
     } else {
         rows.into_iter().collect_view().into_any()
     }
@@ -199,8 +198,7 @@ fn registered_destination_rows(
 fn destination_row(
     index: usize,
     flags: ManagementHostStatus,
-    status: ManagementStatus,
-    output: Option<ManagementOutputTargetStatus>,
+    selected: bool,
     name: String,
     timing: Option<hidshift::ManagementHostTiming>,
     busy: RwSignal<bool>,
@@ -208,31 +206,19 @@ fn destination_row(
     locale: Locale,
 ) -> impl IntoView {
     let host = HostId((index + 1) as u8);
-    let selected = output.map_or(status.active_host == Some(host), |output| {
-        output.selected == ManagementOutputTarget::Ble(host)
-    });
-    let active = output.map_or(status.active_host == Some(host), |output| {
-        output.active == Some(ManagementOutputTarget::Ble(host))
-    });
-    let ready = output.map_or(flags.connected, |output| {
-        output.ready_ble_mask & (1 << index) != 0
-    });
-    let dual_s3 = output.is_some();
     let title = if name.is_empty() {
         format!("{} {}", text(locale, "接続先", "Destination"), host.0)
     } else {
         name
     };
-    let select_send = send.clone();
     let rename_send = send.clone();
     let forget_send = send.clone();
     view! {
         <div class="row has-actions">
-            <span class:active=active class="row-icon"><DestinationIcon/></span>
+            <span class="row-icon"><DestinationIcon/></span>
             <div class="row-copy"><strong>{title.clone()}</strong><small>{timing.map(|value| format!("{}s · 0x{:02x}", value.last_connected_seconds, value.last_disconnect_reason)).unwrap_or_else(|| format!("ID {}", host.0))}</small></div>
-            <div class="row-meta"><span class=if ready { "state connected" } else if flags.connected { "state waiting" } else { "state" }>{if ready { text(locale, "準備完了", "Ready") } else if flags.connected { text(locale, "準備中", "Waiting") } else { text(locale, "切断中", "Disconnected") }}</span>{selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}</div>
+            <div class="row-meta"><span class=if flags.connected { "state waiting" } else { "state" }>{if flags.connected { text(locale, "準備中", "Waiting") } else { text(locale, "切断中", "Disconnected") }}</span>{selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}</div>
             <div class="row-actions">
-                <button class="secondary compact" disabled=move || busy.get() || !ready || selected on:click=move |_| select_send(select_route_command(DestinationRoute::Ble(host), dual_s3))>{if selected { text(locale, "選択中", "Selected") } else { text(locale, "選択", "Select") }}</button>
                 <button class="quiet compact" disabled=move || busy.get() on:click=move |_| {
                     let Some(window) = web_sys::window() else { return; };
                     if let Ok(Some(value)) = window.prompt_with_message_and_default(text(locale, "表示名", "Display name"), &title)
@@ -250,26 +236,19 @@ fn destination_row(
     }
 }
 
-fn wired_destination_section(
-    state: AppState,
-    send: CommandSender,
-    locale: Locale,
-) -> impl IntoView {
+fn wired_destination_section(state: AppState, locale: Locale) -> impl IntoView {
     view! {
         {move || state.output_status.get().filter(|output| !output.wired_ready).map(|output| {
             let selected = output.selected == ManagementOutputTarget::Wired;
-            let active = output.active == Some(ManagementOutputTarget::Wired);
-            let ready = output.wired_ready;
-            let select_send = send.clone();
+            let waiting = selected && output.availability == OutputTargetAvailability::ConnectedNotReady;
             view! {
                 <section class="section">
                     <div class="section-heading"><h2>{text(locale, "有線USB", "Wired USB")}</h2></div>
                     <div class="row-list">
                         <div class="row has-actions">
-                            <span class:active=active class="row-icon"><DestinationIcon/></span>
+                            <span class="row-icon"><UsbRouteIcon/></span>
                             <div class="row-copy"><strong>{text(locale, "有線USB", "Wired USB")}</strong><small>{text(locale, "Device S3からPCへUSB HIDとして出力", "USB HID output to the PC through Device S3")}</small></div>
-                            <div class="row-meta"><span class=if ready { "state connected" } else { "state" }>{if ready { text(locale, "準備完了", "Ready") } else { text(locale, "未接続", "Unavailable") }}</span>{selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}</div>
-                            <div class="row-actions"><button class="secondary compact" disabled=move || state.busy.get() || !ready || selected on:click=move |_| select_send(select_route_command(DestinationRoute::Wired, true))>{if selected { text(locale, "選択中", "Selected") } else { text(locale, "選択", "Select") }}</button></div>
+                            <div class="row-meta"><span class=if waiting { "state waiting" } else { "state" }>{if waiting { text(locale, "準備中", "Waiting") } else { text(locale, "未接続", "Unavailable") }}</span>{selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}</div>
                         </div>
                     </div>
                 </section>
@@ -294,25 +273,5 @@ mod tests {
         status.hosts[0].known = true;
         status.hosts[1].known = true;
         assert_eq!(first_empty_host(status), Some(HostId(3)));
-    }
-
-    #[test]
-    fn dual_destinations_use_output_target_commands() {
-        assert_eq!(
-            select_route_command(DestinationRoute::Wired, true),
-            ManagementCommand::SelectOutputTarget(ManagementOutputTarget::Wired)
-        );
-        assert_eq!(
-            select_route_command(DestinationRoute::Ble(HostId(2)), true),
-            ManagementCommand::SelectOutputTarget(ManagementOutputTarget::Ble(HostId(2)))
-        );
-    }
-
-    #[test]
-    fn single_s3_ble_destination_keeps_legacy_select_command() {
-        assert_eq!(
-            select_route_command(DestinationRoute::Ble(HostId(3)), false),
-            ManagementCommand::SelectHost(HostId(3))
-        );
     }
 }

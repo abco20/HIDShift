@@ -38,9 +38,7 @@ impl CompanionActor {
 
     pub(super) async fn queue_summary(&mut self) {
         self.push_internal(ManagementCommand::GetStatus);
-        if self.dual_s3 {
-            self.push_internal(ManagementCommand::GetOutputTargetStatus);
-        }
+        self.push_internal(ManagementCommand::GetOutputTargetStatus);
         self.start_next().await;
     }
 
@@ -236,10 +234,6 @@ impl CompanionActor {
                 }
                 self.observe_local_host_registration(status);
                 self.status = Some(status);
-                if !self.dual_s3 {
-                    let change = self.session.observe_status(status);
-                    self.notify_target_change(change, None);
-                }
                 if changed {
                     self.publish_snapshot();
                 }
@@ -257,15 +251,9 @@ impl CompanionActor {
                 }
             }
             ManagementResponsePayload::Schema(schema) => {
-                let was_dual_s3 = self.dual_s3;
-                self.dual_s3 =
-                    schema.capabilities & hidshift::MANAGEMENT_CAPABILITY_DUAL_S3_WIRED != 0;
                 self.computer_target_links = schema.capabilities
                     & hidshift::MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS
                     != 0;
-                if self.dual_s3 && !was_dual_s3 {
-                    self.push_internal(ManagementCommand::GetOutputTargetStatus);
-                }
                 self.maybe_register_wired_host_link();
                 self.maybe_sync_local_computer_metadata();
             }
