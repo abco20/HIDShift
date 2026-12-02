@@ -3,10 +3,10 @@ use std::collections::VecDeque;
 use futures_util::StreamExt;
 use hidshift::{
     HostId, ManagementCommand, ManagementOutputTarget, ManagementOutputTargetStatus,
-    ManagementResponse, ManagementResponsePayload, ManagementResult, ManagementStatus,
-    ManagementUsbPresentationKind, SettingId, SettingTarget,
+    ManagementResponse, ManagementResponsePayload, ManagementResult, ManagementStatus, SettingId,
+    SettingTarget,
 };
-use hidshift_client::{ActiveTargetNotification, ClientSessionTracker, ManagementClient};
+use hidshift_client::{ActiveTargetChange, ClientSessionTracker, ManagementClient};
 use hidshift_manager_ui::{
     DestinationRoute, LocalComputer, LocalComputerIdentity, LocalComputerMetadata,
     select_destination_command, target_belongs_to_local_computer,
@@ -19,10 +19,10 @@ use crate::native_bluetooth::{BluetoothManager, NativeBluetooth, NotificationStr
 use crate::native_hid::{NativeHid, NativeHidEvent};
 use crate::native_notification::DesktopNotifier;
 use crate::native_state::{
-    CompanionSnapshot, ComputerMetadataRegistration, LocalRoutePolicy, NativeConnectionKind,
-    NativePreferences, RouteDecision, WiredHostLinkRegistration, firmware_host_name,
+    AutomaticRouteSwitch, CompanionSnapshot, ComputerMetadataRegistration, LocalRoutePolicy,
+    NativeConnectionKind, NativePreferences, WiredHostLinkRegistration, firmware_host_name,
     load_preferences, local_computer_metadata, retain_registered_local_host, save_preferences,
-    standard_wired_present,
+    standard_wired_present, standard_wired_ready,
 };
 
 mod cache;
@@ -68,6 +68,7 @@ struct QueuedRequest {
     command: ManagementCommand,
     fresh: bool,
     reply: Reply,
+    automatic_route: Option<AutomaticRouteSwitch>,
 }
 
 /// Fails every queued request; callers hold their replies until answered.
@@ -108,22 +109,15 @@ pub struct CompanionActor {
     wired_host_link: WiredHostLinkRegistration,
     computer_metadata_registration: ComputerMetadataRegistration,
     route_policy: LocalRoutePolicy,
-    route_switch_pending: bool,
-    auto_notification: Option<AutoRouteNotification>,
+    auto_notification: Option<AutomaticRouteSwitch>,
     preferences: NativePreferences,
     autostart_enabled: bool,
     snapshot_revision: u64,
     connection_revision: u64,
     usb_probe: Option<tokio::task::JoinHandle<Result<NativeHid, String>>>,
-    wired_probe: Option<tokio::task::JoinHandle<bool>>,
+    wired_probe: Option<tokio::task::JoinHandle<Result<bool, hidapi::HidError>>>,
     ble_identity_probe: Option<tokio::task::JoinHandle<Result<Option<HostId>, String>>>,
     identity_probe_due: tokio::time::Instant,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AutoRouteNotification {
-    FallbackToBluetooth,
-    Silent,
 }
 
 const USB_REQUEST_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(3);
@@ -168,7 +162,7 @@ impl CompanionActor {
             notifier,
             commands,
             client: ManagementClient::new(0),
-            session: ClientSessionTracker::new(None),
+            session: ClientSessionTracker::default(),
             bluetooth: BluetoothManager::default(),
             connection: None,
             notifications: None,
@@ -194,7 +188,6 @@ impl CompanionActor {
             wired_host_link: WiredHostLinkRegistration::default(),
             computer_metadata_registration: ComputerMetadataRegistration::default(),
             route_policy: LocalRoutePolicy::default(),
-            route_switch_pending: false,
             auto_notification: None,
             preferences,
             autostart_enabled,
@@ -238,7 +231,7 @@ impl CompanionActor {
                     Some(ActorCommand::SelectDestination(route)) => self.select_destination(route).await,
                     Some(ActorCommand::Request(command, fresh, reply)) => {
                         self.observe_requested_selection(command);
-                        self.queued.push_back(QueuedRequest { command, fresh, reply });
+                        self.queued.push_back(QueuedRequest { command, fresh, reply, automatic_route: None });
                         self.start_next().await;
                     }
                     Some(ActorCommand::Shutdown) | None => break,
@@ -280,7 +273,7 @@ impl CompanionActor {
                 }
                 result = async { self.wired_probe.as_mut().expect("guarded").await }, if self.wired_probe.is_some() => {
                     self.wired_probe = None;
-                    if let Ok(present) = result && self.local_wired_present != present {
+                    if let Ok(Ok(present)) = result && self.local_wired_present != present {
                         self.local_wired_present = present;
                         self.maybe_register_wired_host_link();
                         self.maybe_sync_local_computer_metadata();
@@ -375,6 +368,7 @@ impl CompanionActor {
         self.cache = ManagementCache::default();
         self.status = None;
         self.output_status = None;
+        self.auto_notification = None;
         self.host_names = Default::default();
         self.host_name_sources = [0; 4];
         self.host_info_loaded = [false; 4];
@@ -436,11 +430,8 @@ impl CompanionActor {
     }
 
     fn local_wired(&self) -> bool {
-        self.local_wired_present
-            && self.output_status.is_some_and(|status| {
-                status.wired_ready
-                    && status.effective_presentation == ManagementUsbPresentationKind::Fallback
-            })
+        self.output_status
+            .is_some_and(|status| standard_wired_ready(status, self.local_wired_present))
     }
 
     fn local_computer_identity(&self) -> LocalComputerIdentity {
@@ -498,7 +489,6 @@ impl CompanionActor {
             return;
         }
         self.local_ble_host = Some(host);
-        self.session.set_local_host(Some(host));
         self.host_name_write_attempted = None;
         self.maybe_write_local_host_name();
         self.maybe_register_wired_host_link();
@@ -513,7 +503,6 @@ impl CompanionActor {
         let Some(forgotten) = previous.filter(|_| self.local_ble_host.is_none()) else {
             return;
         };
-        self.session.set_local_host(None);
         self.host_name_write_attempted = None;
         self.wired_host_link.reset();
         self.computer_metadata_registration.reset();
@@ -544,11 +533,7 @@ impl CompanionActor {
         if belongs_here {
             self.route_policy.select_this_computer();
         } else {
-            self.route_policy.observe_external_selection(
-                target,
-                self.local_ble_host,
-                self.local_wired(),
-            );
+            self.route_policy.select_other();
         }
     }
 
@@ -559,19 +544,11 @@ impl CompanionActor {
             self.local_ble_host.map(DestinationRoute::Ble)
         };
         let Some(route) = route else { return };
-        self.route_policy.select_this_computer();
         self.queue_internal(select_destination_command(route, self.dual_s3))
             .await;
     }
 
     async fn select_destination(&mut self, route: DestinationRoute) {
-        let belongs_here =
-            target_belongs_to_local_computer(route.target(), Some(self.local_computer_identity()));
-        if belongs_here {
-            self.route_policy.select_this_computer();
-        } else {
-            self.route_policy.select_other();
-        }
         self.queue_internal(select_destination_command(route, self.dual_s3))
             .await;
     }
@@ -633,59 +610,42 @@ impl CompanionActor {
     }
 
     fn reconcile_local_route(&mut self) {
-        if self.route_switch_pending {
+        if self
+            .current_request
+            .iter()
+            .chain(&self.queued)
+            .any(|request| request.automatic_route.is_some())
+        {
             return;
         }
         let Some(output) = self.output_status else {
             return;
         };
-        let local_ble_ready = self.local_ble_host.is_some_and(|host| {
-            host.0
-                .checked_sub(1)
-                .is_some_and(|index| output.ready_ble_mask & (1 << index) != 0)
-        });
-        let decision = self.route_policy.reconcile(
-            output.selected,
-            output.active,
-            self.local_ble_host,
-            self.local_wired(),
-            local_ble_ready,
-        );
-        let RouteDecision::Switch {
-            route,
-            notify_fallback,
-        } = decision
-        else {
+        let local = LocalComputerIdentity {
+            ble_host: self.local_ble_host,
+            wired: self.local_wired_present,
+        };
+        let Some(switch) = self.route_policy.reconcile(output, local) else {
             return;
         };
-        self.route_switch_pending = true;
-        self.auto_notification = Some(if notify_fallback {
-            AutoRouteNotification::FallbackToBluetooth
-        } else {
-            AutoRouteNotification::Silent
-        });
-        self.push_internal(select_destination_command(route, self.dual_s3));
+        let command = select_destination_command(switch.route, self.dual_s3);
+        self.push_internal_request(command, Some(switch));
     }
 
-    fn notify_target_change(&mut self, notification: Option<ActiveTargetNotification>) {
-        let Some(notification) = notification else {
-            return;
-        };
-        if let Some(auto) = self.auto_notification.take() {
-            if auto == AutoRouteNotification::FallbackToBluetooth {
-                self.show_notification(
-                    "有線接続が切れたため、このPCへBluetoothで切り替えました".into(),
-                );
-            }
-            return;
-        }
-        let body = target_change_notification_body(
-            notification,
-            Some(self.local_computer_identity()),
+    fn notify_target_change(
+        &self,
+        change: Option<ActiveTargetChange>,
+        automatic: Option<AutomaticRouteSwitch>,
+    ) {
+        if let Some(body) = target_change_notification_body(
+            change,
+            self.local_computer_identity(),
+            automatic,
             &self.computer_metadata.name,
             |host| self.host_label(host),
-        );
-        self.show_notification(body);
+        ) {
+            self.show_notification(body);
+        }
     }
 
     fn show_notification(&self, body: String) {
@@ -725,7 +685,6 @@ impl CompanionActor {
         self.status = None;
         self.output_status = None;
         self.host_names = Default::default();
-        self.route_switch_pending = false;
         self.auto_notification = None;
         self.wired_host_link.reset();
         self.computer_metadata_registration.reset();
@@ -745,29 +704,34 @@ fn snapshot_response(
 }
 
 fn target_change_notification_body(
-    notification: ActiveTargetNotification,
-    local: Option<LocalComputerIdentity>,
+    change: Option<ActiveTargetChange>,
+    local: LocalComputerIdentity,
+    automatic: Option<AutomaticRouteSwitch>,
     computer_name: &str,
     host_label: impl FnOnce(HostId) -> String,
-) -> String {
-    let local_label = || {
+) -> Option<String> {
+    if automatic.is_some_and(|switch| switch.notify_fallback) {
+        return Some("有線接続が切れたため、このPCへBluetoothで切り替えました".into());
+    }
+    let change = change?;
+    let current_is_local =
+        automatic.is_some() || target_belongs_to_local_computer(change.current, Some(local));
+    let destination = if current_is_local {
+        if target_belongs_to_local_computer(change.previous, Some(local)) {
+            return None;
+        }
         if computer_name.is_empty() {
             "このPC".to_owned()
         } else {
             format!("このPC · {computer_name}")
         }
-    };
-    let destination = match notification {
-        ActiveTargetNotification::ThisComputer => local_label(),
-        ActiveTargetNotification::OtherComputer(host) => host_label(host),
-        ActiveTargetNotification::Wired
-            if target_belongs_to_local_computer(ManagementOutputTarget::Wired, local) =>
-        {
-            local_label()
+    } else {
+        match change.current {
+            ManagementOutputTarget::Ble(host) => host_label(host),
+            ManagementOutputTarget::Wired => "有線USB".to_owned(),
         }
-        ActiveTargetNotification::Wired => "有線USB".to_owned(),
     };
-    format!("入力先を「{destination}」へ切り替えました")
+    Some(format!("入力先を「{destination}」へ切り替えました"))
 }
 
 #[cfg(test)]
@@ -787,6 +751,7 @@ mod tests {
                 command,
                 fresh: false,
                 reply,
+                automatic_route: None,
             });
             receivers.push(receiver);
         }
@@ -800,28 +765,66 @@ mod tests {
     }
 
     #[test]
-    fn wired_and_bluetooth_notifications_use_the_same_local_computer_name() {
-        let local = Some(LocalComputerIdentity {
+    fn switching_between_local_transports_does_not_notify() {
+        let local = LocalComputerIdentity {
             ble_host: Some(HostId(1)),
             wired: true,
-        });
-        let local_bluetooth = target_change_notification_body(
-            ActiveTargetNotification::ThisComputer,
-            local,
-            "example-desktop",
-            |_| unreachable!(),
-        );
-        let local_wired = target_change_notification_body(
-            ActiveTargetNotification::Wired,
-            local,
-            "example-desktop",
-            |_| unreachable!(),
-        );
+        };
+        let wired = ManagementOutputTarget::Wired;
+        let bluetooth = ManagementOutputTarget::Ble(HostId(1));
+        for (previous, current) in [(wired, bluetooth), (bluetooth, wired)] {
+            assert_eq!(
+                target_change_notification_body(
+                    Some(ActiveTargetChange { previous, current }),
+                    local,
+                    None,
+                    "example-desktop",
+                    |_| unreachable!(),
+                ),
+                None
+            );
+        }
+    }
 
-        assert_eq!(local_wired, local_bluetooth);
+    #[test]
+    fn switching_from_another_computer_to_the_local_computer_notifies() {
+        let local = LocalComputerIdentity {
+            ble_host: Some(HostId(1)),
+            wired: true,
+        };
         assert_eq!(
-            local_wired,
-            "入力先を「このPC · example-desktop」へ切り替えました"
+            target_change_notification_body(
+                Some(ActiveTargetChange {
+                    previous: ManagementOutputTarget::Ble(HostId(2)),
+                    current: ManagementOutputTarget::Wired,
+                }),
+                local,
+                None,
+                "example-desktop",
+                |_| unreachable!(),
+            ),
+            Some("入力先を「このPC · example-desktop」へ切り替えました".into())
+        );
+    }
+
+    #[test]
+    fn automatic_bluetooth_fallback_can_notify_after_management_reconnect() {
+        let local = LocalComputerIdentity {
+            ble_host: Some(HostId(1)),
+            wired: false,
+        };
+        assert_eq!(
+            target_change_notification_body(
+                None,
+                local,
+                Some(AutomaticRouteSwitch {
+                    route: DestinationRoute::Ble(HostId(1)),
+                    notify_fallback: true,
+                }),
+                "example-desktop",
+                |_| unreachable!(),
+            ),
+            Some("有線接続が切れたため、このPCへBluetoothで切り替えました".into())
         );
     }
 
@@ -829,15 +832,19 @@ mod tests {
     fn remote_wired_route_is_not_mislabeled_as_this_computer() {
         assert_eq!(
             target_change_notification_body(
-                ActiveTargetNotification::Wired,
-                Some(LocalComputerIdentity {
+                Some(ActiveTargetChange {
+                    previous: ManagementOutputTarget::Ble(HostId(2)),
+                    current: ManagementOutputTarget::Wired,
+                }),
+                LocalComputerIdentity {
                     ble_host: Some(HostId(2)),
                     wired: false,
-                }),
+                },
+                None,
                 "remote-pc",
                 |_| unreachable!(),
             ),
-            "入力先を「有線USB」へ切り替えました"
+            Some("入力先を「有線USB」へ切り替えました".into())
         );
     }
 

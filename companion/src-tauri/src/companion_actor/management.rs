@@ -6,6 +6,14 @@ use super::*;
 
 impl CompanionActor {
     pub(super) fn push_internal(&mut self, command: ManagementCommand) {
+        self.push_internal_request(command, None);
+    }
+
+    pub(super) fn push_internal_request(
+        &mut self,
+        command: ManagementCommand,
+        automatic_route: Option<AutomaticRouteSwitch>,
+    ) {
         if self
             .queued
             .iter()
@@ -18,6 +26,7 @@ impl CompanionActor {
             command,
             fresh: true,
             reply,
+            automatic_route,
         });
     }
 
@@ -191,16 +200,11 @@ impl CompanionActor {
         if let Ok(response) = result {
             self.cache.observe(request.command, response);
             if response.result == ManagementResult::Ok {
+                if matches!(request.command, ManagementCommand::SelectOutputTarget(_)) {
+                    self.auto_notification = request.automatic_route;
+                }
                 self.observe_response(response);
             }
-        }
-        if !result
-            .as_ref()
-            .is_ok_and(|response| response.result == ManagementResult::Ok)
-            && matches!(request.command, ManagementCommand::SelectOutputTarget(_))
-        {
-            self.route_switch_pending = false;
-            self.auto_notification = None;
         }
         if let Err(Err(error)) = request.reply.send(result) {
             eprintln!("management request {:?}: {error}", request.command);
@@ -233,8 +237,8 @@ impl CompanionActor {
                 self.observe_local_host_registration(status);
                 self.status = Some(status);
                 if !self.dual_s3 {
-                    let notification = self.session.observe_status(status);
-                    self.notify_target_change(notification);
+                    let change = self.session.observe_status(status);
+                    self.notify_target_change(change, None);
                 }
                 if changed {
                     self.publish_snapshot();
@@ -243,9 +247,9 @@ impl CompanionActor {
             ManagementResponsePayload::OutputTargetStatus(status) => {
                 let changed = self.output_status != Some(status);
                 self.output_status = Some(status);
-                self.route_switch_pending = false;
-                let notification = self.session.observe_output_status(status);
-                self.notify_target_change(notification);
+                let change = self.session.observe_output_status(status);
+                let automatic = take_activated_automatic_route(&mut self.auto_notification, status);
+                self.notify_target_change(change, automatic);
                 self.reconcile_local_route();
                 self.maybe_sync_local_computer_metadata();
                 if changed {
@@ -291,6 +295,63 @@ impl CompanionActor {
     }
 }
 
+fn take_activated_automatic_route(
+    pending: &mut Option<AutomaticRouteSwitch>,
+    status: ManagementOutputTargetStatus,
+) -> Option<AutomaticRouteSwitch> {
+    let target = pending.as_ref()?.route.target();
+    if status.selected != target {
+        *pending = None;
+        return None;
+    }
+    if status.active == Some(target) {
+        return pending.take();
+    }
+    None
+}
+
 pub(super) fn parse_uuid(value: &str) -> Result<Uuid, String> {
     Uuid::parse_str(value).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hidshift::{ManagementUsbPresentationKind, OutputTargetAvailability};
+
+    #[test]
+    fn automatic_route_notification_waits_for_the_requested_active_route() {
+        let route = DestinationRoute::Ble(HostId(1));
+        let switch = AutomaticRouteSwitch {
+            route,
+            notify_fallback: true,
+        };
+        let mut pending = Some(switch);
+        let mut status = ManagementOutputTargetStatus {
+            selected: route.target(),
+            active: None,
+            availability: OutputTargetAvailability::ConnectedNotReady,
+            wired_ready: false,
+            ready_ble_mask: 0,
+            effective_presentation: ManagementUsbPresentationKind::Fallback,
+            mirror_configured: false,
+            operation_id: 0,
+        };
+        assert_eq!(take_activated_automatic_route(&mut pending, status), None);
+        assert_eq!(pending, Some(switch));
+
+        status.active = Some(route.target());
+        status.availability = OutputTargetAvailability::Ready;
+        assert_eq!(
+            take_activated_automatic_route(&mut pending, status),
+            Some(switch)
+        );
+        assert_eq!(take_activated_automatic_route(&mut pending, status), None);
+
+        pending = Some(switch);
+        status.selected = ManagementOutputTarget::Wired;
+        status.active = Some(ManagementOutputTarget::Wired);
+        assert_eq!(take_activated_automatic_route(&mut pending, status), None);
+        assert_eq!(pending, None);
+    }
 }

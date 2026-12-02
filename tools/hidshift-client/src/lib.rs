@@ -5,7 +5,7 @@
 //! Web Bluetooth do not each grow their own protocol implementation.
 
 use hidshift::{
-    HostId, MANAGEMENT_EVENT_LEN, MANAGEMENT_HID_EVENT_PACKET_LEN, MANAGEMENT_HID_EVENT_REPORT_ID,
+    MANAGEMENT_EVENT_LEN, MANAGEMENT_HID_EVENT_PACKET_LEN, MANAGEMENT_HID_EVENT_REPORT_ID,
     MANAGEMENT_HID_REQUEST_PACKET_LEN, MANAGEMENT_HID_REQUEST_REPORT_ID,
     MANAGEMENT_HID_RESPONSE_PACKET_LEN, MANAGEMENT_HID_RESPONSE_REPORT_ID, MANAGEMENT_REQUEST_LEN,
     MANAGEMENT_RESPONSE_LEN, ManagementCommand, ManagementEvent, ManagementOutputTarget,
@@ -68,16 +68,9 @@ pub enum ClientError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ActiveTargetNotification {
-    ThisComputer,
-    OtherComputer(HostId),
-    Wired,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ClientTarget {
-    Wired,
-    Ble(HostId),
+pub struct ActiveTargetChange {
+    pub previous: ManagementOutputTarget,
+    pub current: ManagementOutputTarget,
 }
 
 /// Tracks an event stream against authoritative status snapshots. Connection
@@ -85,32 +78,14 @@ enum ClientTarget {
 /// notifications.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ClientSessionTracker {
-    local_host: Option<HostId>,
-    active_target: Option<ClientTarget>,
+    active_target: Option<ManagementOutputTarget>,
     last_event_sequence: Option<u16>,
-    synchronized: bool,
     refresh_pending: bool,
 }
 
 impl ClientSessionTracker {
-    pub const fn new(local_host: Option<HostId>) -> Self {
-        Self {
-            local_host,
-            active_target: None,
-            last_event_sequence: None,
-            synchronized: false,
-            refresh_pending: false,
-        }
-    }
-
     pub fn disconnected(&mut self) {
-        self.synchronized = false;
-        self.refresh_pending = false;
-        self.last_event_sequence = None;
-    }
-
-    pub fn set_local_host(&mut self, host_id: Option<HostId>) {
-        self.local_host = host_id;
+        *self = Self::default();
     }
 
     pub fn accept_event(&mut self, bytes: &[u8]) -> Result<bool, ClientError> {
@@ -128,38 +103,26 @@ impl ClientSessionTracker {
         self.refresh_pending
     }
 
-    pub fn observe_status(&mut self, status: ManagementStatus) -> Option<ActiveTargetNotification> {
-        self.observe_target(status.active_host.map(ClientTarget::Ble))
+    pub fn observe_status(&mut self, status: ManagementStatus) -> Option<ActiveTargetChange> {
+        self.observe_target(status.active_host.map(ManagementOutputTarget::Ble))
     }
 
     pub fn observe_output_status(
         &mut self,
         status: ManagementOutputTargetStatus,
-    ) -> Option<ActiveTargetNotification> {
-        self.observe_target(status.active.map(|target| match target {
-            ManagementOutputTarget::Wired => ClientTarget::Wired,
-            ManagementOutputTarget::Ble(host) => ClientTarget::Ble(host),
-        }))
+    ) -> Option<ActiveTargetChange> {
+        self.observe_target(status.active)
     }
 
-    fn observe_target(&mut self, target: Option<ClientTarget>) -> Option<ActiveTargetNotification> {
+    fn observe_target(
+        &mut self,
+        target: Option<ManagementOutputTarget>,
+    ) -> Option<ActiveTargetChange> {
         self.refresh_pending = false;
-        let previous = self.active_target;
-        self.active_target = target;
-        if !self.synchronized {
-            self.synchronized = true;
-            return None;
-        }
-        if previous == self.active_target {
-            return None;
-        }
-        self.active_target.map(|target| match target {
-            ClientTarget::Wired => ActiveTargetNotification::Wired,
-            ClientTarget::Ble(host) if self.local_host == Some(host) => {
-                ActiveTargetNotification::ThisComputer
-            }
-            ClientTarget::Ble(host) => ActiveTargetNotification::OtherComputer(host),
-        })
+        // A route can disappear while its transport is reconnecting or being prepared.
+        let current = target?;
+        let previous = self.active_target.replace(current)?;
+        (previous != current).then_some(ActiveTargetChange { previous, current })
     }
 }
 
@@ -427,7 +390,7 @@ mod tests {
     #[cfg(feature = "debug-serial")]
     use super::debug_serial::*;
     use super::*;
-    use hidshift::{ManagementSettingsBatch, SettingTarget};
+    use hidshift::{HostId, ManagementSettingsBatch, SettingTarget};
 
     fn response(request_id: u8) -> [u8; MANAGEMENT_RESPONSE_LEN] {
         ManagementResponse {
@@ -727,7 +690,7 @@ mod tests {
 
     #[test]
     fn event_refreshes_authoritative_status_without_notifying_initial_sync() {
-        let mut tracker = ClientSessionTracker::new(Some(HostId(2)));
+        let mut tracker = ClientSessionTracker::default();
         let mut status = ManagementStatus::empty(4);
         status.active_host = Some(HostId(1));
         assert_eq!(tracker.observe_status(status), None);
@@ -741,7 +704,10 @@ mod tests {
         status.active_host = Some(HostId(2));
         assert_eq!(
             tracker.observe_status(status),
-            Some(ActiveTargetNotification::ThisComputer)
+            Some(ActiveTargetChange {
+                previous: ManagementOutputTarget::Ble(HostId(1)),
+                current: ManagementOutputTarget::Ble(HostId(2)),
+            })
         );
 
         assert!(
@@ -757,13 +723,16 @@ mod tests {
         status.active_host = Some(HostId(3));
         assert_eq!(
             tracker.observe_status(status),
-            Some(ActiveTargetNotification::OtherComputer(HostId(3)))
+            Some(ActiveTargetChange {
+                previous: ManagementOutputTarget::Ble(HostId(2)),
+                current: ManagementOutputTarget::Ble(HostId(3)),
+            })
         );
     }
 
     #[test]
     fn reconnect_uses_a_new_silent_baseline() {
-        let mut tracker = ClientSessionTracker::new(Some(HostId(1)));
+        let mut tracker = ClientSessionTracker::default();
         let mut status = ManagementStatus::empty(4);
         status.active_host = Some(HostId(1));
         tracker.observe_status(status);
@@ -774,7 +743,7 @@ mod tests {
 
     #[test]
     fn dual_s3_tracker_distinguishes_wired_from_ble_destinations() {
-        let mut tracker = ClientSessionTracker::new(Some(HostId(1)));
+        let mut tracker = ClientSessionTracker::default();
         let mut status = hidshift::ManagementOutputTargetStatus {
             selected: hidshift::ManagementOutputTarget::Ble(HostId(1)),
             active: Some(hidshift::ManagementOutputTarget::Ble(HostId(1))),
@@ -787,10 +756,35 @@ mod tests {
         };
         assert_eq!(tracker.observe_output_status(status), None);
         status.selected = hidshift::ManagementOutputTarget::Wired;
+        status.active = None;
+        assert_eq!(tracker.observe_output_status(status), None);
         status.active = Some(hidshift::ManagementOutputTarget::Wired);
         assert_eq!(
             tracker.observe_output_status(status),
-            Some(ActiveTargetNotification::Wired)
+            Some(ActiveTargetChange {
+                previous: ManagementOutputTarget::Ble(HostId(1)),
+                current: ManagementOutputTarget::Wired,
+            })
         );
+    }
+
+    #[test]
+    fn a_temporarily_inactive_route_does_not_notify_when_the_same_target_returns() {
+        let mut tracker = ClientSessionTracker::default();
+        let mut status = ManagementStatus::empty(4);
+        status.active_host = Some(HostId(1));
+        assert_eq!(tracker.observe_status(status), None);
+
+        for sequence in 1..=3 {
+            assert!(
+                tracker
+                    .accept_event(&ManagementEvent::StatusChanged { sequence }.encode())
+                    .unwrap()
+            );
+            status.active_host = None;
+            assert_eq!(tracker.observe_status(status), None);
+            status.active_host = Some(HostId(1));
+            assert_eq!(tracker.observe_status(status), None);
+        }
     }
 }
