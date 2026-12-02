@@ -11,7 +11,7 @@ use hidshift::e2e::{
 use serde::Serialize;
 use serialport::SerialPort;
 
-use super::{send_normalized, wait_for_measurement_line};
+use crate::host::{send_normalized, wait_for_measurement_line};
 
 const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
@@ -41,7 +41,6 @@ struct WiredPerformanceReport {
     mouse_usb_in_complete: LatencyStats,
     keyboard_stages: WiredStageStats,
     mouse_stages: WiredStageStats,
-    forced_runtime_path: bool,
     forced_async_uart: bool,
     complete: bool,
     mouse_streams: Vec<MouseStreamStats>,
@@ -108,7 +107,6 @@ struct SourceTiming {
     runtime_queue_full: u16,
     runtime_submit_count: u16,
     runtime_submit_mean_us: Option<f64>,
-    fast_retries: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -275,7 +273,6 @@ pub(super) fn run(
     files: Vec<File>,
     latency_samples: usize,
     results_dir: &Path,
-    runtime_path: bool,
     async_uart: bool,
 ) -> Result<(), Box<dyn Error>> {
     if latency_samples == 0 {
@@ -283,19 +280,6 @@ pub(super) fn run(
     }
     let mut input = InputObserver::new(files);
     let mut sequence = 20_000;
-    let path_request = sequence;
-    send(
-        serial,
-        &mut sequence,
-        E2eCommand::SetWiredRuntimePath {
-            enabled: runtime_path,
-        },
-    )?;
-    let marker = format!(
-        "@HIDSHIFT-E2E:WIRED_PATH,{path_request},{}",
-        u8::from(runtime_path)
-    );
-    wait_for_measurement_line(serial, marker.as_bytes(), Duration::from_secs(3))?;
     let uart_request = sequence;
     send(
         serial,
@@ -316,7 +300,7 @@ pub(super) fn run(
     let (keyboard, mouse) = measure_latency(serial, &mut input, &mut sequence, latency_samples)?;
     let unix_time_seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let mut report = WiredPerformanceReport {
-        schema_version: 6,
+        schema_version: 7,
         unix_time_seconds,
         path: "Host normalized input -> UART -> Device -> USB HID -> Linux evdev",
         keyboard_linux_observed: latency_stats(keyboard.linux),
@@ -325,7 +309,6 @@ pub(super) fn run(
         mouse_usb_in_complete: latency_stats(completion_ms(&mouse.firmware)),
         keyboard_stages: stage_stats(&keyboard.firmware),
         mouse_stages: stage_stats(&mouse.firmware),
-        forced_runtime_path: runtime_path,
         forced_async_uart: async_uart,
         complete: false,
         mouse_streams: Vec::new(),
@@ -483,7 +466,7 @@ fn measure_mouse_stream(
                 marker.as_bytes(),
                 Duration::from_secs(1),
             )
-            .map_or_else(|_| "no source completion marker".to_owned(), |line| line);
+            .unwrap_or_else(|_| "no source completion marker".to_owned());
             return Err(format!("{interval_us} µs mouse stream: {error} ({source})").into());
         }
     };
@@ -720,7 +703,6 @@ fn parse_stream_source(line: &str, sequence: u32) -> Result<(u64, SourceTiming),
         queue_full,
         runtime_total,
         runtime_count,
-        fast_retries,
     ] = values.as_slice()
     else {
         return Err("invalid stream timing response".into());
@@ -739,7 +721,6 @@ fn parse_stream_source(line: &str, sequence: u32) -> Result<(u64, SourceTiming),
             submit_max_us: submit_max,
             runtime_queue_full: u16::try_from(queue_full)?,
             runtime_submit_count: u16::try_from(runtime_count)?,
-            fast_retries: u32::try_from(fast_retries)?,
             runtime_submit_mean_us: (runtime_count != 0)
                 .then(|| runtime_total as f64 / runtime_count as f64),
         },
@@ -911,16 +892,22 @@ mod tests {
 
     #[test]
     fn stream_completion_requires_matching_report_count() {
-        assert_eq!(
+        let (duration, timing) = parse_stream_source(
+            "INFO @HIDSHIFT-E2E:STREAM,42,1000,999123,6000,88,115,2,420,4",
+            42,
+        )
+        .unwrap();
+        assert_eq!(duration, 999_123);
+        assert_eq!(timing.runtime_queue_full, 2);
+        assert_eq!(timing.runtime_submit_count, 4);
+        assert_eq!(timing.runtime_submit_mean_us, Some(105.0));
+        assert!(
             parse_stream_source(
-                "INFO @HIDSHIFT-E2E:STREAM,42,1000,999123,6000,88,115,2,420,4,5",
+                "INFO @HIDSHIFT-E2E:STREAM,42,999,999123,6000,88,115,2,420,4",
                 42
             )
-            .unwrap()
-            .0,
-            999_123,
+            .is_err()
         );
-        assert!(parse_stream_source("INFO @HIDSHIFT-E2E:STREAM,42,999,999123", 42).is_err());
     }
 
     #[test]

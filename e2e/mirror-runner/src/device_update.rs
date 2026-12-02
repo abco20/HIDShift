@@ -11,6 +11,10 @@ use hidshift::interchip::DeviceUpdateMode;
 use hidshift::management::{ManagementCommand, ManagementResult};
 use hidshift_client::{ManagementClient, debug_serial::encode_serial_request};
 
+use crate::espflash::{FLASH_SETTINGS, espflash_command, run_command};
+use crate::host::wait_management_response;
+use crate::usb_verify::read_hex;
+
 mod rom;
 
 const JTAG_BY_ID: &str =
@@ -71,14 +75,14 @@ pub(super) fn flash_native_device(
         "usb-reset"
     };
     let mut flash = flash_command(&jtag.port, before, method, image);
-    super::run_command(flash.current_dir(root), "flash Device S3")?;
+    run_command(flash.current_dir(root), "flash Device S3")?;
 
     if force {
         let loader = wait_for_jtag(detect, AUTOMATIC_TIMEOUT)?
             .filter(|loader| loader.usb_path == jtag.usb_path)
             .ok_or("Device USB-JTAG did not reappear at the original USB port after flashing")?;
         rom::clear_force_download(&loader.port)?;
-        super::run_command(
+        run_command(
             espflash("board-info", &loader.port, "no-reset")
                 .args(["--no-stub", "--after", "watchdog-reset"])
                 .current_dir(root),
@@ -89,11 +93,8 @@ pub(super) fn flash_native_device(
 }
 
 fn espflash(action: &str, port: &Path, before: &str) -> Command {
-    let mut command = Command::new("espflash");
-    command
-        .args([action, "--chip", "esp32s3", "--port"])
-        .arg(port)
-        .args(["--before", before]);
+    let mut command = espflash_command(action, port);
+    command.args(["--before", before]);
     command
 }
 
@@ -104,7 +105,7 @@ fn flash_command(port: &Path, before: &str, method: UpdateMethod, image: &Path) 
         UpdateMethod::ForceDownload => command.args(["--no-stub", "--after", "no-reset"]),
     };
     command
-        .args(super::FLASH_SETTINGS)
+        .args(FLASH_SETTINGS)
         .args([
             "--partition-table",
             "partitions/bridge.csv",
@@ -128,8 +129,7 @@ fn request_handoff(
         .begin(ManagementCommand::EnterDeviceUpdateMode(mode))
         .map_err(|error| format!("ENTER_DEVICE_UPDATE_MODE request: {error:?}"))?;
     serial.write_all(&encode_serial_request(pending))?;
-    let response =
-        super::wait_management_response(&mut *serial, &mut client, Duration::from_secs(3))?;
+    let response = wait_management_response(&mut *serial, &mut client, Duration::from_secs(3))?;
     Ok(response.result)
 }
 
@@ -189,8 +189,8 @@ fn find_jtag(requested: Option<&Path>) -> Result<Option<JtagDevice>, Box<dyn Err
             .ancestors()
             .find(|path| path.join("idVendor").exists())
         {
-            if super::read_hex(device.join("idVendor")) == Some(0x303a)
-                && super::read_hex(device.join("idProduct")) == Some(0x1001)
+            if read_hex(device.join("idVendor")) == Some(0x303a)
+                && read_hex(device.join("idProduct")) == Some(0x1001)
                 && fs::read_to_string(device.join("serial"))
                     .is_ok_and(|serial| serial.trim().eq_ignore_ascii_case(DEVICE_MAC))
             {
@@ -225,13 +225,13 @@ fn wait_for_wired_hid(usb_path: &Path, timeout: Duration) -> Result<(), Box<dyn 
     let deadline = Instant::now() + timeout;
     loop {
         if let (Some(vid), Some(pid)) = (
-            super::read_hex(usb_path.join("idVendor")),
-            super::read_hex(usb_path.join("idProduct")),
+            read_hex(usb_path.join("idVendor")),
+            read_hex(usb_path.join("idProduct")),
         ) && (vid, pid) != (0x303a, 0x1001)
             && fs::read_dir(usb_path).is_ok_and(|entries| {
                 entries
                     .flatten()
-                    .any(|entry| super::read_hex(entry.path().join("bInterfaceClass")) == Some(3))
+                    .any(|entry| read_hex(entry.path().join("bInterfaceClass")) == Some(3))
             })
         {
             let name = if (vid, pid) == (FALLBACK_USB_VENDOR_ID, FALLBACK_USB_PRODUCT_ID) {

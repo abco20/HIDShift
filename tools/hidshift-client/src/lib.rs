@@ -5,12 +5,12 @@
 //! Web Bluetooth do not each grow their own protocol implementation.
 
 use hidshift::{
-    HostId, MANAGEMENT_EVENT_LEN, MANAGEMENT_HID_EVENT_PACKET_LEN, MANAGEMENT_HID_EVENT_REPORT_ID,
+    MANAGEMENT_EVENT_LEN, MANAGEMENT_HID_EVENT_PACKET_LEN, MANAGEMENT_HID_EVENT_REPORT_ID,
     MANAGEMENT_HID_REQUEST_PACKET_LEN, MANAGEMENT_HID_REQUEST_REPORT_ID,
     MANAGEMENT_HID_RESPONSE_PACKET_LEN, MANAGEMENT_HID_RESPONSE_REPORT_ID, MANAGEMENT_REQUEST_LEN,
     MANAGEMENT_RESPONSE_LEN, ManagementCommand, ManagementEvent, ManagementOutputTarget,
     ManagementOutputTargetStatus, ManagementProtocolError, ManagementRequest, ManagementResponse,
-    ManagementStatus,
+    ManagementResponsePayload, ManagementResult,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,16 +68,9 @@ pub enum ClientError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ActiveTargetNotification {
-    ThisComputer,
-    OtherComputer(HostId),
-    Wired,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ClientTarget {
-    Wired,
-    Ble(HostId),
+pub struct ActiveTargetChange {
+    pub previous: ManagementOutputTarget,
+    pub current: ManagementOutputTarget,
 }
 
 /// Tracks an event stream against authoritative status snapshots. Connection
@@ -85,32 +78,14 @@ enum ClientTarget {
 /// notifications.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ClientSessionTracker {
-    local_host: Option<HostId>,
-    active_target: Option<ClientTarget>,
+    active_target: Option<ManagementOutputTarget>,
     last_event_sequence: Option<u16>,
-    synchronized: bool,
     refresh_pending: bool,
 }
 
 impl ClientSessionTracker {
-    pub const fn new(local_host: Option<HostId>) -> Self {
-        Self {
-            local_host,
-            active_target: None,
-            last_event_sequence: None,
-            synchronized: false,
-            refresh_pending: false,
-        }
-    }
-
     pub fn disconnected(&mut self) {
-        self.synchronized = false;
-        self.refresh_pending = false;
-        self.last_event_sequence = None;
-    }
-
-    pub fn set_local_host(&mut self, host_id: Option<HostId>) {
-        self.local_host = host_id;
+        *self = Self::default();
     }
 
     pub fn accept_event(&mut self, bytes: &[u8]) -> Result<bool, ClientError> {
@@ -128,38 +103,15 @@ impl ClientSessionTracker {
         self.refresh_pending
     }
 
-    pub fn observe_status(&mut self, status: ManagementStatus) -> Option<ActiveTargetNotification> {
-        self.observe_target(status.active_host.map(ClientTarget::Ble))
-    }
-
     pub fn observe_output_status(
         &mut self,
         status: ManagementOutputTargetStatus,
-    ) -> Option<ActiveTargetNotification> {
-        self.observe_target(status.active.map(|target| match target {
-            ManagementOutputTarget::Wired => ClientTarget::Wired,
-            ManagementOutputTarget::Ble(host) => ClientTarget::Ble(host),
-        }))
-    }
-
-    fn observe_target(&mut self, target: Option<ClientTarget>) -> Option<ActiveTargetNotification> {
+    ) -> Option<ActiveTargetChange> {
         self.refresh_pending = false;
-        let previous = self.active_target;
-        self.active_target = target;
-        if !self.synchronized {
-            self.synchronized = true;
-            return None;
-        }
-        if previous == self.active_target {
-            return None;
-        }
-        self.active_target.map(|target| match target {
-            ClientTarget::Wired => ActiveTargetNotification::Wired,
-            ClientTarget::Ble(host) if self.local_host == Some(host) => {
-                ActiveTargetNotification::ThisComputer
-            }
-            ClientTarget::Ble(host) => ActiveTargetNotification::OtherComputer(host),
-        })
+        // A route can disappear while its transport is reconnecting or being prepared.
+        let current = status.active?;
+        let previous = self.active_target.replace(current)?;
+        (previous != current).then_some(ActiveTargetChange { previous, current })
     }
 }
 
@@ -185,7 +137,33 @@ impl PendingRequest {
                 actual: response.request_id,
             });
         }
+        if response.result == ManagementResult::Ok
+            && !self.matches_success_payload(response.payload)
+        {
+            return Err(ClientError::Protocol(
+                ManagementProtocolError::InvalidArgument,
+            ));
+        }
         Ok(response)
+    }
+
+    fn matches_success_payload(self, payload: ManagementResponsePayload) -> bool {
+        match self.request.command {
+            ManagementCommand::GetClientSession => {
+                matches!(payload, ManagementResponsePayload::ClientSession(_))
+            }
+            ManagementCommand::GetSchema => matches!(payload, ManagementResponsePayload::Schema(_)),
+            ManagementCommand::GetStatus => matches!(payload, ManagementResponsePayload::Status(_)),
+            ManagementCommand::GetSettingsBatch {
+                target,
+                start_index,
+            } => matches!(
+                payload,
+                ManagementResponsePayload::SettingsBatch(page)
+                    if page.target() == target && page.start_index() == start_index
+            ),
+            _ => true,
+        }
     }
 }
 
@@ -401,7 +379,7 @@ mod tests {
     #[cfg(feature = "debug-serial")]
     use super::debug_serial::*;
     use super::*;
-    use hidshift::{HostId, ManagementResponsePayload, ManagementResult, ManagementStatus};
+    use hidshift::{HostId, ManagementSettingsBatch, ManagementStatus, SettingTarget};
 
     fn response(request_id: u8) -> [u8; MANAGEMENT_RESPONSE_LEN] {
         ManagementResponse {
@@ -446,7 +424,9 @@ mod tests {
         client.accept(&response(255)).unwrap();
         assert_eq!(
             client
-                .begin(ManagementCommand::SelectHost(HostId(2)))
+                .begin(ManagementCommand::SelectOutputTarget(
+                    ManagementOutputTarget::Ble(HostId(2))
+                ))
                 .unwrap()
                 .request()
                 .request_id,
@@ -467,6 +447,93 @@ mod tests {
         );
         assert!(client.is_pending());
         assert!(client.accept(&response(7)).is_ok());
+    }
+
+    #[test]
+    fn successful_session_schema_and_status_reads_require_the_expected_payload() {
+        let mut client = ManagementClient::new(7);
+        let payloads = [
+            (
+                ManagementCommand::GetClientSession,
+                ManagementResponsePayload::ClientSession(hidshift::ManagementClientSession {
+                    host_id: Some(HostId(2)),
+                }),
+            ),
+            (
+                ManagementCommand::GetSchema,
+                ManagementResponsePayload::Schema(hidshift::ManagementSchema {
+                    version: 1,
+                    setting_count: 0,
+                    history_capacity: 16,
+                    usb_capacity: 16,
+                    hash: 0,
+                    firmware_major: 0,
+                    firmware_minor: 0,
+                    firmware_patch: 0,
+                    capabilities: 0,
+                }),
+            ),
+            (
+                ManagementCommand::GetStatus,
+                ManagementResponsePayload::Status(ManagementStatus::empty(4)),
+            ),
+        ];
+        for (command, expected) in payloads {
+            let request_id = client.begin(command).unwrap().request().request_id;
+            let wrong = ManagementResponse {
+                request_id,
+                result: ManagementResult::Ok,
+                payload: ManagementResponsePayload::None,
+            };
+            assert_eq!(
+                client.accept(&wrong.encode()),
+                Err(ClientError::Protocol(
+                    ManagementProtocolError::InvalidArgument
+                )),
+            );
+            let correct = ManagementResponse {
+                payload: expected,
+                ..wrong
+            };
+            assert_eq!(client.accept(&correct.encode()), Ok(correct));
+        }
+    }
+
+    #[test]
+    fn settings_batches_must_match_the_pending_target_and_cursor() {
+        let mut client = ManagementClient::new(7);
+        let target = SettingTarget::Global;
+        client
+            .begin(ManagementCommand::GetSettingsBatch {
+                target,
+                start_index: 0,
+            })
+            .unwrap();
+        for (page_target, start_index) in [
+            (SettingTarget::Destination(hidshift::OutputTarget::Wired), 0),
+            (target, 1),
+        ] {
+            let page = ManagementSettingsBatch::from_values(page_target, start_index, |_| Some(0))
+                .unwrap();
+            let response = ManagementResponse {
+                request_id: 7,
+                result: ManagementResult::Ok,
+                payload: ManagementResponsePayload::SettingsBatch(page),
+            };
+            assert_eq!(
+                client.accept(&response.encode()),
+                Err(ClientError::Protocol(
+                    ManagementProtocolError::InvalidArgument
+                ))
+            );
+            assert!(client.is_pending());
+        }
+        let response = ManagementResponse {
+            request_id: 7,
+            result: ManagementResult::InvalidSetting,
+            payload: ManagementResponsePayload::None,
+        };
+        assert_eq!(client.accept(&response.encode()), Ok(response));
     }
 
     #[test]
@@ -614,10 +681,9 @@ mod tests {
 
     #[test]
     fn event_refreshes_authoritative_status_without_notifying_initial_sync() {
-        let mut tracker = ClientSessionTracker::new(Some(HostId(2)));
-        let mut status = ManagementStatus::empty(4);
-        status.active_host = Some(HostId(1));
-        assert_eq!(tracker.observe_status(status), None);
+        let mut tracker = ClientSessionTracker::default();
+        let mut status = ble_output(HostId(1));
+        assert_eq!(tracker.observe_output_status(status), None);
 
         assert!(
             tracker
@@ -625,10 +691,13 @@ mod tests {
                 .unwrap()
         );
         assert!(tracker.refresh_pending());
-        status.active_host = Some(HostId(2));
+        status = ble_output(HostId(2));
         assert_eq!(
-            tracker.observe_status(status),
-            Some(ActiveTargetNotification::ThisComputer)
+            tracker.observe_output_status(status),
+            Some(ActiveTargetChange {
+                previous: ManagementOutputTarget::Ble(HostId(1)),
+                current: ManagementOutputTarget::Ble(HostId(2)),
+            })
         );
 
         assert!(
@@ -641,43 +710,78 @@ mod tests {
                 .accept_event(&ManagementEvent::StatusChanged { sequence: 0 }.encode())
                 .unwrap()
         );
-        status.active_host = Some(HostId(3));
+        status = ble_output(HostId(3));
         assert_eq!(
-            tracker.observe_status(status),
-            Some(ActiveTargetNotification::OtherComputer(HostId(3)))
+            tracker.observe_output_status(status),
+            Some(ActiveTargetChange {
+                previous: ManagementOutputTarget::Ble(HostId(2)),
+                current: ManagementOutputTarget::Ble(HostId(3)),
+            })
         );
     }
 
     #[test]
     fn reconnect_uses_a_new_silent_baseline() {
-        let mut tracker = ClientSessionTracker::new(Some(HostId(1)));
-        let mut status = ManagementStatus::empty(4);
-        status.active_host = Some(HostId(1));
-        tracker.observe_status(status);
+        let mut tracker = ClientSessionTracker::default();
+        let mut status = ble_output(HostId(1));
+        tracker.observe_output_status(status);
         tracker.disconnected();
-        status.active_host = Some(HostId(2));
-        assert_eq!(tracker.observe_status(status), None);
+        status = ble_output(HostId(2));
+        assert_eq!(tracker.observe_output_status(status), None);
     }
 
-    #[test]
-    fn dual_s3_tracker_distinguishes_wired_from_ble_destinations() {
-        let mut tracker = ClientSessionTracker::new(Some(HostId(1)));
-        let mut status = hidshift::ManagementOutputTargetStatus {
-            selected: hidshift::ManagementOutputTarget::Ble(HostId(1)),
-            active: Some(hidshift::ManagementOutputTarget::Ble(HostId(1))),
+    fn ble_output(host: HostId) -> ManagementOutputTargetStatus {
+        let target = ManagementOutputTarget::Ble(host);
+        ManagementOutputTargetStatus {
+            selected: target,
+            active: Some(target),
             availability: hidshift::OutputTargetAvailability::Ready,
             wired_ready: true,
-            ready_ble_mask: 1,
+            ready_ble_mask: 1 << (host.0 - 1),
             effective_presentation: hidshift::ManagementUsbPresentationKind::Fallback,
             mirror_configured: false,
             operation_id: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn tracker_distinguishes_wired_from_ble_destinations() {
+        let mut tracker = ClientSessionTracker::default();
+        let mut status = ble_output(HostId(1));
         assert_eq!(tracker.observe_output_status(status), None);
         status.selected = hidshift::ManagementOutputTarget::Wired;
+        status.active = None;
+        status.availability = hidshift::OutputTargetAvailability::ConnectedNotReady;
+        status.wired_ready = false;
+        assert_eq!(tracker.observe_output_status(status), None);
         status.active = Some(hidshift::ManagementOutputTarget::Wired);
+        status.availability = hidshift::OutputTargetAvailability::Ready;
+        status.wired_ready = true;
         assert_eq!(
             tracker.observe_output_status(status),
-            Some(ActiveTargetNotification::Wired)
+            Some(ActiveTargetChange {
+                previous: ManagementOutputTarget::Ble(HostId(1)),
+                current: ManagementOutputTarget::Wired,
+            })
         );
+    }
+
+    #[test]
+    fn a_temporarily_inactive_route_does_not_notify_when_the_same_target_returns() {
+        let mut tracker = ClientSessionTracker::default();
+        let mut status = ble_output(HostId(1));
+        assert_eq!(tracker.observe_output_status(status), None);
+
+        for sequence in 1..=3 {
+            assert!(
+                tracker
+                    .accept_event(&ManagementEvent::StatusChanged { sequence }.encode())
+                    .unwrap()
+            );
+            status.active = None;
+            assert_eq!(tracker.observe_output_status(status), None);
+            status = ble_output(HostId(1));
+            assert_eq!(tracker.observe_output_status(status), None);
+        }
     }
 }

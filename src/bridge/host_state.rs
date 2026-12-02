@@ -110,7 +110,23 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
     }
 
     pub fn restore(&mut self, storage: &StorageState) -> Result<(), HostStateError> {
-        self.active_target = storage.last_active_host;
+        self.restore_with_active(storage, storage.last_active_host)
+    }
+
+    pub(super) fn restore_with_active(
+        &mut self,
+        storage: &StorageState,
+        last_active_host: Option<HostId>,
+    ) -> Result<(), HostStateError> {
+        if storage.hosts().len() > HOSTS {
+            return Err(HostStateError::HostCapacity);
+        }
+        for host in storage.hosts() {
+            host.host_id
+                .validated()
+                .map_err(|_| HostStateError::InvalidHostId)?;
+        }
+        self.active_target = last_active_host;
         self.hosts = [None; HOSTS];
 
         for stored_host in storage.hosts().iter().copied() {
@@ -192,48 +208,6 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
         Ok(changed)
     }
 
-    pub fn next_connected_target(&self) -> Option<HostId> {
-        self.next_connected_target_after(self.active_target)
-    }
-
-    pub fn next_connected_target_after(&self, current: Option<HostId>) -> Option<HostId> {
-        self.next_target_after(current, |host| host.connected)
-    }
-
-    pub fn next_ready_target_after(
-        &self,
-        current: Option<HostId>,
-        report: ReportKind,
-    ) -> Option<HostId> {
-        self.next_target_after(current, |host| host.can_send(report))
-    }
-
-    fn next_target_after(
-        &self,
-        current: Option<HostId>,
-        mut is_candidate: impl FnMut(&HostRuntimeState) -> bool,
-    ) -> Option<HostId> {
-        let mut first_connected = None;
-        let mut return_next = current.is_none();
-
-        for host in self.hosts.iter().flatten() {
-            if !is_candidate(host) {
-                continue;
-            }
-            if first_connected.is_none() {
-                first_connected = Some(host.host_id);
-            }
-            if return_next {
-                return Some(host.host_id);
-            }
-            if Some(host.host_id) == current {
-                return_next = true;
-            }
-        }
-
-        first_connected
-    }
-
     pub fn pairing_candidate(&self) -> Option<HostId> {
         if let Some(active) = self.active_target
             && self.host(active).is_some_and(|host| !host.has_bond())
@@ -249,6 +223,16 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
             }
         }
         None
+    }
+
+    pub(super) fn validate_upsert(&self, host_id: HostId) -> Result<(), HostStateError> {
+        host_id
+            .validated()
+            .map_err(|_| HostStateError::InvalidHostId)?;
+        if self.host(host_id).is_none() && self.hosts.iter().all(Option::is_some) {
+            return Err(HostStateError::HostCapacity);
+        }
+        Ok(())
     }
 
     fn upsert_host(&mut self, host_id: HostId) -> Result<&mut HostRuntimeState, HostStateError> {
@@ -477,30 +461,6 @@ mod tests {
         let snapshot = hosts.storage_state(4).unwrap();
         assert!(snapshot.hosts()[0].bonded);
         assert_eq!(snapshot.hosts()[0].bond, Some(stored_bond));
-    }
-
-    #[test]
-    fn next_connected_target_cycles_across_connected_hosts() {
-        let mut hosts = BleHostStateMachine::<3>::new();
-        hosts.on_connected(HOST_A).unwrap();
-        hosts.on_connected(HOST_B).unwrap();
-        hosts.set_active_target(HOST_A).unwrap();
-
-        assert_eq!(hosts.next_connected_target(), Some(HOST_B));
-
-        hosts.set_active_target(HOST_B).unwrap();
-        assert_eq!(hosts.next_connected_target(), Some(HOST_A));
-    }
-
-    #[test]
-    fn next_connected_target_skips_disconnected_hosts() {
-        let mut hosts = BleHostStateMachine::<3>::new();
-        hosts.on_connected(HOST_A).unwrap();
-        hosts.on_connected(HOST_B).unwrap();
-        hosts.on_disconnected(HOST_A);
-        hosts.set_active_target(HOST_A).unwrap();
-
-        assert_eq!(hosts.next_connected_target(), Some(HOST_B));
     }
 
     #[test]

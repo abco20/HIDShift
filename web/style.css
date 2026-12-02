@@ -190,7 +190,7 @@ button.icon-button { display: grid; width: 40px; padding: 0; place-items: center
 .range-control output { display: block; margin-bottom: 3px; color: var(--accent); font-size: 13px; font-weight: 700; text-align: center; }
 .range-control input { width: 100%; accent-color: var(--accent); }
 .range-labels { display: flex; justify-content: space-between; color: var(--muted); font-size: 9px; }
-.settings-panel { display: grid; gap: 24px; }
+.settings-panel { display: grid; gap: 16px; }
 .setting-group-title h3 { margin: 0 0 3px; font-size: 13px; }
 .setting-group-title p { margin: 0; color: var(--muted); font-size: 10px; }
 .settings-list { overflow: hidden; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
@@ -253,4 +253,24 @@ button.text-button { min-height: 24px; padding: 2px 6px; background: transparent
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+}
+
+.settings-disclosure { padding: 10px 14px; }
+.settings-disclosure > button { display: flex; align-items: center; gap: 10px; }
+.settings-disclosure > .settings-panel { margin-top: 12px; }
+.setting-group-title { margin-bottom: 6px; }
+.remap-list { display: grid; gap: 6px; }
+.remap-list:has(.remap-row) { margin-bottom: 8px; }
+.remap-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
+  align-items: start; gap: 8px; padding: 10px;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
+}
+.remap-field > span { display: block; margin-bottom: 4px; color: var(--muted); font-size: 11px; }
+.remap-arrow { margin-top: 25px; color: var(--muted); }
+.remap-actions { display: flex; gap: 4px; margin-top: 18px; }
+.shortcut-control { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+@media (max-width: 560px) {
+  .remap-row { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
+  .remap-actions { grid-column: 1 / -1; justify-content: end; margin-top: 0; }
 }

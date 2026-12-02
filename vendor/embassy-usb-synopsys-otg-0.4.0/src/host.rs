@@ -1,10 +1,12 @@
 //! USB Host mode driver for Synopsys DWC2 OTG controllers.
 
-use core::cell::UnsafeCell;
+use core::cell::{Cell, RefCell, UnsafeCell};
 use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::task::Poll;
 
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embassy_usb_driver::host::{
@@ -47,6 +49,17 @@ const HCINT_NYET_MASK: u32 = 1 << 6;
 // NAK, or an error in the scheduled frame. A missing host-channel interrupt is
 // therefore a controller/ISR synchronization failure, not an idle endpoint.
 const PERIODIC_TRANSACTION_TIMEOUT: Duration = Duration::from_millis(20);
+const CHANNEL_HALT_TIMEOUT: Duration = Duration::from_millis(20);
+const CHANNEL_HALT_POLL_INTERVAL: Duration = Duration::from_micros(250);
+const MAX_TRANSACTION_ERRORS: u8 = 3;
+const MAX_IRQ_LOSSES: u8 = 3;
+const CONTROLLER_TIMEOUT: Duration = Duration::from_millis(20);
+const PORT_ENABLE_TIMEOUT: Duration = Duration::from_millis(100);
+const MAX_HOST_CHANNELS: usize = 16;
+// A low-speed interrupt endpoint behind a hub can miss several consecutive
+// polls. Let the hub report physical removal and give the reader time to
+// recover from a burst of PRE errors. Control requests keep the shorter limit.
+const MAX_PREAMBLE_INTERRUPT_ERRORS: u8 = 32;
 
 // Port event bitflags (OR'd together, not mutually exclusive).
 const PORT_EVENT_CONNECTED: u8 = 1 << 0;
@@ -54,17 +67,52 @@ const PORT_EVENT_DISCONNECTED: u8 = 1 << 1;
 const PORT_EVENT_ENABLED: u8 = 1 << 2;
 const PORT_EVENT_OVERCURRENT: u8 = 1 << 3;
 
+#[derive(Clone, Copy)]
+enum ChannelLease {
+    Free,
+    Owned,
+    Retiring(Instant),
+}
+
+#[derive(Default)]
+struct PreambleQueue {
+    channels: [usize; MAX_HOST_CHANNELS],
+    len: usize,
+    previous: Option<usize>,
+}
+
+impl PreambleQueue {
+    fn push(&mut self, index: usize) {
+        self.channels[self.len] = index;
+        self.len += 1;
+    }
+
+    fn front(&self) -> Option<usize> {
+        (self.len != 0).then_some(self.channels[0])
+    }
+
+    fn remove(&mut self, index: usize) -> Option<usize> {
+        let position = self.channels[..self.len]
+            .iter()
+            .position(|&channel| channel == index)?;
+        self.channels.copy_within(position + 1..self.len, position);
+        self.len -= 1;
+        if position == 0 { self.front() } else { None }
+    }
+}
+
 /// Per-channel state for interrupt communication.
 struct ChannelState {
     waker: AtomicWaker,
     result: AtomicU16,
+    halt_queued: AtomicBool,
     /// Buffer pointer for RX FIFO reads.
     rx_buffer: UnsafeCell<*mut u8>,
     /// Number of bytes received into the buffer.
     rx_count: UnsafeCell<usize>,
     /// Buffer capacity.
     rx_capacity: UnsafeCell<usize>,
-    allocated: AtomicBool,
+    lease: Mutex<CriticalSectionRawMutex, Cell<ChannelLease>>,
 }
 
 // SAFETY: Buffer access is synchronized between ISR and poll_fn via result atomic.
@@ -76,6 +124,8 @@ struct HostStateFields {
     port_event: AtomicU8,
     port_speed: AtomicU8,
     suspended: AtomicBool,
+    needs_recovery: AtomicBool,
+    preamble_queue: Mutex<CriticalSectionRawMutex, RefCell<PreambleQueue>>,
 }
 
 /// Storage object for USB host driver state. Create one per OTG instance.
@@ -92,10 +142,11 @@ impl<const CH_COUNT: usize> HostStateStorage<CH_COUNT> {
                 ChannelState {
                     waker: AtomicWaker::new(),
                     result: AtomicU16::new(0),
+                    halt_queued: AtomicBool::new(false),
                     rx_buffer: UnsafeCell::new(core::ptr::null_mut()),
                     rx_count: UnsafeCell::new(0),
                     rx_capacity: UnsafeCell::new(0),
-                    allocated: AtomicBool::new(false),
+                    lease: Mutex::new(Cell::new(ChannelLease::Free)),
                 }
             }; CH_COUNT],
             fields: HostStateFields {
@@ -103,6 +154,12 @@ impl<const CH_COUNT: usize> HostStateStorage<CH_COUNT> {
                 port_event: AtomicU8::new(0),
                 port_speed: AtomicU8::new(0),
                 suspended: AtomicBool::new(false),
+                needs_recovery: AtomicBool::new(false),
+                preamble_queue: Mutex::new(RefCell::new(PreambleQueue {
+                    channels: [0; MAX_HOST_CHANNELS],
+                    len: 0,
+                    previous: None,
+                })),
             },
         }
     }
@@ -129,6 +186,45 @@ impl HostState<'_> {
     /// Returns the number of host channels supported by this state.
     pub fn channel_count(&self) -> usize {
         self.channels.len()
+    }
+
+    #[inline(always)]
+    fn needs_recovery(&self) -> bool {
+        self.fields.needs_recovery.load(Ordering::Acquire)
+    }
+
+    fn request_recovery(&self) {
+        if !self.fields.needs_recovery.swap(true, Ordering::AcqRel) {
+            self.fields.port_waker.wake();
+            self.wake_channels();
+        }
+    }
+
+    fn wake_channels(&self) {
+        for channel in self.channels {
+            channel.waker.wake();
+        }
+    }
+
+    fn preamble_queue<R>(&self, f: impl FnOnce(&mut PreambleQueue) -> R) -> R {
+        self.fields
+            .preamble_queue
+            .lock(|queue| f(&mut queue.borrow_mut()))
+    }
+}
+
+impl ChannelState {
+    fn is_owned(&self) -> bool {
+        self.lease
+            .lock(|lease| matches!(lease.get(), ChannelLease::Owned))
+    }
+
+    // Called with the lease locked. Keep the channel reserved until hardware
+    // acknowledges the halt, or until a controller reset completes.
+    fn reap(&self, r: Otg, index: usize, lease: &Cell<ChannelLease>) {
+        if matches!(lease.get(), ChannelLease::Retiring(_)) && !r.hcchar(index).read().chena() {
+            lease.set(ChannelLease::Free);
+        }
     }
 }
 
@@ -181,7 +277,10 @@ pub unsafe fn on_host_interrupt(r: Otg, state: &HostState<'_>) {
                     _ => 0,    // Default to full speed
                 };
                 state.fields.port_speed.store(speed, Ordering::Release);
-                state.fields.port_event.fetch_or(PORT_EVENT_ENABLED, Ordering::Release);
+                state
+                    .fields
+                    .port_event
+                    .fetch_or(PORT_EVENT_ENABLED, Ordering::Release);
             } else {
                 // Port disabled
                 leave_suspend_after_disconnect(r, state);
@@ -259,7 +358,11 @@ pub unsafe fn on_host_interrupt(r: Otg, state: &HostState<'_>) {
                     while remaining >= 4 {
                         let word = r.fifo(0).read().0;
                         unsafe {
-                            core::ptr::copy_nonoverlapping(word.to_ne_bytes().as_ptr(), dst.add(offset), 4);
+                            core::ptr::copy_nonoverlapping(
+                                word.to_ne_bytes().as_ptr(),
+                                dst.add(offset),
+                                4,
+                            );
                         }
                         offset += 4;
                         remaining -= 4;
@@ -267,7 +370,11 @@ pub unsafe fn on_host_interrupt(r: Otg, state: &HostState<'_>) {
                     if remaining > 0 {
                         let word = r.fifo(0).read().0;
                         unsafe {
-                            core::ptr::copy_nonoverlapping(word.to_ne_bytes().as_ptr(), dst.add(offset), remaining);
+                            core::ptr::copy_nonoverlapping(
+                                word.to_ne_bytes().as_ptr(),
+                                dst.add(offset),
+                                remaining,
+                            );
                         }
                     }
                     unsafe {
@@ -291,7 +398,9 @@ pub unsafe fn on_host_interrupt(r: Otg, state: &HostState<'_>) {
                     }
                 }
             }
-            vals::Pktstsh::IN_DATA_DONE | vals::Pktstsh::DATA_TOGGLE_ERR | vals::Pktstsh::CHANNEL_HALTED => {
+            vals::Pktstsh::IN_DATA_DONE
+            | vals::Pktstsh::DATA_TOGGLE_ERR
+            | vals::Pktstsh::CHANNEL_HALTED => {
                 // These don't have FIFO data to read
             }
             _ => {
@@ -310,13 +419,15 @@ pub unsafe fn on_host_interrupt(r: Otg, state: &HostState<'_>) {
         // this, multi-packet bulk/interrupt IN transfers stop after the
         // first packet. In DMA modes the core self-schedules; STM32 OTG
         // runs in slave mode so software must re-arm per packet.
-        if ch_num < ch_count && matches!(status.pktstsh(), vals::Pktstsh::IN_DATA_RX) {
-            let hctsiz = r.hctsiz(ch_num).read();
-            if hctsiz.pktcnt() > 0 {
-                r.hcchar(ch_num).modify(|w| {
-                    w.set_chena(true);
-                    w.set_chdis(false);
-                });
+        if matches!(status.pktstsh(), vals::Pktstsh::IN_DATA_RX) {
+            let hcchar = r.hcchar(ch_num).read();
+            let buffer_attached = !unsafe { *state.channels[ch_num].rx_buffer.get() }.is_null();
+            if buffer_attached
+                && hcchar.chena()
+                && !hcchar.chdis()
+                && r.hctsiz(ch_num).read().pktcnt() > 0
+            {
+                r.hcchar(ch_num).write_value(hcchar);
             }
         }
     }
@@ -358,13 +469,18 @@ pub unsafe fn on_host_interrupt(r: Otg, state: &HostState<'_>) {
                     events |= EV_CHH;
                 }
 
-                trace!("otg-host: hcint ch={} raw={:#010x} -> events={:#06x}", ch, hcint.0, events,);
+                trace!(
+                    "otg-host: hcint ch={} raw={:#010x} -> events={:#06x}",
+                    ch, hcint.0, events,
+                );
 
                 // Clear all channel interrupts
                 r.hcint(ch).write_value(hcint);
 
                 if events != 0 {
-                    state.channels[ch].result.fetch_or(events, Ordering::Release);
+                    state.channels[ch]
+                        .result
+                        .fetch_or(events, Ordering::Release);
                     state.channels[ch].waker.wake();
                 }
             }
@@ -430,10 +546,31 @@ fn leave_suspend_after_disconnect(r: Otg, state: &HostState<'_>) {
     });
 }
 
+fn request_channel_halt(r: Otg, ch: usize, state: &ChannelState) {
+    critical_section::with(|_| {
+        let mut hcchar = r.hcchar(ch).read();
+        if !hcchar.chena() || state.halt_queued.load(Ordering::Relaxed) {
+            return;
+        }
+        let has_queue_space = match hcchar.eptyp() {
+            vals::Eptyp::INTERRUPT | vals::Eptyp::ISOCHRONOUS => r.hptxsts().read().ptxqsav() != 0,
+            _ => r.hnptxsts().read().nptqxsav() != 0,
+        };
+        // In slave mode, a halt consumes a request queue entry. CHDIS alone
+        // flushes requests for this channel when the queue is full. The next
+        // wait for this channel can submit the halt once there is room.
+        hcchar.set_chdis(true);
+        hcchar.set_chena(has_queue_space);
+        r.hcchar(ch).write_value(hcchar);
+        state.halt_queued.store(has_queue_space, Ordering::Relaxed);
+    });
+}
+
 /// USB OTG Host Driver.
 pub struct OtgHost<'d> {
     instance: OtgHostInstance<'d>,
     inited: bool,
+    connected: bool,
 }
 
 impl<'d> OtgHost<'d> {
@@ -442,6 +579,7 @@ impl<'d> OtgHost<'d> {
         Self {
             instance,
             inited: false,
+            connected: false,
         }
     }
 
@@ -453,12 +591,12 @@ impl<'d> OtgHost<'d> {
         }
     }
 
-    async fn configure_as_host(&self) {
+    async fn configure_as_host(&self) -> Result<(), PipeError> {
         let r = self.instance.regs;
         let phy_type = self.instance.phy_type;
 
         // Wait for AHB bus to be idle before configuring registers.
-        while !r.grstctl().read().ahbidl() {}
+        wait_for_hardware(|| r.grstctl().read().ahbidl()).await?;
 
         // Configure GCCFG for host mode based on core version.
         // The register layout varies across DWC2 revisions; use CID to select.
@@ -500,17 +638,16 @@ impl<'d> OtgHost<'d> {
             w.set_physel(phy_type.internal() && !phy_type.high_speed());
         });
 
-        // Wait for host mode to take effect (~25ms).
-        // Poll cmod bit with async yield between attempts.
-        for _ in 0..50u32 {
-            if r.gintsts().read().cmod() {
-                break;
+        with_timeout(Duration::from_millis(50), async {
+            while !r.gintsts().read().cmod() {
+                Timer::after_millis(1).await;
             }
-            embassy_time::Timer::after_millis(1).await;
-        }
+        })
+        .await
+        .map_err(|_| PipeError::Timeout)
     }
 
-    fn init_host(&self) {
+    async fn init_host(&self) -> Result<(), PipeError> {
         let r = self.instance.regs;
 
         // Ensure PHY clock is running (clear any power/clock gating).
@@ -519,7 +656,11 @@ impl<'d> OtgHost<'d> {
         // Configure HCFG: set PHY clock.
         // fslspcs=0: 30/60 MHz (HS PHY); fslspcs=1: 48 MHz (FS PHY).
         r.hcfg().modify(|w| {
-            w.set_fslspcs(if self.instance.phy_type.high_speed() { 0 } else { 1 });
+            w.set_fslspcs(if self.instance.phy_type.high_speed() {
+                0
+            } else {
+                1
+            });
         });
 
         // Configure FIFO sizes for host mode:
@@ -545,20 +686,9 @@ impl<'d> OtgHost<'d> {
                 w.set_sa(rx_size + nptx_size);
                 w.set_fd(ptx_size);
             });
-
-            // Flush all FIFOs
-            r.grstctl().write(|w| {
-                w.set_rxfflsh(true);
-                w.set_txfflsh(true);
-                w.set_txfnum(0x10); // Flush all TX FIFOs
-            });
         });
 
-        // Wait for flush to complete
-        while {
-            let x = r.grstctl().read();
-            x.rxfflsh() || x.txfflsh()
-        } {}
+        flush_fifos(r).await?;
 
         // Power the port
         let safe_val = hprt_read_safe(r);
@@ -568,7 +698,8 @@ impl<'d> OtgHost<'d> {
         });
 
         // Clear all pending interrupts
-        r.gintsts().write_value(crate::otg_v1::regs::Gintsts(0xFFFF_FFFF));
+        r.gintsts()
+            .write_value(crate::otg_v1::regs::Gintsts(0xFFFF_FFFF));
 
         // Enable host-mode interrupts
         r.gintmsk().write(|w| {
@@ -579,11 +710,139 @@ impl<'d> OtgHost<'d> {
             w.set_sofm(true); // SOF required for periodic (interrupt/isochronous) transfers
         });
 
-        // Enable global interrupt
-        r.gahbcfg().write(|w| {
-            w.set_gint(true);
-        });
+        // Enable global interrupt.
+        r.gahbcfg().write(|w| w.set_gint(true));
+        Ok(())
     }
+
+    async fn recover_controller(&self) -> Result<(), PipeError> {
+        let OtgHostInstance { regs: r, state, .. } = self.instance;
+        // Every old pipe still owns its channel index until its Drop completes.
+        // Recovery invalidates transfers and wakes them before we wait here.
+        self.wait_for_pipe_release().await;
+
+        r.gahbcfg().write(|w| w.set_gint(false));
+        r.pcgcctl().write_value(Default::default());
+        wait_for_hardware(|| r.grstctl().read().ahbidl()).await?;
+        r.grstctl().write(|w| w.set_csrst(true));
+        wait_for_hardware(|| !r.grstctl().read().csrst()).await?;
+        self.configure_as_host().await?;
+
+        state.fields.port_event.store(0, Ordering::Release);
+        state.fields.suspended.store(false, Ordering::Release);
+        state.preamble_queue(|queue| *queue = PreambleQueue::default());
+        self.init_host().await?;
+        for channel in state.channels {
+            channel.result.store(0, Ordering::Release);
+            channel.halt_queued.store(false, Ordering::Relaxed);
+            channel.lease.lock(|lease| lease.set(ChannelLease::Free));
+        }
+        state.fields.needs_recovery.store(false, Ordering::Release);
+        // Soft reset can consume the original connect interrupt while the
+        // device remains attached. Re-run root reset from the live port status.
+        if r.hprt().read().pcsts() {
+            state
+                .fields
+                .port_event
+                .fetch_or(PORT_EVENT_CONNECTED, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    async fn wait_for_pipe_release(&self) {
+        let state = self.instance.state;
+        poll_fn(|cx| {
+            state.fields.port_waker.register(cx.waker());
+            if state.channels.iter().any(ChannelState::is_owned) {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+    }
+
+    fn service_retiring_channels(&self) -> bool {
+        let OtgHostInstance { regs: r, state, .. } = self.instance;
+        let mut pending = false;
+        for (index, channel) in state.channels.iter().enumerate() {
+            let timed_out = channel.lease.lock(|lease| {
+                channel.reap(r, index, lease);
+                if let ChannelLease::Retiring(deadline) = lease.get() {
+                    if Instant::now() >= deadline {
+                        return true;
+                    }
+                    request_channel_halt(r, index, channel);
+                    pending = true;
+                }
+                false
+            });
+            if timed_out {
+                warn!("otg-host: dropped channel {} failed to halt", index);
+                state.request_recovery();
+                break;
+            }
+        }
+        pending
+    }
+
+    async fn wait_for_port_event(&self, wanted: u8) -> u8 {
+        let state = self.instance.state;
+        let take_event = || {
+            for event in [PORT_EVENT_OVERCURRENT, PORT_EVENT_DISCONNECTED, wanted] {
+                if state.fields.port_event.load(Ordering::Acquire) & event != 0 {
+                    state.fields.port_event.fetch_and(!event, Ordering::AcqRel);
+                    return Some(event);
+                }
+            }
+            None
+        };
+        loop {
+            // A dropped pipe needs a bounded halt even when no other device
+            // tries to allocate a channel. No timer runs on an idle bus.
+            let registering = poll_fn(|cx| {
+                state.fields.port_waker.register(cx.waker());
+                if state.needs_recovery() {
+                    Poll::Ready(Some(0))
+                } else if let Some(event) = take_event() {
+                    Poll::Ready(Some(event))
+                } else if self.service_retiring_channels() {
+                    Poll::Ready(None)
+                } else if state.needs_recovery() {
+                    Poll::Ready(Some(0))
+                } else {
+                    Poll::Pending
+                }
+            });
+            if let Some(event) = registering.await {
+                return event;
+            }
+            Timer::after(CHANNEL_HALT_POLL_INTERVAL).await;
+        }
+    }
+}
+
+async fn wait_for_hardware(mut ready: impl FnMut() -> bool) -> Result<(), PipeError> {
+    with_timeout(CONTROLLER_TIMEOUT, async {
+        while !ready() {
+            Timer::after(CHANNEL_HALT_POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .map_err(|_| PipeError::Timeout)
+}
+
+async fn flush_fifos(r: Otg) -> Result<(), PipeError> {
+    r.grstctl().write(|w| {
+        w.set_rxfflsh(true);
+        w.set_txfflsh(true);
+        w.set_txfnum(0x10); // all TX FIFOs
+    });
+    wait_for_hardware(|| {
+        let status = r.grstctl().read();
+        !status.rxfflsh() && !status.txfflsh()
+    })
+    .await
 }
 
 /// Bus-wide root-port power-state control for an initialized OTG host.
@@ -598,20 +857,23 @@ pub struct OtgHostPortControl<'d> {
 }
 
 impl OtgHostPortControl<'_> {
+    /// End the root session and reinitialize the OTG controller.
+    ///
+    /// The controller emits a disconnect event and waits for old pipes to be
+    /// dropped before resetting the hardware and detecting the attached device.
+    pub fn request_recovery(&self) {
+        self.state.request_recovery();
+    }
+
     /// Suspends the root port and pauses every allocated host channel.
     pub async fn suspend(&self) {
-        if self.state.fields.suspended.swap(true, Ordering::AcqRel) {
+        if self.state.needs_recovery() || self.state.fields.suspended.swap(true, Ordering::AcqRel) {
             return;
         }
 
         for (index, channel) in self.state.channels.iter().enumerate() {
-            if channel.allocated.load(Ordering::Acquire)
-                && self.regs.hcchar(index).read().chena()
-            {
-                self.regs.hcchar(index).modify(|w| {
-                    w.set_chena(true);
-                    w.set_chdis(true);
-                });
+            if channel.is_owned() {
+                request_channel_halt(self.regs, index, channel);
             }
         }
         Timer::after_millis(1).await;
@@ -626,7 +888,7 @@ impl OtgHostPortControl<'_> {
         });
 
         for channel in self.state.channels {
-            if channel.allocated.load(Ordering::Acquire) {
+            if channel.is_owned() {
                 channel.result.fetch_or(EV_SUSPEND, Ordering::Release);
                 channel.waker.wake();
             }
@@ -635,7 +897,7 @@ impl OtgHostPortControl<'_> {
 
     /// Resumes the root port and releases paused channel transfers.
     pub async fn resume(&self) {
-        if !self.state.fields.suspended.load(Ordering::Acquire) {
+        if self.state.needs_recovery() || !self.state.fields.suspended.load(Ordering::Acquire) {
             return;
         }
 
@@ -656,7 +918,7 @@ impl OtgHostPortControl<'_> {
 
         self.state.fields.suspended.store(false, Ordering::Release);
         for channel in self.state.channels {
-            if channel.allocated.load(Ordering::Acquire) {
+            if channel.is_owned() {
                 channel.waker.wake();
             }
         }
@@ -701,16 +963,26 @@ impl<'d> UsbHostAllocator<'d> for OtgHostAllocator<'d> {
             None => speed_code == 1,
         };
 
-        let max_ch = self.state.channels.len();
-        // Find a free channel using atomic CAS
-        for i in 0..max_ch {
-            if self.state.channels[i]
-                .allocated
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                self.state.channels[i].result.store(0, Ordering::Release);
-
+        for (i, channel) in self
+            .state
+            .channels
+            .iter()
+            .enumerate()
+            .take(MAX_HOST_CHANNELS)
+        {
+            let claimed = channel.lease.lock(|lease| {
+                if self.state.needs_recovery() {
+                    return false;
+                }
+                channel.reap(self.regs, i, lease);
+                if !matches!(lease.get(), ChannelLease::Free) {
+                    return false;
+                }
+                lease.set(ChannelLease::Owned);
+                channel.result.store(0, Ordering::Release);
+                true
+            });
+            if claimed {
                 return Ok(Channel {
                     regs: self.regs,
                     state: self.state,
@@ -721,7 +993,7 @@ impl<'d> UsbHostAllocator<'d> for OtgHostAllocator<'d> {
                     interval_ms,
                     next_periodic_poll: Instant::from_ticks(0),
                     periodic_error_count: 0,
-                    periodic_recovery_count: 0,
+                    irq_recovery_count: Cell::new(0),
                     is_low_speed,
                     split,
                     data_toggle: false,
@@ -730,7 +1002,11 @@ impl<'d> UsbHostAllocator<'d> for OtgHostAllocator<'d> {
             }
         }
 
-        Err(HostError::OutOfPipes)
+        if self.state.needs_recovery() {
+            Err(PipeError::Disconnected.into())
+        } else {
+            Err(HostError::OutOfPipes)
+        }
     }
 }
 
@@ -745,164 +1021,149 @@ impl<'d> UsbHostController<'d> for OtgHost<'d> {
     }
 
     async fn wait_for_device_event(&mut self) -> DeviceEvent {
-        // Lazily initialize the host hardware on first call.
-        if !self.inited {
-            self.configure_as_host().await;
-            self.init_host();
-            self.inited = true;
-        }
-
+        let OtgHostInstance {
+            regs: r,
+            state,
+            phy_type,
+            ..
+        } = self.instance;
         loop {
-            // Wait for CONNECTED or DISCONNECTED event.
-            let event = poll_fn(|cx| {
-                let state = self.instance.state;
-                state.fields.port_waker.register(cx.waker());
-
-                let ev = state.fields.port_event.load(Ordering::Acquire);
-                if ev & PORT_EVENT_OVERCURRENT != 0 {
+            if state.needs_recovery() {
+                if self.inited {
+                    self.inited = false;
+                    self.connected = false;
+                    return DeviceEvent::Disconnected;
+                }
+                if self.recover_controller().await.is_err() {
+                    warn!("otg-host: controller reset failed; retrying");
+                    Timer::after_millis(100).await;
+                    continue;
+                }
+                self.inited = true;
+            } else if !self.inited {
+                if self.configure_as_host().await.is_err() || self.init_host().await.is_err() {
+                    state.request_recovery();
+                    continue;
+                }
+                self.inited = true;
+                if r.hprt().read().pcsts() {
                     state
                         .fields
                         .port_event
-                        .fetch_and(!PORT_EVENT_OVERCURRENT, Ordering::AcqRel);
-                    return Poll::Ready(PORT_EVENT_OVERCURRENT);
+                        .fetch_or(PORT_EVENT_CONNECTED, Ordering::Release);
                 }
-
-                if ev & PORT_EVENT_DISCONNECTED != 0 {
-                    state
-                        .fields
-                        .port_event
-                        .fetch_and(!PORT_EVENT_DISCONNECTED, Ordering::AcqRel);
-                    // Wake all channels to signal disconnection
-                    for ch in state.channels {
-                        if ch.allocated.load(Ordering::Relaxed) {
-                            ch.result.fetch_or(EV_DISCONNECT, Ordering::Release);
-                            ch.waker.wake();
-                        }
-                    }
-
-                    return Poll::Ready(PORT_EVENT_DISCONNECTED);
-                }
-                if ev & PORT_EVENT_CONNECTED != 0 {
-                    state
-                        .fields
-                        .port_event
-                        .fetch_and(!PORT_EVENT_CONNECTED, Ordering::AcqRel);
-                    return Poll::Ready(PORT_EVENT_CONNECTED);
-                }
-                Poll::Pending
-            })
-            .await;
-
-            if event == PORT_EVENT_DISCONNECTED {
-                return DeviceEvent::Disconnected;
             }
 
-            // Connected: perform bus reset.
-            self.bus_reset().await;
+            let wanted = if self.connected {
+                0
+            } else {
+                PORT_EVENT_CONNECTED
+            };
+            let event = self.wait_for_port_event(wanted).await;
+            match event {
+                0 => continue,
+                PORT_EVENT_DISCONNECTED | PORT_EVENT_OVERCURRENT => return self.end_session(event),
+                _ => {}
+            }
 
-            // Now wait for ENABLED or DISCONNECTED.
-            let enabled_event = poll_fn(|cx| {
-                let state = self.instance.state;
-                state.fields.port_waker.register(cx.waker());
+            self.wait_for_pipe_release().await;
+            if state.needs_recovery() || !r.hprt().read().pcsts() {
+                continue;
+            }
+            state
+                .fields
+                .port_event
+                .fetch_and(!PORT_EVENT_ENABLED, Ordering::AcqRel);
+            if self.reset_port().await.is_err() {
+                warn!("otg-host: root reset could not halt channels or flush FIFOs");
+                state.request_recovery();
+                continue;
+            }
 
-                let ev = state.fields.port_event.load(Ordering::Acquire);
-                if ev & PORT_EVENT_OVERCURRENT != 0 {
-                    state
-                        .fields
-                        .port_event
-                        .fetch_and(!PORT_EVENT_OVERCURRENT, Ordering::AcqRel);
-                    return Poll::Ready(PORT_EVENT_OVERCURRENT);
-                }
-                if ev & PORT_EVENT_DISCONNECTED != 0 {
-                    state
-                        .fields
-                        .port_event
-                        .fetch_and(!PORT_EVENT_DISCONNECTED, Ordering::AcqRel);
-                    for ch in state.channels {
-                        if ch.allocated.load(Ordering::Relaxed) {
-                            ch.result.fetch_or(EV_DISCONNECT, Ordering::Release);
-                            ch.waker.wake();
-                        }
-                    }
-                    return Poll::Ready(PORT_EVENT_DISCONNECTED);
-                }
-                if ev & PORT_EVENT_ENABLED != 0 {
-                    state.fields.port_event.fetch_and(!PORT_EVENT_ENABLED, Ordering::AcqRel);
-                    return Poll::Ready(PORT_EVENT_ENABLED);
-                }
-                Poll::Pending
-            })
+            let event = with_timeout(
+                PORT_ENABLE_TIMEOUT,
+                self.wait_for_port_event(PORT_EVENT_ENABLED),
+            )
             .await;
-
-            match enabled_event {
-                PORT_EVENT_ENABLED => {
-                    let speed_code = self.instance.state.fields.port_speed.load(Ordering::Acquire);
-                    let speed = match speed_code {
-                        0 => Speed::Full,
+            match event {
+                Ok(PORT_EVENT_ENABLED) => {
+                    let speed = match state.fields.port_speed.load(Ordering::Acquire) {
                         1 => Speed::Low,
                         2 => Speed::High,
                         _ => Speed::Full,
                     };
-
-                    let r = self.instance.regs;
                     if let Some((fslspcs, frivl)) =
-                        root_port_frame_timing(speed, self.instance.phy_type.high_speed())
+                        root_port_frame_timing(speed, phy_type.high_speed())
                     {
                         r.hcfg().modify(|w| w.set_fslspcs(fslspcs));
                         r.hfir().write(|w| w.set_frivl(frivl));
                     }
-
+                    self.connected = true;
                     return DeviceEvent::Connected(speed);
                 }
-                PORT_EVENT_OVERCURRENT => {
-                    return DeviceEvent::Overcurrent;
+                Ok(0) => continue,
+                Ok(event) => return self.end_session(event),
+                Err(_) if r.hprt().read().pcsts() => {
+                    warn!("otg-host: root port did not enable after reset");
+                    state.request_recovery();
                 }
-
-                _ => {
-                    // Disconnected while waiting for enable; loop and wait again.
-                    return DeviceEvent::Disconnected;
-                }
+                Err(_) => return self.end_session(PORT_EVENT_DISCONNECTED),
             }
         }
     }
 
     async fn bus_reset(&mut self) {
-        let r = self.instance.regs;
-        let ch_count = self.instance.state.channels.len();
+        if self.reset_port().await.is_err() {
+            self.instance.state.request_recovery();
+        }
+    }
+}
 
-        // Halt any still-active hardware channels left over from a
-        // previous session (e.g. interrupt endpoints that were polling
-        // when the device disconnected).
-        for ch in 0..ch_count {
-            let hcchar = r.hcchar(ch).read();
-            if hcchar.chena() {
-                r.hcchar(ch).modify(|w| {
-                    w.set_chena(true);
-                    w.set_chdis(true);
-                });
+impl OtgHost<'_> {
+    fn end_session(&mut self, event: u8) -> DeviceEvent {
+        self.connected = false;
+        let state = self.instance.state;
+        leave_suspend_after_disconnect(self.instance.regs, &state);
+        if !self.instance.regs.hprt().read().pcsts() {
+            state
+                .fields
+                .port_event
+                .fetch_and(!PORT_EVENT_CONNECTED, Ordering::AcqRel);
+        }
+        for channel in state.channels {
+            if channel.is_owned() {
+                channel.result.fetch_or(EV_DISCONNECT, Ordering::Release);
+                channel.waker.wake();
             }
         }
-
-        // Brief wait for channel halts to take effect.
-        embassy_time::Timer::after_millis(2).await;
-
-        // Clear all channel interrupts and mask them.
-        for ch in 0..ch_count {
-            r.hcint(ch).write_value(crate::otg_v1::regs::Hcint(0xFFFF_FFFF));
+        if event == PORT_EVENT_OVERCURRENT {
+            DeviceEvent::Overcurrent
+        } else {
+            DeviceEvent::Disconnected
         }
-        r.haintmsk().write(|w| w.set_haintm(0));
+    }
 
-        // Flush RX and TX FIFOs to discard any stale data from the
-        // previous device session.
-        r.grstctl().write(|w| {
-            w.set_rxfflsh(true);
-            w.set_txfflsh(true);
-            w.set_txfnum(0x10); // all TX FIFOs
-        });
-        while {
-            let x = r.grstctl().read();
-            x.rxfflsh() || x.txfflsh()
-        } {}
+    async fn reset_port(&self) -> Result<(), PipeError> {
+        let OtgHostInstance { regs: r, state, .. } = self.instance;
+        wait_for_hardware(|| {
+            let mut active = false;
+            for (ch, channel) in state.channels.iter().enumerate() {
+                if r.hcchar(ch).read().chena() {
+                    request_channel_halt(r, ch, channel);
+                    active = true;
+                }
+            }
+            !active
+        })
+        .await?;
+
+        r.haintmsk().write(|w| w.set_haintm(0));
+        for ch in 0..state.channels.len() {
+            r.hcint(ch)
+                .write_value(crate::otg_v1::regs::Hcint(0xFFFF_FFFF));
+        }
+        flush_fifos(r).await?;
+        state.preamble_queue(|queue| *queue = PreambleQueue::default());
 
         // Assert reset on the port.
         let safe_val = hprt_read_safe(r);
@@ -925,6 +1186,7 @@ impl<'d> UsbHostController<'d> for OtgHost<'d> {
 
         // Wait for the device to recover after reset de-assertion.
         embassy_time::Timer::after_millis(20).await;
+        Ok(())
     }
 }
 
@@ -941,7 +1203,7 @@ pub struct Channel<'d, T: pipe::Type, D: pipe::Direction> {
     interval_ms: u8,
     next_periodic_poll: Instant,
     periodic_error_count: u8,
-    periodic_recovery_count: u32,
+    irq_recovery_count: Cell<u32>,
     is_low_speed: bool,
     split: Option<SplitInfo>,
     data_toggle: bool,
@@ -951,6 +1213,26 @@ pub struct Channel<'d, T: pipe::Type, D: pipe::Direction> {
 // SAFETY: Channel only accesses its own state in the shared HostState.
 unsafe impl<T: pipe::Type, D: pipe::Direction> Send for Channel<'_, T, D> {}
 
+struct PreambleTurn<'d> {
+    state: HostState<'d>,
+    index: usize,
+}
+
+impl<'d> PreambleTurn<'d> {
+    fn new(state: HostState<'d>, index: usize) -> Self {
+        state.preamble_queue(|queue| queue.push(index));
+        Self { state, index }
+    }
+}
+
+impl Drop for PreambleTurn<'_> {
+    fn drop(&mut self) {
+        if let Some(next) = self.state.preamble_queue(|queue| queue.remove(self.index)) {
+            self.state.channels[next].waker.wake();
+        }
+    }
+}
+
 struct TransferCancellation<'a, 'd, T: pipe::Type, D: pipe::Direction> {
     channel: &'a Channel<'d, T, D>,
     armed: bool,
@@ -958,7 +1240,10 @@ struct TransferCancellation<'a, 'd, T: pipe::Type, D: pipe::Direction> {
 
 impl<'a, 'd, T: pipe::Type, D: pipe::Direction> TransferCancellation<'a, 'd, T, D> {
     fn new(channel: &'a Channel<'d, T, D>) -> Self {
-        Self { channel, armed: true }
+        Self {
+            channel,
+            armed: true,
+        }
     }
 
     fn disarm(&mut self) {
@@ -976,39 +1261,30 @@ impl<T: pipe::Type, D: pipe::Direction> Drop for TransferCancellation<'_, '_, T,
 
 impl<T: pipe::Type, D: pipe::Direction> Drop for Channel<'_, T, D> {
     fn drop(&mut self) {
-        let r = self.regs;
-        let ch = self.index;
-
-        // Request the hardware to halt this channel. We can't wait for
-        // completion (Drop is synchronous), but the halt ensures the
-        // controller stops issuing tokens for this endpoint. Any
-        // resulting CHH interrupt is harmless — we mask it below.
-        let hcchar = r.hcchar(ch).read();
-        if hcchar.chena() {
-            r.hcchar(ch).modify(|w| {
-                w.set_chena(true);
-                w.set_chdis(true);
-            });
-        }
-
-        // Mask this channel's interrupt so the ISR won't deliver stale
-        // results to whatever gets allocated at this index next.
-        critical_section::with(|_| {
-            r.haintmsk().modify(|w| {
-                w.set_haintm(w.haintm() & !(1 << ch));
+        self.cancel_transfer();
+        let channel = &self.state.channels[self.index];
+        channel.lease.lock(|lease| {
+            let retiring =
+                self.state.needs_recovery() || self.regs.hcchar(self.index).read().chena();
+            lease.set(if retiring {
+                ChannelLease::Retiring(Instant::now() + CHANNEL_HALT_TIMEOUT)
+            } else {
+                ChannelLease::Free
             });
         });
-
-        // Clear any pending channel interrupts.
-        r.hcint(ch).write_value(crate::otg_v1::regs::Hcint(0xFFFF_FFFF));
-
-        self.state.channels[ch].result.store(0, Ordering::Release);
-        self.state.channels[ch].allocated.store(false, Ordering::Release);
+        self.state.fields.port_waker.wake();
     }
 }
 
-impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
-    fn configure_channel(&self, dir_in: bool, ep_type: EndpointType, pktcnt: u16, xfrsiz: u32, dpid: u8) {
+impl<'d, T: pipe::Type, D: pipe::Direction> Channel<'d, T, D> {
+    fn configure_channel(
+        &self,
+        dir_in: bool,
+        ep_type: EndpointType,
+        pktcnt: u16,
+        xfrsiz: u32,
+        dpid: u8,
+    ) {
         let r = self.regs;
         let ch = self.index;
         trace!(
@@ -1026,22 +1302,9 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
             self.split,
         );
 
-        // The DWC2 does not auto-clear CHENA after transfer completion.
-        // If the channel is still active from a previous transfer, we
-        // must explicitly halt it and wait for the hardware to confirm
-        // (CHENA cleared) before reconfiguring. Without this, writing
-        // new HCCHAR/HCTSIZ while the channel is active causes undefined
-        // behavior — typically a permanent hang or stale interrupts.
-        if r.hcchar(ch).read().chena() {
-            r.hcchar(ch).modify(|w| {
-                w.set_chena(true);
-                w.set_chdis(true);
-            });
-            while r.hcchar(ch).read().chena() {
-                core::hint::spin_loop();
-            }
-            r.hcint(ch).write_value(crate::otg_v1::regs::Hcint(0xFFFF_FFFF));
-        }
+        self.state.channels[ch]
+            .halt_queued
+            .store(false, Ordering::Relaxed);
 
         // Configure split routing before enabling the host channel. The ESP32-S3
         // FS controller reaches low-speed devices behind a full-speed hub with
@@ -1108,7 +1371,8 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
         });
 
         // Clear any pending channel interrupts
-        r.hcint(ch).write_value(crate::otg_v1::regs::Hcint(0xFFFF_FFFF));
+        r.hcint(ch)
+            .write_value(crate::otg_v1::regs::Hcint(0xFFFF_FFFF));
 
         // Clear result
         self.state.channels[ch].result.store(0, Ordering::Release);
@@ -1130,20 +1394,121 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
         });
     }
 
-    fn halt_channel(&self) {
-        let r = self.regs;
-        let ch = self.index;
-        if r.hcchar(ch).read().chena() {
-            r.hcchar(ch).modify(|w| {
-                w.set_chena(true);
-                w.set_chdis(true);
-            });
-            while r.hcchar(ch).read().chena() {
-                core::hint::spin_loop();
+    fn request_halt(&self) {
+        request_channel_halt(self.regs, self.index, &self.state.channels[self.index]);
+    }
+
+    #[inline(always)]
+    fn uses_preamble(&self) -> bool {
+        self.is_low_speed
+            && self.split.is_some()
+            && self.state.fields.port_speed.load(Ordering::Acquire) == 0
+    }
+
+    async fn reserve_preamble(&self) -> Result<PreambleTurn<'d>, PipeError> {
+        // Register exactly once. Only the head may wait for the hardware gap.
+        // Cancellation removes this entry, even if the transfer never starts.
+        let turn = PreambleTurn::new(self.state, self.index);
+        let previous = poll_fn(|cx| {
+            self.state.channels[self.index].waker.register(cx.waker());
+            if self.is_disconnected() || !self.regs.hprt().read().pena() {
+                return Poll::Ready(Err(PipeError::Disconnected));
+            }
+            self.state.preamble_queue(|queue| {
+                if queue.front() == Some(self.index) {
+                    Poll::Ready(Ok(queue.previous))
+                } else {
+                    Poll::Pending
+                }
+            })
+        })
+        .await?;
+        self.wait_until_running().await?;
+        if let Some(channel) = previous {
+            self.wait_for_preamble_gap(channel).await?;
+        }
+        self.state
+            .preamble_queue(|queue| queue.previous = Some(self.index));
+        Ok(turn)
+    }
+
+    async fn wait_for_preamble_gap(&self, previous: usize) -> Result<(), PipeError> {
+        let mut halted_at = None;
+        let mut deadline = Instant::now() + CHANNEL_HALT_TIMEOUT;
+        loop {
+            if self.state.fields.suspended.load(Ordering::Acquire) {
+                self.wait_until_running().await?;
+                halted_at = None;
+                deadline = Instant::now() + CHANNEL_HALT_TIMEOUT;
+            }
+            if self.is_disconnected() || !self.regs.hprt().read().pena() {
+                return Err(PipeError::Disconnected);
+            }
+            let ch = self.regs.hcchar(previous).read();
+            if ch.lsdev() && ch.chena() {
+                request_channel_halt(self.regs, previous, &self.state.channels[previous]);
+            } else {
+                // Leave a full millisecond for an SOF to go out on the bus.
+                let frame = self.regs.hfnum().read().frnum();
+                let now = Instant::now();
+                let (previous_frame, until) =
+                    *halted_at.get_or_insert((frame, now + Duration::from_millis(1)));
+                if now >= until && frame != previous_frame {
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                self.state.request_recovery();
+                return Err(PipeError::Timeout);
+            }
+            Timer::after(CHANNEL_HALT_POLL_INTERVAL).await;
+        }
+    }
+
+    fn retry_preamble_error(&self, event: &ChannelEvent, failures: &mut u8, limit: u8) -> bool {
+        if !matches!(
+            event,
+            ChannelEvent::TransactionError
+                | ChannelEvent::FrameOverrun
+                | ChannelEvent::Error(PipeError::DataToggleError)
+        ) {
+            *failures = 0;
+            return false;
+        }
+        *failures += 1;
+        self.request_halt();
+        *failures < limit
+    }
+
+    async fn wait_for_idle_channel(&self) -> Result<(), PipeError> {
+        let active = || self.regs.hcchar(self.index).read().chena();
+        loop {
+            self.wait_until_running().await?;
+            if !active() {
+                return Ok(());
+            }
+            // CHENA may remain set across a frame. Yield the interrupt
+            // executor while it clears, and never reprogram an active pipe.
+            if with_timeout(CHANNEL_HALT_TIMEOUT, async {
+                while active() && !self.state.fields.suspended.load(Ordering::Acquire) {
+                    self.request_halt();
+                    if active() {
+                        Timer::after(CHANNEL_HALT_POLL_INTERVAL).await;
+                    }
+                }
+            })
+            .await
+            .is_err()
+                && active()
+            {
+                self.state.request_recovery();
+                warn!(
+                    "otg-host: channel halt timed out ch={} addr={} ep={}",
+                    self.index, self.device_address, self.ep_number
+                );
+                return Err(PipeError::Timeout);
             }
         }
-        r.hcint(ch).write_value(crate::otg_v1::regs::Hcint(0xFFFF_FFFF));
-        self.state.channels[ch].result.store(0, Ordering::Release);
     }
 
     fn cancel_transfer(&self) {
@@ -1151,12 +1516,17 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
         let ch = self.index;
 
         critical_section::with(|_| {
+            self.clear_rx_buffer();
             r.haintmsk().modify(|w| {
                 w.set_haintm(w.haintm() & !(1 << ch));
             });
+            r.hcint(ch)
+                .write_value(crate::otg_v1::regs::Hcint(0xFFFF_FFFF));
+            self.state.channels[ch].result.store(0, Ordering::Release);
         });
-        self.halt_channel();
-        self.clear_rx_buffer();
+        // Future cancellation and pipe drop must return synchronously. The
+        // next transfer waits for CHENA before it can reuse this channel.
+        self.request_halt();
     }
 
     fn write_fifo(&self, data: &[u8]) {
@@ -1204,7 +1574,8 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
         if self.next_periodic_poll > now {
             Timer::at(self.next_periodic_poll).await;
         }
-        self.next_periodic_poll = Instant::now() + Duration::from_millis(self.interval_ms.max(1) as u64);
+        self.next_periodic_poll =
+            Instant::now() + Duration::from_millis(self.interval_ms.max(1) as u64);
     }
 
     async fn wait_for_result(&self) -> u16 {
@@ -1212,7 +1583,10 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
             let ch_state = &self.state.channels[self.index];
             ch_state.waker.register(cx.waker());
 
-            let events = ch_state.result.swap(0, Ordering::AcqRel);
+            if self.state.needs_recovery() {
+                return Poll::Ready(EV_DISCONNECT);
+            }
+            let events = ch_state.result.fetch_and(EV_DISCONNECT, Ordering::AcqRel);
             if events != 0 {
                 Poll::Ready(events)
             } else {
@@ -1220,6 +1594,40 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
             }
         })
         .await
+    }
+
+    async fn wait_for_transaction(
+        &self,
+        bounded: bool,
+        irq_losses: &mut u8,
+    ) -> Result<Option<u16>, PipeError> {
+        if !bounded {
+            return Ok(Some(self.wait_for_result().await));
+        }
+        match with_timeout(PERIODIC_TRANSACTION_TIMEOUT, self.wait_for_result()).await {
+            Ok(events) => {
+                *irq_losses = 0;
+                Ok(Some(events))
+            }
+            Err(_) => {
+                *irq_losses += 1;
+                let total = self.irq_recovery_count.get().saturating_add(1);
+                self.irq_recovery_count.set(total);
+                if total.is_power_of_two() {
+                    warn!(
+                        "otg-host: transaction interrupt lost ch={} addr={} ep={} recoveries={}",
+                        self.index, self.device_address, self.ep_number, total
+                    );
+                }
+                if *irq_losses >= MAX_IRQ_LOSSES {
+                    warn!("otg-host: repeated transaction IRQ loss; resetting controller");
+                    self.state.request_recovery();
+                    Err(PipeError::Timeout)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 
     fn classify_events(events: u16) -> ChannelEvent {
@@ -1250,14 +1658,26 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
         }
     }
 
-    async fn wait_until_running(&self) {
+    #[inline(always)]
+    fn is_disconnected(&self) -> bool {
+        self.state.needs_recovery()
+            || self.state.channels[self.index]
+                .result
+                .load(Ordering::Acquire)
+                & EV_DISCONNECT
+                != 0
+    }
+
+    async fn wait_until_running(&self) -> Result<(), PipeError> {
         poll_fn(|cx| {
             let channel = &self.state.channels[self.index];
             channel.waker.register(cx.waker());
-            if self.state.fields.suspended.load(Ordering::Acquire) {
+            if self.is_disconnected() {
+                Poll::Ready(Err(PipeError::Disconnected))
+            } else if self.state.fields.suspended.load(Ordering::Acquire) {
                 Poll::Pending
             } else {
-                Poll::Ready(())
+                Poll::Ready(Ok(()))
             }
         })
         .await
@@ -1269,19 +1689,33 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
     /// time bound; the caller is responsible for cancelling on its own
     /// deadline if one is needed. Disconnect is still surfaced via
     /// [`PipeError::Disconnected`].
-    async fn do_out_transfer(&mut self, ep_type: EndpointType, data: &[u8], dpid: u8) -> Result<(), PipeError> {
+    async fn do_out_transfer(
+        &mut self,
+        ep_type: EndpointType,
+        data: &[u8],
+        dpid: u8,
+    ) -> Result<(), PipeError> {
         let pktcnt = if data.is_empty() {
             1
         } else {
-            ((data.len() as u32 + self.max_packet_size as u32 - 1) / self.max_packet_size as u32) as u16
+            ((data.len() as u32 + self.max_packet_size as u32 - 1) / self.max_packet_size as u32)
+                as u16
         };
 
         // `do_ping` survives across retries: on NYET from a HS device we
         // must issue a PING token before the next OUT, but configure_channel
         // rewrites HCTSIZ each iteration so we re-assert it here.
         let mut do_ping = false;
+        let uses_preamble = self.uses_preamble();
+        let mut preamble_failures = 0;
+        let mut irq_losses = 0;
         loop {
-            self.wait_until_running().await;
+            self.wait_for_idle_channel().await?;
+            let preamble = if uses_preamble {
+                Some(self.reserve_preamble().await?)
+            } else {
+                None
+            };
             self.configure_channel(false, ep_type, pktcnt, data.len() as u32, dpid);
             if do_ping {
                 self.regs.hctsiz(self.index).modify(|w| w.set_doping(true));
@@ -1291,10 +1725,23 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
             self.enable_channel();
             self.write_fifo(data);
 
-            let events = self.wait_for_result().await;
+            let Some(events) = self
+                .wait_for_transaction(uses_preamble, &mut irq_losses)
+                .await?
+            else {
+                // Abort the transfer before its PRE turn passes to the next pipe.
+                continue;
+            };
             cancellation.disarm();
             drop(cancellation);
-            match Self::classify_events(events) {
+            drop(preamble);
+            let event = Self::classify_events(events);
+            if uses_preamble
+                && self.retry_preamble_error(&event, &mut preamble_failures, MAX_TRANSACTION_ERRORS)
+            {
+                continue;
+            }
+            match event {
                 ChannelEvent::Complete => return Ok(()),
                 ChannelEvent::Nyet => {
                     do_ping = true;
@@ -1306,7 +1753,7 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
                     continue;
                 }
                 ChannelEvent::Suspended => {
-                    self.halt_channel();
+                    self.request_halt();
                     continue;
                 }
                 ChannelEvent::TransactionError | ChannelEvent::FrameOverrun => {
@@ -1323,7 +1770,12 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
     /// time bound; the caller is responsible for cancelling on its own
     /// deadline if one is needed. Disconnect is still surfaced via
     /// [`PipeError::Disconnected`].
-    async fn do_in_transfer(&mut self, ep_type: EndpointType, buf: &mut [u8], dpid: u8) -> Result<usize, PipeError> {
+    async fn do_in_transfer(
+        &mut self,
+        ep_type: EndpointType,
+        buf: &mut [u8],
+        dpid: u8,
+    ) -> Result<usize, PipeError> {
         // For interrupt/isochronous endpoints, only request one packet per transfer.
         // The device sends at most one packet per (micro)frame.
         let is_periodic = matches!(ep_type, EndpointType::Interrupt | EndpointType::Isochronous);
@@ -1337,69 +1789,76 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
         } else if buf.is_empty() {
             1
         } else {
-            ((buf.len() as u32 + self.max_packet_size as u32 - 1) / self.max_packet_size as u32) as u16
+            ((buf.len() as u32 + self.max_packet_size as u32 - 1) / self.max_packet_size as u32)
+                as u16
         };
+        let uses_preamble = self.uses_preamble();
+        let preamble_error_limit = if is_periodic {
+            MAX_PREAMBLE_INTERRUPT_ERRORS
+        } else {
+            MAX_TRANSACTION_ERRORS
+        };
+        let mut preamble_failures = 0;
+        let mut irq_losses = 0;
 
         loop {
             if is_periodic {
                 self.wait_for_periodic_slot().await;
             }
-            self.wait_until_running().await;
-            self.setup_rx_buffer(&mut buf[..xfer_size as usize]);
-            self.configure_channel(true, ep_type, pktcnt, xfer_size, dpid);
-            self.enable_channel();
-
-            let mut cancellation = TransferCancellation::new(self);
-            let events = if is_periodic {
-                match with_timeout(PERIODIC_TRANSACTION_TIMEOUT, self.wait_for_result()).await {
-                    Ok(events) => events,
-                    Err(_) => {
-                        // Cancelling halts and clears the channel before the
-                        // next loop iteration re-arms the same endpoint.
-                        drop(cancellation);
-                        self.periodic_recovery_count = self.periodic_recovery_count.saturating_add(1);
-                        if self.periodic_recovery_count.is_power_of_two() {
-                            warn!(
-                                "otg-host: periodic IN interrupt lost ch={} addr={} ep={} recoveries={}",
-                                self.index,
-                                self.device_address,
-                                self.ep_number,
-                                self.periodic_recovery_count
-                            );
-                        }
-                        yield_now().await;
-                        continue;
-                    }
-                }
+            self.wait_for_idle_channel().await?;
+            let preamble = if uses_preamble {
+                Some(self.reserve_preamble().await?)
             } else {
-                self.wait_for_result().await
+                None
+            };
+            self.configure_channel(true, ep_type, pktcnt, xfer_size, dpid);
+            self.setup_rx_buffer(&mut buf[..xfer_size as usize]);
+            let mut cancellation = TransferCancellation::new(self);
+            self.enable_channel();
+            let Some(events) = self
+                .wait_for_transaction(is_periodic || uses_preamble, &mut irq_losses)
+                .await?
+            else {
+                continue;
             };
             cancellation.disarm();
             drop(cancellation);
             let count = self.rx_count();
             self.clear_rx_buffer();
+            drop(preamble);
 
-            match Self::classify_events(events) {
+            let event = Self::classify_events(events);
+            if uses_preamble
+                && self.retry_preamble_error(&event, &mut preamble_failures, preamble_error_limit)
+            {
+                continue;
+            }
+            match event {
                 ChannelEvent::Complete => {
                     self.periodic_error_count = 0;
                     return Ok(count);
                 }
-                ChannelEvent::Nak | ChannelEvent::Nyet | ChannelEvent::Halted | ChannelEvent::None => {
+                ChannelEvent::Nak
+                | ChannelEvent::Nyet
+                | ChannelEvent::Halted
+                | ChannelEvent::None => {
                     self.periodic_error_count = 0;
                     if is_periodic {
-                        self.halt_channel();
+                        self.request_halt();
                     }
                     yield_now().await;
                     continue;
                 }
                 ChannelEvent::Suspended => {
-                    self.halt_channel();
+                    self.request_halt();
                     continue;
                 }
-                ChannelEvent::TransactionError | ChannelEvent::FrameOverrun if is_periodic => {
+                ChannelEvent::TransactionError | ChannelEvent::FrameOverrun
+                    if is_periodic && !uses_preamble =>
+                {
                     self.periodic_error_count = self.periodic_error_count.saturating_add(1);
-                    self.halt_channel();
-                    if self.periodic_error_count >= 3 {
+                    self.request_halt();
+                    if self.periodic_error_count >= MAX_TRANSACTION_ERRORS {
                         self.periodic_error_count = 0;
                         return Err(PipeError::BadResponse);
                     }
@@ -1425,11 +1884,19 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
             let mut offset = 0;
             let mut toggle = true; // DATA1
             while offset < buf.len() {
-                let dpid = if toggle { vals::Dpid::DATA1 } else { vals::Dpid::DATA0 };
+                let dpid = if toggle {
+                    vals::Dpid::DATA1
+                } else {
+                    vals::Dpid::DATA0
+                };
                 let remaining = &mut buf[offset..];
                 let chunk_size = remaining.len().min(self.max_packet_size as usize);
                 let n = self
-                    .do_in_transfer(EndpointType::Control, &mut remaining[..chunk_size], dpid.to_bits())
+                    .do_in_transfer(
+                        EndpointType::Control,
+                        &mut remaining[..chunk_size],
+                        dpid.to_bits(),
+                    )
                     .await?;
                 offset += n;
                 toggle = !toggle;
@@ -1458,19 +1925,31 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
             let mut offset = 0;
             let mut toggle = true; // DATA1
             while offset < data.len() {
-                let dpid = if toggle { vals::Dpid::DATA1 } else { vals::Dpid::DATA0 };
+                let dpid = if toggle {
+                    vals::Dpid::DATA1
+                } else {
+                    vals::Dpid::DATA0
+                };
                 let remaining = &data[offset..];
                 let chunk_size = remaining.len().min(self.max_packet_size as usize);
-                self.do_out_transfer(EndpointType::Control, &remaining[..chunk_size], dpid.to_bits())
-                    .await?;
+                self.do_out_transfer(
+                    EndpointType::Control,
+                    &remaining[..chunk_size],
+                    dpid.to_bits(),
+                )
+                .await?;
                 offset += chunk_size;
                 toggle = !toggle;
             }
 
             // STATUS phase: IN ZLP with DATA1
             let mut status_buf = [0u8; 0];
-            self.do_in_transfer(EndpointType::Control, &mut status_buf, vals::Dpid::DATA1.to_bits())
-                .await?;
+            self.do_in_transfer(
+                EndpointType::Control,
+                &mut status_buf,
+                vals::Dpid::DATA1.to_bits(),
+            )
+            .await?;
         } else {
             // No data phase — STATUS direction is opposite of request direction
             let req_type = setup[0];
@@ -1481,8 +1960,12 @@ impl<T: pipe::Type, D: pipe::Direction> Channel<'_, T, D> {
                     .await?;
             } else {
                 let mut status_buf = [0u8; 0];
-                self.do_in_transfer(EndpointType::Control, &mut status_buf, vals::Dpid::DATA1.to_bits())
-                    .await?;
+                self.do_in_transfer(
+                    EndpointType::Control,
+                    &mut status_buf,
+                    vals::Dpid::DATA1.to_bits(),
+                )
+                .await?;
             }
         }
 
@@ -1517,7 +2000,9 @@ impl<T: pipe::Type, D: pipe::Direction> UsbPipe<T, D> for Channel<'_, T, D> {
             vals::Dpid::DATA0
         };
 
-        let n = self.do_in_transfer(T::ep_type(), buf, dpid.to_bits()).await?;
+        let n = self
+            .do_in_transfer(T::ep_type(), buf, dpid.to_bits())
+            .await?;
         // DWC2 toggles DPID internally for every packet in a multi-packet
         // transfer; reflect that in our stored toggle. Zero-byte reads still
         // consume one packet (ZLP).
@@ -1529,7 +2014,11 @@ impl<T: pipe::Type, D: pipe::Direction> UsbPipe<T, D> for Channel<'_, T, D> {
         Ok(n)
     }
 
-    async fn request_out(&mut self, buf: &[u8], _ensure_transaction_end: bool) -> Result<(), PipeError>
+    async fn request_out(
+        &mut self,
+        buf: &[u8],
+        _ensure_transaction_end: bool,
+    ) -> Result<(), PipeError>
     where
         D: pipe::IsOut,
     {
@@ -1539,9 +2028,14 @@ impl<T: pipe::Type, D: pipe::Direction> UsbPipe<T, D> for Channel<'_, T, D> {
             vals::Dpid::DATA0
         };
 
-        self.do_out_transfer(T::ep_type(), buf, dpid.to_bits()).await?;
+        self.do_out_transfer(T::ep_type(), buf, dpid.to_bits())
+            .await?;
         let mps = self.max_packet_size as usize;
-        let packets = if buf.is_empty() { 1 } else { buf.len().div_ceil(mps) };
+        let packets = if buf.is_empty() {
+            1
+        } else {
+            buf.len().div_ceil(mps)
+        };
         if packets & 1 != 0 {
             self.data_toggle = !self.data_toggle;
         }
@@ -1581,10 +2075,452 @@ async fn yield_now() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::future::Future;
+    use core::task::{Context, Waker};
+    use std::sync::Mutex as TestMutex;
+
+    static MOCK_CLOCK: TestMutex<()> = TestMutex::new(());
+
+    fn periodic_input_pipe<'a>(
+        regs: Otg,
+        storage: &'a HostStateStorage<1>,
+    ) -> Channel<'a, pipe::Interrupt, pipe::In> {
+        let allocator = OtgHostAllocator {
+            regs,
+            state: storage.as_host_state(),
+        };
+        let endpoint = EndpointInfo {
+            addr: embassy_usb_driver::EndpointAddress::from_parts(
+                1,
+                embassy_usb_driver::Direction::In,
+            ),
+            ep_type: EndpointType::Interrupt,
+            max_packet_size: 8,
+            interval_ms: 1,
+        };
+        allocator.alloc_pipe(1, &endpoint, None).unwrap()
+    }
+
+    #[test]
+    fn dropping_a_periodic_pipe_defers_the_halt_when_the_request_queue_is_full() {
+        let mut registers = [0u32; 0x600 / 4];
+        let regs = unsafe { Otg::from_ptr(registers.as_mut_ptr().cast()) };
+        let storage = HostStateStorage::new();
+        let channel = periodic_input_pipe(regs, &storage);
+        regs.hcchar(0).write(|w| {
+            w.set_eptyp(vals::Eptyp::INTERRUPT);
+            w.set_chena(true);
+        });
+
+        drop(channel);
+
+        // CHDIS alone flushes pending requests. CHENA submits a new halt request.
+        let command = regs.hcchar(0).read();
+        assert!(command.chdis());
+        assert!(!command.chena());
+    }
+
+    #[test]
+    fn channel_halt_yields_until_acknowledged_and_times_out_if_it_stays_active() {
+        let _clock_guard = MOCK_CLOCK.lock().unwrap();
+        let mut registers = [0u32; 0x600 / 4];
+        let regs = unsafe { Otg::from_ptr(registers.as_mut_ptr().cast()) };
+        let storage = HostStateStorage::new();
+        let channel = periodic_input_pipe(regs, &storage);
+        let clock = embassy_time::MockDriver::get();
+        clock.reset();
+        let mut cx = Context::from_waker(Waker::noop());
+        regs.hptxsts().write(|w| w.set_ptxqsav(1));
+
+        channel.configure_channel(true, EndpointType::Interrupt, 1, 8, 0);
+        channel.enable_channel();
+        {
+            let mut stopping = core::pin::pin!(channel.wait_for_idle_channel());
+            assert!(stopping.as_mut().poll(&mut cx).is_pending());
+            assert!(regs.hcchar(0).read().chdis());
+            regs.hcchar(0).modify(|w| w.set_chena(false));
+            clock.advance(CHANNEL_HALT_POLL_INTERVAL);
+            assert_eq!(stopping.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        }
+
+        channel.configure_channel(true, EndpointType::Interrupt, 1, 8, 0);
+        channel.enable_channel();
+        let mut stopping = core::pin::pin!(channel.wait_for_idle_channel());
+        assert!(stopping.as_mut().poll(&mut cx).is_pending());
+        clock.advance(CHANNEL_HALT_TIMEOUT);
+        assert_eq!(
+            stopping.as_mut().poll(&mut cx),
+            Poll::Ready(Err(PipeError::Timeout))
+        );
+        assert!(regs.hcchar(0).read().chena());
+        assert!(storage.as_host_state().needs_recovery());
+    }
+
+    fn mock_host<'a>(regs: Otg, storage: &'a HostStateStorage<1>) -> OtgHost<'a> {
+        OtgHost::new(OtgHostInstance {
+            regs,
+            state: storage.as_host_state(),
+            fifo_depth_words: 256,
+            phy_type: PhyType::InternalFullSpeed,
+        })
+    }
+
+    #[test]
+    fn dropped_channel_is_quarantined_and_requests_root_session_teardown() {
+        let _clock_guard = MOCK_CLOCK.lock().unwrap();
+        let mut registers = [0u32; 0x600 / 4];
+        let regs = unsafe { Otg::from_ptr(registers.as_mut_ptr().cast()) };
+        let storage = HostStateStorage::new();
+        let mut host = mock_host(regs, &storage);
+        host.inited = true;
+        host.connected = true;
+        let allocator = host.allocator();
+        let endpoint = EndpointInfo {
+            addr: 0x81.into(),
+            ep_type: EndpointType::Interrupt,
+            max_packet_size: 8,
+            interval_ms: 1,
+        };
+        let allocate = || allocator.alloc_pipe::<pipe::Interrupt, pipe::In>(1, &endpoint, None);
+        let clock = embassy_time::MockDriver::get();
+        clock.reset();
+        let mut cx = Context::from_waker(Waker::noop());
+        regs.hptxsts().write(|w| w.set_ptxqsav(1));
+
+        let channel = allocate().unwrap();
+        channel.configure_channel(true, EndpointType::Interrupt, 1, 8, 0);
+        channel.enable_channel();
+        drop(channel);
+        assert!(matches!(allocate(), Err(HostError::OutOfPipes)));
+        regs.hcchar(0).modify(|w| w.set_chena(false));
+
+        let channel = allocate().unwrap();
+        channel.configure_channel(true, EndpointType::Interrupt, 1, 8, 0);
+        channel.enable_channel();
+        drop(channel);
+        let mut event = core::pin::pin!(host.wait_for_device_event());
+        assert!(event.as_mut().poll(&mut cx).is_pending());
+        clock.advance(CHANNEL_HALT_TIMEOUT);
+        assert!(matches!(
+            event.as_mut().poll(&mut cx),
+            Poll::Ready(DeviceEvent::Disconnected)
+        ));
+        assert!(regs.hcchar(0).read().chena());
+        // A late halt cannot un-quarantine a pipe once recovery was requested.
+        regs.hcchar(0).modify(|w| w.set_chena(false));
+        assert!(matches!(
+            allocate(),
+            Err(HostError::PipeError(PipeError::Disconnected))
+        ));
+    }
+
+    #[test]
+    fn recovery_waits_for_old_pipes_and_rediscovers_the_attached_root() {
+        let _clock_guard = MOCK_CLOCK.lock().unwrap();
+        let mut registers = [0u32; 0x600 / 4];
+        let regs = unsafe { Otg::from_ptr(registers.as_mut_ptr().cast()) };
+        let storage = HostStateStorage::new();
+        let mut host = mock_host(regs, &storage);
+        host.inited = true;
+        host.connected = true;
+        let old_pipe = periodic_input_pipe(regs, &storage);
+        let clock = embassy_time::MockDriver::get();
+        clock.reset();
+        let mut cx = Context::from_waker(Waker::noop());
+        regs.grstctl().write(|w| w.set_ahbidl(true));
+        regs.gintsts().write(|w| w.set_cmod(true));
+        regs.hprt().write(|w| w.set_pcsts(true));
+
+        host.port_control().request_recovery();
+        {
+            let mut event = core::pin::pin!(host.wait_for_device_event());
+            assert!(matches!(
+                event.as_mut().poll(&mut cx),
+                Poll::Ready(DeviceEvent::Disconnected)
+            ));
+        }
+        let mut event = core::pin::pin!(host.wait_for_device_event());
+        assert!(event.as_mut().poll(&mut cx).is_pending());
+        assert!(!regs.grstctl().read().csrst());
+        drop(old_pipe);
+        assert!(event.as_mut().poll(&mut cx).is_pending());
+        assert!(regs.grstctl().read().csrst());
+
+        regs.grstctl().write(|w| w.set_ahbidl(true));
+        clock.advance(CHANNEL_HALT_POLL_INTERVAL);
+        assert!(event.as_mut().poll(&mut cx).is_pending());
+        assert!(regs.grstctl().read().rxfflsh());
+        regs.grstctl().write(|w| w.set_ahbidl(true));
+        clock.advance(CHANNEL_HALT_POLL_INTERVAL);
+        assert!(event.as_mut().poll(&mut cx).is_pending());
+        // Root-port reset has its own FIFO flush after controller initialization.
+        assert!(regs.grstctl().read().rxfflsh());
+        regs.grstctl().write(|w| w.set_ahbidl(true));
+        clock.advance(CHANNEL_HALT_POLL_INTERVAL);
+        assert!(event.as_mut().poll(&mut cx).is_pending());
+        assert!(regs.hprt().read().prst());
+        clock.advance(Duration::from_millis(50));
+        assert!(event.as_mut().poll(&mut cx).is_pending());
+        assert!(!regs.hprt().read().prst());
+        storage
+            .fields
+            .port_event
+            .fetch_or(PORT_EVENT_ENABLED, Ordering::Release);
+        clock.advance(Duration::from_millis(20));
+        assert!(matches!(
+            event.as_mut().poll(&mut cx),
+            Poll::Ready(DeviceEvent::Connected(Speed::Full))
+        ));
+        let _new_pipe = periodic_input_pipe(regs, &storage);
+    }
+
+    #[test]
+    fn repeated_periodic_irq_loss_requests_recovery_even_when_each_halt_succeeds() {
+        let _clock_guard = MOCK_CLOCK.lock().unwrap();
+        let mut registers = [0u32; 0x600 / 4];
+        let regs = unsafe { Otg::from_ptr(registers.as_mut_ptr().cast()) };
+        let storage = HostStateStorage::new();
+        let mut channel = periodic_input_pipe(regs, &storage);
+        let clock = embassy_time::MockDriver::get();
+        clock.reset();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut data = [0; 8];
+        let mut read = core::pin::pin!(channel.request_in(&mut data));
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+
+        for miss in 1..=MAX_IRQ_LOSSES {
+            assert!(regs.hcchar(0).read().chena());
+            regs.hcchar(0).modify(|w| w.set_chena(false));
+            clock.advance(PERIODIC_TRANSACTION_TIMEOUT);
+            if miss == MAX_IRQ_LOSSES {
+                assert_eq!(
+                    read.as_mut().poll(&mut cx),
+                    Poll::Ready(Err(PipeError::Timeout))
+                );
+            } else {
+                assert!(read.as_mut().poll(&mut cx).is_pending());
+            }
+        }
+        assert!(storage.as_host_state().needs_recovery());
+    }
+
+    #[test]
+    fn root_reset_confirms_halt_before_a_bounded_fifo_flush() {
+        let _clock_guard = MOCK_CLOCK.lock().unwrap();
+        let mut registers = [0u32; 0x600 / 4];
+        let regs = unsafe { Otg::from_ptr(registers.as_mut_ptr().cast()) };
+        let storage = HostStateStorage::new();
+        let host = mock_host(regs, &storage);
+        let clock = embassy_time::MockDriver::get();
+        clock.reset();
+        let mut cx = Context::from_waker(Waker::noop());
+        regs.hptxsts().write(|w| w.set_ptxqsav(1));
+        regs.hcchar(0).write(|w| {
+            w.set_eptyp(vals::Eptyp::INTERRUPT);
+            w.set_chena(true);
+        });
+
+        let mut reset = core::pin::pin!(host.reset_port());
+        assert!(reset.as_mut().poll(&mut cx).is_pending());
+        assert!(!regs.grstctl().read().rxfflsh());
+        regs.hcchar(0).modify(|w| w.set_chena(false));
+        clock.advance(CHANNEL_HALT_POLL_INTERVAL);
+        assert!(reset.as_mut().poll(&mut cx).is_pending());
+        assert!(regs.grstctl().read().rxfflsh());
+        clock.advance(CONTROLLER_TIMEOUT);
+        assert_eq!(
+            reset.as_mut().poll(&mut cx),
+            Poll::Ready(Err(PipeError::Timeout))
+        );
+        assert!(!regs.hprt().read().prst());
+    }
+
+    #[test]
+    fn preamble_waiter_cannot_be_overtaken_by_the_previous_low_speed_device() {
+        let _clock_guard = MOCK_CLOCK.lock().unwrap();
+        let mut registers = [0u32; 0x600 / 4];
+        let regs = unsafe { Otg::from_ptr(registers.as_mut_ptr().cast()) };
+        let storage = HostStateStorage::<2>::new();
+        let state = storage.as_host_state();
+        let allocator = OtgHostAllocator { regs, state };
+        let endpoint = EndpointInfo {
+            addr: 0x81.into(),
+            ep_type: EndpointType::Interrupt,
+            max_packet_size: 8,
+            interval_ms: 1,
+        };
+        let first = allocator
+            .alloc_pipe::<pipe::Interrupt, pipe::In>(
+                2,
+                &endpoint,
+                Some(SplitInfo::new(1, 1, SplitSpeed::Low)),
+            )
+            .unwrap();
+        let second = allocator
+            .alloc_pipe::<pipe::Interrupt, pipe::In>(
+                3,
+                &endpoint,
+                Some(SplitInfo::new(1, 2, SplitSpeed::Low)),
+            )
+            .unwrap();
+        use crate::otg_v1::{RW, Reg};
+        let frame = unsafe { Reg::<_, RW>::from_ptr(regs.hfnum().as_ptr()) };
+        let clock = embassy_time::MockDriver::get();
+        clock.reset();
+        regs.hprt().write(|w| w.set_pena(true));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let mut opening = core::pin::pin!(first.reserve_preamble());
+        let Poll::Ready(Ok(opening)) = opening.as_mut().poll(&mut cx) else {
+            panic!("first pipe did not get the opening turn");
+        };
+        let mut waiting = core::pin::pin!(second.reserve_preamble());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        drop(opening);
+
+        let mut retry = core::pin::pin!(first.reserve_preamble());
+        assert!(retry.as_mut().poll(&mut cx).is_pending());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        frame.write(|w| w.set_frnum(1));
+        clock.advance(Duration::from_millis(1));
+        assert!(retry.as_mut().poll(&mut cx).is_pending());
+        let Poll::Ready(Ok(second_turn)) = waiting.as_mut().poll(&mut cx) else {
+            panic!("second pipe was bypassed");
+        };
+        assert!(retry.as_mut().poll(&mut cx).is_pending());
+        drop(second_turn);
+        assert!(retry.as_mut().poll(&mut cx).is_pending());
+        frame.write(|w| w.set_frnum(2));
+        clock.advance(Duration::from_millis(1));
+        assert!(matches!(retry.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    }
 
     #[test]
     fn full_speed_phy_uses_48_mhz_timing_for_full_speed_devices() {
-        assert_eq!(root_port_frame_timing(Speed::Full, false), Some((1, 48_000)));
+        assert_eq!(
+            root_port_frame_timing(Speed::Full, false),
+            Some((1, 48_000))
+        );
+    }
+
+    #[test]
+    fn preamble_transfers_wait_for_the_previous_channel_and_a_new_frame() {
+        let _clock_guard = MOCK_CLOCK.lock().unwrap();
+        let mut registers = [0u32; 0x600 / 4];
+        let regs = unsafe { Otg::from_ptr(registers.as_mut_ptr().cast()) };
+        let storage = HostStateStorage::<2>::new();
+        let state = storage.as_host_state();
+        let allocator = OtgHostAllocator { regs, state };
+        let endpoint = EndpointInfo {
+            addr: 0.into(),
+            ep_type: EndpointType::Control,
+            max_packet_size: 8,
+            interval_ms: 0,
+        };
+        let split = Some(SplitInfo::new(1, 3, SplitSpeed::Low));
+        let mut first = allocator
+            .alloc_pipe::<pipe::Control, pipe::InOut>(0, &endpoint, split)
+            .unwrap();
+        let mut second = allocator
+            .alloc_pipe::<pipe::Control, pipe::InOut>(2, &endpoint, split)
+            .unwrap();
+        regs.hprt().write(|w| w.set_pena(true));
+        // Drive the hardware-owned status registers in the memory-backed mock.
+        use crate::otg_v1::{RW, Reg};
+        let queue = unsafe { Reg::<_, RW>::from_ptr(regs.hnptxsts().as_ptr()) };
+        let frame = unsafe { Reg::<_, RW>::from_ptr(regs.hfnum().as_ptr()) };
+        queue.write(|w| w.set_nptqxsav(1));
+        frame.write(|w| w.set_frnum(10));
+
+        let clock = embassy_time::MockDriver::get();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut active = Box::pin(first.do_out_transfer(EndpointType::Control, &[], 3));
+        assert!(active.as_mut().poll(&mut cx).is_pending());
+        assert!(regs.hcchar(0).read().chena());
+        assert!(regs.hcchar(0).read().lsdev());
+        assert_eq!(regs.hcsplt(0).read(), 0);
+
+        let mut waiting = core::pin::pin!(second.do_out_transfer(EndpointType::Control, &[], 3));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(!regs.hcchar(1).read().chena());
+        frame.write(|w| w.set_frnum(11));
+        clock.advance(CHANNEL_HALT_POLL_INTERVAL);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(!regs.hcchar(1).read().chena());
+        drop(active);
+        assert!(regs.hcchar(0).read().chdis());
+
+        clock.advance(CHANNEL_HALT_POLL_INTERVAL);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(!regs.hcchar(1).read().chena());
+        regs.hcchar(0).modify(|w| w.set_chena(false));
+        clock.advance(CHANNEL_HALT_POLL_INTERVAL);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(!regs.hcchar(1).read().chena());
+        frame.write(|w| w.set_frnum(12));
+        clock.advance(Duration::from_millis(1));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(regs.hcchar(1).read().chena());
+
+        regs.hcchar(1).modify(|w| w.set_chena(false));
+        state.channels[1].result.store(EV_TXERR, Ordering::Release);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(!regs.hcchar(1).read().chena());
+        frame.write(|w| w.set_frnum(13));
+        clock.advance(Duration::from_millis(1));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(regs.hcchar(1).read().chena());
+        regs.hcchar(1).modify(|w| w.set_chena(false));
+        state.channels[1].result.store(EV_XFRC, Ordering::Release);
+        assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    }
+
+    #[test]
+    fn preamble_interrupt_in_recovers_after_several_failed_polls() {
+        let _clock_guard = MOCK_CLOCK.lock().unwrap();
+        let mut registers = [0u32; 0x600 / 4];
+        let regs = unsafe { Otg::from_ptr(registers.as_mut_ptr().cast()) };
+        let storage = HostStateStorage::<1>::new();
+        let state = storage.as_host_state();
+        let allocator = OtgHostAllocator { regs, state };
+        let endpoint = EndpointInfo {
+            addr: 0x81.into(),
+            ep_type: EndpointType::Interrupt,
+            max_packet_size: 8,
+            interval_ms: 10,
+        };
+        let mut mouse = allocator
+            .alloc_pipe::<pipe::Interrupt, pipe::In>(
+                2,
+                &endpoint,
+                Some(SplitInfo::new(1, 3, SplitSpeed::Low)),
+            )
+            .unwrap();
+        regs.hprt().write(|w| w.set_pena(true));
+        use crate::otg_v1::{RW, Reg};
+        let frame = unsafe { Reg::<_, RW>::from_ptr(regs.hfnum().as_ptr()) };
+        let clock = embassy_time::MockDriver::get();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut report = [0; 8];
+        let mut read = core::pin::pin!(mouse.request_in(&mut report));
+
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        for attempt in 1..=4 {
+            assert!(regs.hcchar(0).read().chena());
+            regs.hcchar(0).modify(|w| w.set_chena(false));
+            state.channels[0].result.store(EV_TXERR, Ordering::Release);
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+            frame.write(|w| w.set_frnum(attempt * 11 - 1));
+            clock.advance(Duration::from_millis(10));
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+            frame.write(|w| w.set_frnum(attempt * 11));
+            clock.advance(Duration::from_millis(1));
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(regs.hcchar(0).read().chena());
+        regs.hcchar(0).modify(|w| w.set_chena(false));
+        state.channels[0].result.store(EV_XFRC, Ordering::Release);
+        assert_eq!(read.as_mut().poll(&mut cx), Poll::Ready(Ok(0)));
     }
 
     #[test]

@@ -1,13 +1,11 @@
 use crate::bridge::{BridgeStatus, NotifyReason};
 use crate::ids::{DeviceId, HostId, InterfaceId};
-#[cfg(feature = "dual-s3-wired")]
 use crate::interchip::{
     ActivateProfile, MirrorControlRequest, MirrorControlResponse, ProfileBegin, ProfileChunkData,
     ProfileTransferCommand, RawEndpointReport,
 };
 use crate::management::{ManagementDestination, ManagementResponse};
 use crate::reports::BleHidReport;
-#[cfg(feature = "dual-s3-wired")]
 use crate::reports::StandardHidReport;
 use crate::storage::{StoragePersistPriority, StoredBond};
 use crate::usb_hid::output::KeyboardLedOutputBytes;
@@ -19,7 +17,6 @@ use super::StatusSnapshot;
 #[allow(clippy::large_enum_variant)]
 pub enum RuntimeCommand {
     BleCommand(BleTaskCommand),
-    #[cfg(feature = "dual-s3-wired")]
     DeviceCommand(DeviceTaskCommand),
     UsbKeyboardLedWrite {
         interface_id: InterfaceId,
@@ -27,12 +24,10 @@ pub enum RuntimeCommand {
         bytes: KeyboardLedOutputBytes,
     },
     SetUsbHostBusState(UsbHostBusState),
-    #[cfg(feature = "dual-s3-wired")]
     UsbMirrorEndpointOut {
         device_id: DeviceId,
         report: RawEndpointReport,
     },
-    #[cfg(feature = "dual-s3-wired")]
     UsbMirrorControlRequest {
         device_id: DeviceId,
         request: MirrorControlRequest,
@@ -96,7 +91,6 @@ pub enum BleTaskCommand {
     },
 }
 
-#[cfg(feature = "dual-s3-wired")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeviceTaskCommand {
     StandardReport {
@@ -119,7 +113,6 @@ pub enum DeviceTaskCommand {
     ManagementEvent(crate::management::ManagementEvent),
 }
 
-#[cfg(feature = "dual-s3-wired")]
 impl DeviceTaskCommand {
     pub const fn class(self) -> CommandClass {
         match self {
@@ -145,7 +138,6 @@ impl DeviceTaskCommand {
     }
 }
 
-#[cfg(feature = "dual-s3-wired")]
 impl From<ProfileTransferCommand> for DeviceTaskCommand {
     fn from(command: ProfileTransferCommand) -> Self {
         match command {
@@ -169,10 +161,16 @@ impl BleTaskCommand {
         )
     }
 
+    /// Input notifications share a FIFO so a release follows its press.
+    /// Route and safety releases take priority and invalidate earlier input.
     pub const fn lane(self) -> BleCommandLane {
         match self {
             Self::Notify {
-                reason: NotifyReason::Input,
+                reason:
+                    NotifyReason::Input
+                    | NotifyReason::InputEdge
+                    | NotifyReason::InputRelease
+                    | NotifyReason::UsbDeviceRemovedRelease,
                 ..
             } => BleCommandLane::Notify,
             Self::Notify { .. } => BleCommandLane::Control,
@@ -217,12 +215,10 @@ pub enum UsbHostTaskCommand {
         bytes: KeyboardLedOutputBytes,
     },
     SetBusState(UsbHostBusState),
-    #[cfg(feature = "dual-s3-wired")]
     MirrorEndpointOut {
         device_id: DeviceId,
         report: RawEndpointReport,
     },
-    #[cfg(feature = "dual-s3-wired")]
     MirrorControlRequest {
         device_id: DeviceId,
         request: MirrorControlRequest,
@@ -234,7 +230,6 @@ impl UsbHostTaskCommand {
         match self {
             Self::KeyboardLedWrite { .. } => CommandClass::Realtime,
             Self::SetBusState(_) => CommandClass::Critical,
-            #[cfg(feature = "dual-s3-wired")]
             Self::MirrorEndpointOut { .. } | Self::MirrorControlRequest { .. } => {
                 CommandClass::Critical
             }
@@ -249,7 +244,6 @@ impl UsbHostTaskCommand {
                 ..
             } => Some((interface_id, device_id)),
             Self::SetBusState(_) => None,
-            #[cfg(feature = "dual-s3-wired")]
             Self::MirrorEndpointOut { .. } | Self::MirrorControlRequest { .. } => None,
         }
     }
@@ -258,7 +252,6 @@ impl UsbHostTaskCommand {
         match self {
             Self::KeyboardLedWrite { device_id, .. } => Some(device_id),
             Self::SetBusState(_) => None,
-            #[cfg(feature = "dual-s3-wired")]
             Self::MirrorEndpointOut { device_id, .. }
             | Self::MirrorControlRequest { device_id, .. } => Some(device_id),
         }
@@ -298,6 +291,29 @@ mod tests {
     use super::*;
     use crate::management::{ManagementResponsePayload, ManagementResult, ManagementStatus};
     use crate::reports::BleKeyboard6KroReport;
+
+    #[test]
+    fn input_edges_share_fifo_while_route_releases_use_control_priority() {
+        let notify = |reason| BleTaskCommand::Notify {
+            host_id: HostId(1),
+            report: BleHidReport::Keyboard(BleKeyboard6KroReport::release()),
+            reason,
+        };
+        for reason in [
+            NotifyReason::Input,
+            NotifyReason::InputEdge,
+            NotifyReason::InputRelease,
+            NotifyReason::UsbDeviceRemovedRelease,
+        ] {
+            assert_eq!(notify(reason).lane(), BleCommandLane::Notify);
+        }
+        for reason in [
+            NotifyReason::TargetSwitchRelease,
+            NotifyReason::SafetyRelease,
+        ] {
+            assert_eq!(notify(reason).lane(), BleCommandLane::Control);
+        }
+    }
 
     #[test]
     fn command_classes_match_runtime_delivery_policy() {

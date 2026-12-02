@@ -170,9 +170,22 @@ impl<const N: usize> HidReportDescriptor<N> {
         self.len == 0
     }
 
-    pub fn push(&mut self, field: ReportField) -> Result<(), HidReportError> {
+    /// Adds a parsed Input field to the report layout.
+    pub fn push(&mut self, mut field: ReportField) -> Result<(), HidReportError> {
         if self.len == N {
             return Err(HidReportError::TooManyFields);
+        }
+
+        // Some keyboards declare a one-bit-per-usage bitmap as an Array.
+        if field.usage_page == USAGE_PAGE_KEYBOARD
+            && field.bit_size == 1
+            && field.logical_min == 0
+            && field.logical_max == 1
+            && !field.is_variable()
+            && field.usage_max >= field.usage_min
+            && u32::from(field.count) == u32::from(field.usage_max) - u32::from(field.usage_min) + 1
+        {
+            field.flags |= FIELD_FLAG_VARIABLE;
         }
 
         self.fields[self.len] = Some(field);
@@ -190,43 +203,17 @@ impl<const N: usize> HidReportDescriptor<N> {
 
     pub fn report_domains(&self, report_id: u8) -> HidReportDomains {
         let mut domains = HidReportDomains::empty();
-
-        for field in self.fields() {
-            if field.report_id != report_id || field.is_constant() {
-                continue;
-            }
-
-            match field.usage_page {
-                USAGE_PAGE_KEYBOARD => domains.keyboard = true,
-                USAGE_PAGE_BUTTON => domains.mouse = true,
-                USAGE_PAGE_GENERIC_DESKTOP
-                    if field.index_of_usage(USAGE_X).is_some()
-                        || field.index_of_usage(USAGE_Y).is_some()
-                        || field.index_of_usage(USAGE_WHEEL).is_some() =>
-                {
-                    domains.mouse = true;
-                }
-                USAGE_PAGE_GENERIC_DESKTOP => {}
-                USAGE_PAGE_CONSUMER => {
-                    if field.is_variable()
-                        && field.usage_min == USAGE_AC_PAN
-                        && field.usage_max == USAGE_AC_PAN
-                        && field.count == 1
-                    {
-                        domains.mouse = true;
-                    }
-                    if field.usage_min != USAGE_AC_PAN
-                        || field.usage_max != USAGE_AC_PAN
-                        || field.count > 1
-                        || !field.is_variable()
-                    {
-                        domains.consumer = true;
-                    }
-                }
-                _ => {}
-            }
+        for field in self.fields().filter(|field| field.report_id == report_id) {
+            domains.include(field);
         }
+        domains
+    }
 
+    pub(crate) fn input_domains(&self) -> HidReportDomains {
+        let mut domains = HidReportDomains::empty();
+        for field in self.fields() {
+            domains.include(field);
+        }
         domains
     }
 
@@ -357,6 +344,36 @@ impl HidReportDomains {
             keyboard: false,
             mouse: false,
             consumer: false,
+        }
+    }
+
+    #[inline]
+    fn include(&mut self, field: ReportField) {
+        if field.is_constant() {
+            return;
+        }
+        match field.usage_page {
+            USAGE_PAGE_KEYBOARD => self.keyboard = true,
+            USAGE_PAGE_BUTTON => self.mouse = true,
+            USAGE_PAGE_GENERIC_DESKTOP
+                if field.index_of_usage(USAGE_X).is_some()
+                    || field.index_of_usage(USAGE_Y).is_some()
+                    || field.index_of_usage(USAGE_WHEEL).is_some() =>
+            {
+                self.mouse = true;
+            }
+            USAGE_PAGE_CONSUMER => {
+                if field.is_variable()
+                    && field.usage_min == USAGE_AC_PAN
+                    && field.usage_max == USAGE_AC_PAN
+                    && field.count == 1
+                {
+                    self.mouse = true;
+                } else {
+                    self.consumer = true;
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -578,6 +595,63 @@ fn decode_consumer<const FIELDS: usize, const EVENTS: usize>(
 mod tests {
     use super::*;
     use crate::usb_hid::test_fixtures;
+
+    #[test]
+    fn normalizes_only_matching_keyboard_array_fields() {
+        let bitmap = ReportField {
+            report_id: 3,
+            usage_page: USAGE_PAGE_KEYBOARD,
+            usage_min: 0x04,
+            usage_max: 0x0b,
+            bit_offset: 0,
+            bit_size: 1,
+            count: 8,
+            flags: 0x40,
+            logical_min: 0,
+            logical_max: 1,
+        };
+        let mut descriptor = HidReportDescriptor::<1>::new(true);
+        descriptor.push(bitmap).unwrap();
+        assert_eq!(
+            descriptor.fields().next().unwrap().flags,
+            bitmap.flags | FIELD_FLAG_VARIABLE
+        );
+
+        for array in [
+            ReportField {
+                usage_page: USAGE_PAGE_BUTTON,
+                ..bitmap
+            },
+            ReportField {
+                bit_size: 8,
+                ..bitmap
+            },
+            ReportField {
+                logical_min: -1,
+                ..bitmap
+            },
+            ReportField {
+                logical_max: 2,
+                ..bitmap
+            },
+            ReportField { count: 7, ..bitmap },
+            ReportField {
+                usage_min: 0x0c,
+                count: 0,
+                ..bitmap
+            },
+            ReportField {
+                usage_min: 0,
+                usage_max: u16::MAX,
+                count: u16::MAX,
+                ..bitmap
+            },
+        ] {
+            let mut descriptor = HidReportDescriptor::<1>::new(true);
+            descriptor.push(array).unwrap();
+            assert_eq!(descriptor.fields().next(), Some(array));
+        }
+    }
 
     #[test]
     fn decodes_boot_keyboard_array_report() {

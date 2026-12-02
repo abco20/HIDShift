@@ -1,12 +1,10 @@
 use crate::ids::{DeviceId, InterfaceId};
-use crate::input::{InputFrame, StandardInputFrame};
+use crate::input::StandardInputFrame;
+use crate::runtime::message::ControlMessage;
 use crate::runtime::message::RuntimeInputMessage;
 use crate::usb_hid::frame::{UsbInputFrameError, decode_standard_input_frame};
 use crate::usb_hid::output::{KeyboardLedOutputError, KeyboardLedOutputReport};
-use crate::usb_hid::report::{
-    HidReportDescriptor, HidReportError, USAGE_PAGE_BUTTON, USAGE_PAGE_CONSUMER,
-    USAGE_PAGE_GENERIC_DESKTOP, USAGE_PAGE_KEYBOARD,
-};
+use crate::usb_hid::report::{HidReportDescriptor, HidReportError};
 use crate::usb_hid::source::{UsbHidInputReport, UsbHidInterfaceSnapshot, UsbHidSourceError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,10 +58,7 @@ impl<const FIELDS: usize, const EVENTS: usize> UsbHidInterfaceRuntimeSession<FIE
         descriptor: HidReportDescriptor<FIELDS>,
         boot_keyboard_led_fallback: bool,
     ) -> Result<Self, UsbHidInterfaceRuntimeDescriptorError> {
-        let has_keyboard_input = descriptor
-            .fields()
-            .any(|field| field.usage_page == USAGE_PAGE_KEYBOARD && !field.is_constant());
-        let led_output = if has_keyboard_input {
+        let led_output = if descriptor.input_domains().keyboard {
             match KeyboardLedOutputReport::from_report_descriptor(source.report_descriptor()) {
                 Ok(report) => Some(report),
                 Err(KeyboardLedOutputError::MissingLedUsages) => {
@@ -104,28 +99,18 @@ impl<const FIELDS: usize, const EVENTS: usize> UsbHidInterfaceRuntimeSession<FIE
 
     /// Management device kind bits: keyboard, mouse, consumer control.
     pub fn device_kind_flags(&self) -> u8 {
-        let mut flags = 0;
-        for field in self
-            .descriptor
-            .fields()
-            .filter(|field| !field.is_constant())
-        {
-            match field.usage_page {
-                USAGE_PAGE_KEYBOARD => flags |= 0x02,
-                USAGE_PAGE_BUTTON | USAGE_PAGE_GENERIC_DESKTOP => flags |= 0x04,
-                USAGE_PAGE_CONSUMER => flags |= 0x08,
-                _ => {}
-            }
-        }
-        flags
+        let domains = self.descriptor.input_domains();
+        (u8::from(domains.keyboard) << 1)
+            | (u8::from(domains.mouse) << 2)
+            | (u8::from(domains.consumer) << 3)
     }
 
     pub fn connected_message(&self) -> RuntimeInputMessage {
-        RuntimeInputMessage::UsbHidInterfaceConnected {
+        RuntimeInputMessage::Control(ControlMessage::UsbHidInterfaceConnected {
             interface_id: self.interface_id(),
             device_id: self.device_id(),
             led_output: self.led_output,
-        }
+        })
     }
 
     pub fn capture_input_report<'a>(
@@ -140,8 +125,8 @@ impl<const FIELDS: usize, const EVENTS: usize> UsbHidInterfaceRuntimeSession<FIE
         report: UsbHidInputReport<'_>,
     ) -> Result<RuntimeInputMessage, UsbHidInterfaceRuntimeInputError> {
         let frame = self.input_frame(report)?;
-        Ok(RuntimeInputMessage::BridgeEvent(
-            crate::bridge::BridgeEvent::InputFrame(InputFrame::Standard(frame)),
+        Ok(RuntimeInputMessage::Realtime(
+            crate::runtime::message::RealtimeInput::Standard(frame),
         ))
     }
 
@@ -167,10 +152,10 @@ impl<const FIELDS: usize, const EVENTS: usize> UsbHidInterfaceRuntimeSession<FIE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::BridgeEvent;
-    use crate::input::InputFrame;
     use crate::runtime::RuntimeInput;
-    use crate::usb_hid::report::{FIELD_FLAG_VARIABLE, ReportField, USAGE_PAGE_KEYBOARD};
+    use crate::usb_hid::report::{
+        FIELD_FLAG_VARIABLE, ReportField, USAGE_PAGE_GENERIC_DESKTOP, USAGE_PAGE_KEYBOARD,
+    };
 
     #[test]
     fn session_connected_message_uses_descriptor_led_layout() {
@@ -184,7 +169,7 @@ mod tests {
 
         assert_eq!(
             session.connected_message(),
-            RuntimeInputMessage::UsbHidInterfaceConnected {
+            RuntimeInputMessage::Control(ControlMessage::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DeviceId(7),
                 led_output: Some(KeyboardLedOutputReport {
@@ -194,7 +179,7 @@ mod tests {
                     caps_lock_bit: Some(crate::usb_hid::output::BitPos::new(0, 1)),
                     scroll_lock_bit: Some(crate::usb_hid::output::BitPos::new(0, 2)),
                 }),
-            }
+            })
         );
     }
 
@@ -257,6 +242,32 @@ mod tests {
     }
 
     #[test]
+    fn generic_desktop_system_controls_do_not_claim_a_standard_reader() {
+        let mut descriptor = HidReportDescriptor::<1>::new(false);
+        descriptor
+            .push(ReportField {
+                report_id: 0,
+                usage_page: USAGE_PAGE_GENERIC_DESKTOP,
+                usage_min: 0x81,
+                usage_max: 0x83,
+                bit_offset: 0,
+                bit_size: 1,
+                count: 3,
+                flags: FIELD_FLAG_VARIABLE,
+                logical_min: 0,
+                logical_max: 1,
+            })
+            .unwrap();
+        let session = UsbHidInterfaceRuntimeSession::<1, 8>::from_source_snapshot(
+            source_snapshot(DeviceId(5), InterfaceId(3), &[]),
+            descriptor,
+            false,
+        )
+        .unwrap();
+        assert_eq!(session.device_kind_flags(), 0);
+    }
+
+    #[test]
     fn session_input_message_matches_runtime_bridge_event_adapter() {
         let session = UsbHidInterfaceRuntimeSession::<2, 8>::from_source_snapshot(
             source_snapshot(DeviceId(9), InterfaceId(2), &[]),
@@ -270,7 +281,7 @@ mod tests {
         let input = session.input_message(report).unwrap();
         let normalized = session.input_frame(report).unwrap();
 
-        let RuntimeInput::BridgeEvent(BridgeEvent::InputFrame(InputFrame::Standard(frame))) =
+        let RuntimeInput::Realtime(crate::runtime::message::RealtimeInput::Standard(frame)) =
             input.as_runtime_input()
         else {
             panic!("expected standard input frame");

@@ -73,7 +73,8 @@ impl<const ENTRIES: usize> CccdTable<ENTRIES> {
         None
     }
 
-    fn set_notify(&mut self, cccd_handle: u16, is_enabled: bool) {
+    /// Set the notification bit for an existing CCCD handle.
+    pub fn set_notify(&mut self, cccd_handle: u16, is_enabled: bool) {
         for (handle, value) in self.inner.iter_mut() {
             if *handle == cccd_handle {
                 trace!("[cccd] set_notify({}) = {}", cccd_handle, is_enabled);

@@ -625,6 +625,7 @@ dependencies = [
  "critical-section",
  "document-features",
  "embassy-time-driver",
+ "embassy-time-queue-utils",
  "embedded-hal 0.2.7",
  "embedded-hal 1.0.0",
  "embedded-hal-async",
@@ -681,8 +682,6 @@ dependencies = [
 [[package]]
 name = "embassy-usb-host"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5872af06c161c65b43baf1bfad20723d502809d4528ad4f6d1c19b9c486713f4"
 dependencies = [
  "aligned",
  "bitflags 2.13.0",
@@ -1484,7 +1483,14 @@ dependencies = [
 name = "hidshift"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "bitflags 2.13.0",
+ "critical-section",
+ "embassy-futures",
+ "embassy-sync 0.7.2",
+ "embassy-time",
+ "embassy-usb",
+ "embassy-usb-driver",
  "embassy-usb-host",
  "embedded-storage",
  "heapless 0.9.3",

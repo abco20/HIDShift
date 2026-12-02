@@ -29,13 +29,13 @@ hardware E2E, and Device update requests.
 
 Clients subscribe before writing. Byte 0 is version 1, byte 1 is the client
 request ID, byte 2 is opcode/result, and subsequent bytes contain a length and
-typed payload. `src/management.rs` is the authoritative codec and rejects
+typed payload. `src/management/codec.rs` is the authoritative codec and rejects
 unknown versions, opcodes, types, lengths, setting IDs, and scopes.
 
 Supported command families are status, select, pairing start/cancel, forget,
 host info/name/timing, USB device chunks, diagnostics, history, schema, and
-setting get/set. Response payloads are explicitly tagged and never inferred
-from an opcode. Result codes distinguish invalid host, missing host, existing
+single and batch setting reads and setting writes. Response payloads carry
+explicit tags. Result codes distinguish invalid host, missing host, existing
 bond, invalid name, invalid setting, missing indexed item, and internal errors.
 USB device payloads include the input profile ID used as the target for
 input-scoped settings. Only connected USB devices are enumerated; profiles are
@@ -48,9 +48,9 @@ showing a route-change notification. The same event is emitted as an HID input
 report, so a USB-connected Companion does not poll for normal changes. Initial
 synchronization and reconnection establish a silent baseline.
 
-When schema capability bit 0 (`dual_s3_wired`) is set, clients may also use
-`SELECT_OUTPUT_TARGET`, `GET_OUTPUT_TARGET_STATUS`, `GET_MIRROR_CANDIDATE`,
-`SET_MIRROR_TARGET`, `CLEAR_MIRROR_TARGET`, and `FORCE_FALLBACK`.
+Clients select Wired USB and BLE destinations with `SELECT_OUTPUT_TARGET`
+and read their state with `GET_OUTPUT_TARGET_STATUS`. Mirror configuration uses
+`GET_MIRROR_CANDIDATE`, `SET_MIRROR_TARGET`, and `CLEAR_MIRROR_TARGET`.
 
 Output and Mirror selections are independent persisted values. Selecting BLE
 keeps the Mirror target but presents neutral Fallback USB. No command performs
@@ -74,16 +74,19 @@ compiled descriptors and verify the firmware schema version/count/hash before
 showing values. Wire IDs are stable numeric values; display labels and command
 keys are not used as persistent identifiers.
 
-## Product domains and synchronization
+For `GET_SETTINGS_BATCH` (opcode `0x17`), the three request payload bytes are
+scope, target ID, and zero-based index within that scope. The response has tag
+`0x0c` and a 15-byte payload with scope in the high nibble and target ID in the
+low nibble of byte 5, the echoed index in byte 6, and 13 packed value bytes. Use the
+matching schema's order and bit widths to read unsigned values least-significant
+bit first. A page contains every consecutive value that fits. Use the index of
+the first value that did not fit as the next cursor, and stop at the end of the
+scope.
+
+## Input profiles and destination settings
 
 Input profiles retain physical-layout and device-correction settings for up to
 eight USB devices. Destination settings are separate and target Wired USB or a
 BLE host slot; they hold the host layout, modifier policy, key/consumer remaps,
 and exact shortcut remaps. Mirror raw forwarding does not use these normalized
-input settings. The remaining `experimental-domain` types cover future
-destination synchronization and firmware-update work.
-
-The revision codec represents changes with a domain mask and wrapping revisions
-for summary, sessions, destinations, inputs, system, wired, and support. The Web
-client already loads a summary first and fetches details lazily; firmware event
-delivery and revision-driven refetch remain adapter work.
+input settings.

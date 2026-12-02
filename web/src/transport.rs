@@ -1,11 +1,11 @@
 use std::rc::Rc;
 
-use gloo_timers::future::TimeoutFuture;
 use hidshift::{
     HostId, HostPlatform, MANAGEMENT_EVENT_LEN, MANAGEMENT_EVENT_UUID,
     MANAGEMENT_HID_REQUEST_REPORT_ID, MANAGEMENT_HID_USAGE, MANAGEMENT_HID_USAGE_PAGE,
     MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_LEN, MANAGEMENT_RESPONSE_UUID,
-    MANAGEMENT_SERVICE_UUID,
+    MANAGEMENT_SERVICE_UUID, ManagementOutputTargetStatus, ManagementResponse,
+    ManagementResponsePayload, ManagementStatus,
 };
 use hidshift_client::{HidManagementFrame, PendingRequest, decode_hid_input, encode_hid_request};
 use hidshift_manager_ui::{LocalComputer, LocalComputerIdentity, LocalComputerMetadata};
@@ -22,13 +22,48 @@ type DisconnectCallback = Rc<dyn Fn(String)>;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NativeCompanionSnapshot {
     pub revision: u64,
-    pub device_revision: u64,
+    pub connection_revision: u64,
+    pub status: Option<ManagementStatus>,
+    pub output_status: Option<ManagementOutputTargetStatus>,
+    pub host_names: [Option<String>; 4],
     pub connected: bool,
     pub connection_label: String,
     pub computer: LocalComputer,
     pub notifications_enabled: bool,
     pub notification_prompt_seen: bool,
     pub autostart_enabled: bool,
+}
+
+struct EventListener {
+    target: EventTarget,
+    name: &'static str,
+    callback: Closure<dyn FnMut(Event)>,
+}
+
+impl EventListener {
+    fn new(
+        target: EventTarget,
+        name: &'static str,
+        handle: impl FnMut(Event) + 'static,
+    ) -> Result<Self, String> {
+        let callback = Closure::wrap(Box::new(handle) as Box<dyn FnMut(Event)>);
+        target
+            .add_event_listener_with_callback(name, callback.as_ref().unchecked_ref())
+            .map_err(js_error)?;
+        Ok(Self {
+            target,
+            name,
+            callback,
+        })
+    }
+}
+
+impl Drop for EventListener {
+    fn drop(&mut self) {
+        let _ = self
+            .target
+            .remove_event_listener_with_callback(self.name, self.callback.as_ref().unchecked_ref());
+    }
 }
 
 pub enum BrowserTransport {
@@ -68,12 +103,27 @@ impl BrowserTransport {
         )))
     }
 
-    pub async fn write(&self, request: PendingRequest) -> Result<(), String> {
+    pub async fn write(&self, request: PendingRequest, fresh: bool) -> Result<(), String> {
         match self {
-            Self::Tauri(transport) => transport.write(request).await,
+            Self::Tauri(transport) => transport.write(request, fresh).await,
             Self::Bluetooth(transport) => transport.write(request).await,
             Self::Hid(transport) => transport.write(request).await,
         }
+    }
+
+    pub fn is_bluetooth(&self) -> bool {
+        matches!(self, Self::Bluetooth(_))
+    }
+
+    pub async fn read_bluetooth_response(&self, request_id: u8) -> Option<Vec<u8>> {
+        let Self::Bluetooth(transport) = self else {
+            return None;
+        };
+        let value = await_method(&transport.response_characteristic, "readValue", &[])
+            .await
+            .ok()?;
+        bluetooth_value_bytes(&value)
+            .filter(|response| response_matches_request(response, request_id))
     }
 
     pub fn label(&self) -> String {
@@ -99,13 +149,14 @@ impl TauriTransport {
         Ok(Self { on_bytes, label })
     }
 
-    async fn write(&self, request: PendingRequest) -> Result<(), String> {
+    async fn write(&self, request: PendingRequest, fresh: bool) -> Result<(), String> {
         let args = Object::new();
         let request_bytes = Array::new();
         for byte in request.encode() {
             request_bytes.push(&JsValue::from_f64(f64::from(byte)));
         }
         Reflect::set(&args, &"request".into(), &request_bytes).map_err(js_error)?;
+        Reflect::set(&args, &"fresh".into(), &JsValue::from_bool(fresh)).map_err(js_error)?;
         let value = tauri_call("management_request", &args).await?;
         let bytes = Uint8Array::new(&value).to_vec();
         (self.on_bytes)(&bytes);
@@ -200,13 +251,32 @@ fn parse_native_snapshot(value: &JsValue) -> Result<NativeCompanionSnapshot, Str
             .map(|number| number as u64)
             .ok_or_else(|| format!("missing native snapshot field {name}"))
     };
+    let payload = |name| {
+        let bytes = Reflect::get(value, &JsValue::from_str(name)).map_err(js_error)?;
+        if bytes.is_null() || bytes.is_undefined() {
+            return Ok(None);
+        }
+        ManagementResponse::decode(&Uint8Array::new(&bytes).to_vec())
+            .map(|response| Some(response.payload))
+            .map_err(|error| format!("invalid native {name}: {error:?}"))
+    };
+    let names = Array::from(&Reflect::get(value, &"host_names".into()).map_err(js_error)?);
     let kind = string(value, "connection_kind")?;
     let computer = Reflect::get(value, &"computer".into()).map_err(js_error)?;
     let platform = number(&computer, "platform")? as u8;
     let local_ble = Reflect::get(&computer, &"ble_host".into()).map_err(js_error)?;
     Ok(NativeCompanionSnapshot {
         revision: number(value, "revision")?,
-        device_revision: number(value, "device_revision")?,
+        connection_revision: number(value, "connection_revision")?,
+        status: match payload("status")? {
+            Some(ManagementResponsePayload::Status(status)) => Some(status),
+            _ => None,
+        },
+        output_status: match payload("output_status")? {
+            Some(ManagementResponsePayload::OutputTargetStatus(status)) => Some(status),
+            _ => None,
+        },
+        host_names: std::array::from_fn(|index| names.get(index as u32).as_string()),
         connected: kind != "searching",
         connection_label: string(value, "connection_label")?,
         computer: LocalComputer {
@@ -238,15 +308,10 @@ async fn tauri_call(command: &str, args: &Object) -> Result<JsValue, String> {
 
 pub struct BluetoothTransport {
     request_characteristic: JsValue,
-    // Keep the notification source alive for as long as the transport. The JS
-    // event listener alone does not guarantee that the characteristic wrapper
-    // remains rooted after `connect` returns.
     response_characteristic: JsValue,
-    on_bytes: BytesCallback,
-    _notification: Closure<dyn FnMut(Event)>,
-    _event_characteristic: JsValue,
-    _event_notification: Closure<dyn FnMut(Event)>,
-    _disconnect: Closure<dyn FnMut(Event)>,
+    _notification: EventListener,
+    _event_notification: EventListener,
+    _disconnect: EventListener,
 }
 
 impl BluetoothTransport {
@@ -317,55 +382,36 @@ impl BluetoothTransport {
             .clone()
             .dyn_into()
             .map_err(|_| "Bluetooth response characteristic is not an EventTarget")?;
-        let notification_on_bytes = on_bytes.clone();
-        let notification = Closure::wrap(Box::new(move |event: Event| {
-            // Forward an empty frame on extraction failure so the pending request
-            // reports the transport/protocol problem instead of becoming a timeout.
-            let bytes = bluetooth_event_bytes(&event).unwrap_or_default();
-            notification_on_bytes(&bytes);
-        }) as Box<dyn FnMut(Event)>);
-        response_target
-            .add_event_listener_with_callback(
-                "characteristicvaluechanged",
-                notification.as_ref().unchecked_ref(),
-            )
-            .map_err(js_error)?;
+        let notification = EventListener::new(
+            response_target,
+            "characteristicvaluechanged",
+            move |event| {
+                // Let the pending request report malformed notifications immediately.
+                on_bytes(&bluetooth_event_bytes(&event).unwrap_or_default());
+            },
+        )?;
 
         let event_target: EventTarget = event_characteristic
-            .clone()
             .dyn_into()
             .map_err(|_| "Bluetooth event characteristic is not an EventTarget")?;
-        let event_notification = Closure::wrap(Box::new(move |event: Event| {
-            let bytes = bluetooth_event_bytes(&event).unwrap_or_default();
-            if bytes.len() == MANAGEMENT_EVENT_LEN {
-                on_event(&bytes);
-            }
-        }) as Box<dyn FnMut(Event)>);
-        event_target
-            .add_event_listener_with_callback(
-                "characteristicvaluechanged",
-                event_notification.as_ref().unchecked_ref(),
-            )
-            .map_err(js_error)?;
+        let event_notification =
+            EventListener::new(event_target, "characteristicvaluechanged", move |event| {
+                let bytes = bluetooth_event_bytes(&event).unwrap_or_default();
+                if bytes.len() == MANAGEMENT_EVENT_LEN {
+                    on_event(&bytes);
+                }
+            })?;
 
         let device_target: EventTarget = device
             .dyn_into()
             .map_err(|_| "Bluetooth device is not an EventTarget")?;
-        let disconnect = Closure::wrap(Box::new(move |_event: Event| {
+        let disconnect = EventListener::new(device_target, "gattserverdisconnected", move |_| {
             on_disconnect("Bluetooth 接続が切れました".into());
-        }) as Box<dyn FnMut(Event)>);
-        device_target
-            .add_event_listener_with_callback(
-                "gattserverdisconnected",
-                disconnect.as_ref().unchecked_ref(),
-            )
-            .map_err(js_error)?;
+        })?;
 
         Ok(Self {
             request_characteristic,
             response_characteristic,
-            _event_characteristic: event_characteristic,
-            on_bytes,
             _notification: notification,
             _event_notification: event_notification,
             _disconnect: disconnect,
@@ -373,7 +419,6 @@ impl BluetoothTransport {
     }
 
     async fn write(&self, request: PendingRequest) -> Result<(), String> {
-        let request_id = request.request().request_id;
         let bytes = Uint8Array::from(request.encode().as_slice());
         await_method(
             &self.request_characteristic,
@@ -381,24 +426,14 @@ impl BluetoothTransport {
             &[bytes.into()],
         )
         .await?;
-        for _ in 0..50 {
-            if let Ok(value) = await_method(&self.response_characteristic, "readValue", &[]).await
-                && let Some(response) = bluetooth_value_bytes(&value)
-                && response_matches_request(&response, request_id)
-            {
-                (self.on_bytes)(&response);
-                break;
-            }
-            TimeoutFuture::new(20).await;
-        }
         Ok(())
     }
 }
 
 pub struct HidTransport {
     device: JsValue,
-    _input_report: Closure<dyn FnMut(Event)>,
-    _disconnect: Closure<dyn FnMut(Event)>,
+    _input_report: EventListener,
+    _disconnect: EventListener,
 }
 
 impl HidTransport {
@@ -455,28 +490,26 @@ impl HidTransport {
             .dyn_into()
             .map_err(|_| "HID device is not an EventTarget")?;
         let input_report =
-            Closure::wrap(Box::new(move |event: Event| match hid_event_frame(&event) {
-                Some(HidManagementFrame::Response(response)) => on_bytes(&response),
-                Some(HidManagementFrame::Event(event)) => on_event(&event),
-                None => {}
-            }) as Box<dyn FnMut(Event)>);
-        device_target
-            .add_event_listener_with_callback("inputreport", input_report.as_ref().unchecked_ref())
-            .map_err(js_error)?;
+            EventListener::new(
+                device_target,
+                "inputreport",
+                move |event| match hid_event_frame(&event) {
+                    Some(HidManagementFrame::Response(response)) => on_bytes(&response),
+                    Some(HidManagementFrame::Event(event)) => on_event(&event),
+                    None => {}
+                },
+            )?;
 
+        let hid_target: EventTarget = hid
+            .dyn_into()
+            .map_err(|_| "WebHID manager is not an EventTarget")?;
         let disconnected_device = device.clone();
-        let disconnect = Closure::wrap(Box::new(move |event: Event| {
+        let disconnect = EventListener::new(hid_target, "disconnect", move |event| {
             let event_device = Reflect::get(&event, &"device".into()).unwrap_or_default();
             if Object::is(&event_device, &disconnected_device) {
                 on_disconnect("USB HID接続が切れました".into());
             }
-        }) as Box<dyn FnMut(Event)>);
-        let hid_target: EventTarget = hid
-            .dyn_into()
-            .map_err(|_| "WebHID manager is not an EventTarget")?;
-        hid_target
-            .add_event_listener_with_callback("disconnect", disconnect.as_ref().unchecked_ref())
-            .map_err(js_error)?;
+        })?;
 
         Ok(Self {
             device,

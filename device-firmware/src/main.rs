@@ -8,6 +8,10 @@ mod usb_signaling;
 
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
+use esp_hal::gpio::{Level, Output, OutputConfig};
+use esp_hal::peripherals::{GPIO48, RMT};
+use esp_hal::rmt::{CHANNEL_RAM_SIZE, PulseCode, Rmt, TxChannelConfig, TxChannelCreator};
+use esp_hal::time::Rate;
 use esp_hal::uart::{Config as UartConfig, Uart};
 use hidshift::fallback::build_fallback_mirror_image;
 use hidshift::interchip::{
@@ -37,6 +41,9 @@ fn main() -> ! {
     esp_println::logger::init_logger_from_env();
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+    if let Err(stage) = turn_off_onboard_led(peripherals.RMT, peripherals.GPIO48) {
+        log::warn!("onboard LED: {stage} failed");
+    }
     let session_id = nonzero_session(esp_hal::rng::Rng::new().random());
     let mut profile_store = match profile_store::open(peripherals.FLASH) {
         Ok(store) => Some(store),
@@ -80,6 +87,40 @@ fn main() -> ! {
         presentation_profile_hash,
         peripherals.USB_DEVICE,
     )
+}
+
+fn turn_off_onboard_led(rmt: RMT<'_>, pin: GPIO48<'_>) -> Result<(), &'static str> {
+    // At 20 MHz, a zero bit is 350 ns high and 900 ns low. The 300 us low
+    // intervals reset the WS2812 receiver before the frame and latch black after it.
+    const ZERO_BIT: PulseCode = PulseCode::new(Level::High, 7, Level::Low, 18);
+    const RESET: PulseCode = PulseCode::new(Level::Low, 3_000, Level::Low, 3_000);
+    static OFF_FRAME: [PulseCode; 27] = {
+        let mut frame = [ZERO_BIT; 27];
+        frame[0] = RESET;
+        frame[25] = RESET;
+        frame[26] = PulseCode::end_marker();
+        assert!(frame.len() <= CHANNEL_RAM_SIZE);
+        frame
+    };
+
+    // The GPIO output latch stays low when the RMT channel disconnects.
+    // This also keeps the active-high indicator off on boards that share GPIO48.
+    let pin = Output::new(pin, Level::Low, OutputConfig::default());
+    let rmt = Rmt::new(rmt, Rate::from_mhz(20)).map_err(|_| "RMT initialization")?;
+    let config = TxChannelConfig::default()
+        .with_clk_divider(1)
+        .with_idle_output(true);
+    let channel = rmt
+        .channel0
+        .configure_tx(&config)
+        .map_err(|_| "RMT channel configuration")?
+        .with_pin(pin);
+    channel
+        .transmit(&OFF_FRAME)
+        .map_err(|_| "black frame start")?
+        .wait()
+        .map_err(|_| "black frame transmission")?;
+    Ok(())
 }
 
 fn load_fallback_profile() -> UsbDevicePlan<'static> {

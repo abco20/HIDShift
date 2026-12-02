@@ -7,8 +7,7 @@ Upstream source: <https://github.com/embassy-rs/trouble>
 License: `MIT OR Apache-2.0`. This copy is redistributed under the MIT option;
 see [LICENSE-MIT](LICENSE-MIT).
 
-This vendor copy intentionally differs from the published crate in five source
-files only:
+This vendor copy contains the following changes:
 
 - `connection.rs` exposes the existing LE L2CAP connection-parameter request
   path. HIDShift uses it because some Linux centrals reject the optional Link
@@ -17,10 +16,14 @@ files only:
   submission and transmit-stage observation. This removes an executor wake
   from latency-sensitive HID notifications while preserving queued ATT order.
 - `attribute.rs` exposes `notify_immediate` on a characteristic.
+- The security manager preserves the SMP identity address type and reports
+  stored-bond encryption as a connection event. HIDShift uses it to resume
+  reports when a bonded central reconnects without sending an ATT request.
+- `attribute_server.rs` allows HIDShift to restore GATT subscriptions from
+  flash for the connected peer.
 
 The repository selects this copy through `[patch.crates-io]` in the root
-`Cargo.toml`. Remove the patch once upstream provides equivalent explicit
-L2CAP parameter updates and ordered immediate notification submission.
+`Cargo.toml`. Remove the patch once upstream provides equivalent APIs.
 
 Validation consists of the crate library tests, all HIDShift host tests, the
 ESP32-S3 firmware build, and the direct BLE hardware E2E.

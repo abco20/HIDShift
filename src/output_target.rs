@@ -367,6 +367,19 @@ mod tests {
     }
 
     #[test]
+    fn ble_only_cycle_skips_unready_slots_and_wraps() {
+        let ready_ble_mask = 0b0101;
+        assert_eq!(
+            next_ready_computer_target(OutputTarget::Ble(HostId(1)), false, ready_ble_mask, None),
+            Some(OutputTarget::Ble(HostId(3)))
+        );
+        assert_eq!(
+            next_ready_computer_target(OutputTarget::Ble(HostId(3)), false, ready_ble_mask, None),
+            Some(OutputTarget::Ble(HostId(1)))
+        );
+    }
+
+    #[test]
     fn physical_cycle_uses_linked_ble_as_the_computer_fallback() {
         assert_eq!(
             next_ready_computer_target(

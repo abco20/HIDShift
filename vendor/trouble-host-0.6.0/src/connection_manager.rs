@@ -1364,6 +1364,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(feature = "security")]
+    fn restored_bond_encryption_is_delivered_without_gatt_activity() {
+        use bt_hci::event::{EventKind, EventPacket};
+        use core::future::Future;
+        use core::task::Waker;
+
+        let mgr = setup();
+        let handle = ConnHandle::new(42);
+        let irk = crate::IdentityResolvingKey::new(0xec0234a357c8ad05341010a60a397d9b);
+        let ltk = crate::LongTermKey::from_le_bytes([0x12; 16]);
+        let bond = crate::BondInformation::new(
+            Identity {
+                bd_addr: BdAddr::new(ADDR_1),
+                irk: Some(irk),
+            },
+            AddrKind::PUBLIC,
+            ltk,
+            SecurityLevel::Encrypted,
+            true,
+        );
+        mgr.security_manager.add_bond_information(bond).unwrap();
+        let address = BdAddr::new([0xaa, 0xfb, 0x0d, 0x94, 0x81, 0x70]);
+        mgr.connect(
+            handle,
+            AddrKind::RANDOM,
+            address,
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        )
+        .unwrap();
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+        assert_eq!(
+            conn.peer_identity(),
+            Identity {
+                bd_addr: address,
+                irk: None
+            }
+        );
+        assert_eq!(
+            mgr.security_manager.get_peer_long_term_key(&conn.peer_identity()),
+            Some(ltk)
+        );
+
+        mgr.handle_security_hci_event(EventPacket {
+            kind: EventKind::EncryptionChangeV1,
+            data: &[0x00, 42, 0x00, 0x01],
+        })
+        .unwrap();
+        assert_eq!(conn.security_level(), Ok(SecurityLevel::Encrypted));
+        let mut next = core::pin::pin!(conn.next());
+        assert!(matches!(
+            next.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(ConnectionEvent::BondedEncryptionEstablished)
+        ));
+    }
+
+    #[test]
     fn nonexisting_handle_is_disconnected() {
         let mgr = setup();
 

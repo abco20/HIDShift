@@ -1,8 +1,8 @@
 /* Xtensa emits indexed jump tables in .rodata.<function>, separately from
  * the .Lswitch.table data already handled by esp-hal's linker script. */
-*(.rodata.*usb_interface_reader_task*4poll*)
-*(.rodata.*mirror_uart_task*4poll*)
-*(.rodata.*injection_task*4poll*)
+*(.rodata.*usb_host6reader*___usb_interface_reader_task*4poll*)
+*(.rodata.*mirror_uart6tx_hot*___mirror_uart_task*4poll*)
+*(.rodata.*telemetry5wired*injection_task*4poll*)
 *(.rodata.*usb_interrupt_handler*)
 *(.rodata.*embassy_usb_synopsys_otg*request_in*)
 *(.rodata.*esp_hal*uart*read_async*)
@@ -10,3 +10,8 @@
 *(.rodata.*embassy_executor*raw5waker6VTABLE*)
 *(.rodata.*hidshift_device*3run*)
 *(.rodata.*DynamicUsb*4poll*)
+*(.rodata.*runtime_task*___run_task*4poll*)
+*(.rodata.*runtime_task*process_realtime*)
+*(.rodata.*runtime_sink*ChannelTaskSink*8dispatch*)
+*(.rodata.*hidshift9dataplane*prepare_*)
+*(.rodata.*ble_hid6notify*poll_hid_notify*)

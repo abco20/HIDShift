@@ -141,6 +141,7 @@ pub enum Event {
 
 #[cfg(test)]
 mod tests {
+    use bt_hci::param::AddrKind;
     use rand_chacha::{ChaCha12Core, ChaCha12Rng};
     use rand_core::SeedableRng;
 
@@ -204,6 +205,7 @@ mod tests {
         ) -> Result<BondInformation, Error> {
             self.encryptions.push(ltk.clone()).unwrap();
             Ok(BondInformation {
+                identity_address_kind: AddrKind::PUBLIC,
                 security_level,
                 identity: Identity::default(),
                 ltk: ltk.clone(),
@@ -655,6 +657,7 @@ mod tests {
             ConnectionEvent::PairingComplete {
                 security_level: SecurityLevel::Encrypted,
                 bond: Some(BondInformation {
+                    identity_address_kind: AddrKind::PUBLIC,
                     is_bonded: true,
                     security_level: SecurityLevel::Encrypted,
                     ..
@@ -666,6 +669,7 @@ mod tests {
             ConnectionEvent::PairingComplete {
                 security_level: SecurityLevel::Encrypted,
                 bond: Some(BondInformation {
+                    identity_address_kind: AddrKind::PUBLIC,
                     is_bonded: true,
                     security_level: SecurityLevel::Encrypted,
                     ..
@@ -684,6 +688,7 @@ mod tests {
         let mut peripheral_ops = TestOps::<80>::default();
         let mut central_ops = TestOps::<80>::default();
         central_ops.bond_information = Some(BondInformation {
+            identity_address_kind: AddrKind::PUBLIC,
             security_level: SecurityLevel::EncryptedAuthenticated,
             is_bonded: true,
             ltk: LongTermKey(1),
@@ -694,6 +699,7 @@ mod tests {
         });
 
         peripheral_ops.bond_information = Some(BondInformation {
+            identity_address_kind: AddrKind::PUBLIC,
             security_level: SecurityLevel::EncryptedAuthenticated,
             is_bonded: true,
             ltk: LongTermKey(1),
@@ -751,6 +757,7 @@ mod tests {
         let mut peripheral_ops = TestOps::<80>::default();
         let mut central_ops = TestOps::<80>::default();
         central_ops.bond_information = Some(BondInformation {
+            identity_address_kind: AddrKind::PUBLIC,
             security_level: SecurityLevel::EncryptedAuthenticated,
             is_bonded: true,
             ltk: LongTermKey(1),
@@ -761,6 +768,7 @@ mod tests {
         });
 
         peripheral_ops.bond_information = Some(BondInformation {
+            identity_address_kind: AddrKind::PUBLIC,
             security_level: SecurityLevel::EncryptedAuthenticated,
             is_bonded: true,
             ltk: LongTermKey(1),

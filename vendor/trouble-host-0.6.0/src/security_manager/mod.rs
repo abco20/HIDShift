@@ -12,7 +12,7 @@ use core::ops::DerefMut;
 
 use bt_hci::event::le::{LeEventKind, LeEventPacket, LeLongTermKeyRequest};
 use bt_hci::event::{EncryptionChangeV1, EventKind, EventPacket};
-use bt_hci::param::{ConnHandle, EncryptionEnabledLevel, LeConnRole};
+use bt_hci::param::{AddrKind, ConnHandle, EncryptionEnabledLevel, LeConnRole};
 use bt_hci::FromHciBytes;
 pub use crypto::{IdentityResolvingKey, LongTermKey};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -52,6 +52,8 @@ pub struct BondInformation {
     pub ltk: LongTermKey,
     /// Peer identity
     pub identity: Identity,
+    /// Public or static random type of the peer identity address.
+    pub identity_address_kind: AddrKind,
     /// True if this bond information is from a bonded pairing
     pub is_bonded: bool,
     /// Security level of this long term key.
@@ -60,10 +62,17 @@ pub struct BondInformation {
 
 impl BondInformation {
     /// Create a BondInformation
-    pub fn new(identity: Identity, ltk: LongTermKey, security_level: SecurityLevel, is_bonded: bool) -> Self {
+    pub fn new(
+        identity: Identity,
+        identity_address_kind: AddrKind,
+        ltk: LongTermKey,
+        security_level: SecurityLevel,
+        is_bonded: bool,
+    ) -> Self {
         Self {
             ltk,
             identity,
+            identity_address_kind,
             is_bonded,
             security_level,
         }
@@ -593,7 +602,12 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
                         trace!("[smp] Encryption Changed event {:?}", event_data.enabled);
                         connections.with_connected_handle(event_data.handle, |storage| {
                             let sm = self.pairing_sm.borrow();
-                            if let Some(sm) = &*sm {
+                            let peer_identity = storage.peer_identity.ok_or(Error::InvalidValue)?;
+                            let peer_address = Address {
+                                kind: storage.peer_addr_kind.ok_or(Error::InvalidValue)?,
+                                addr: peer_identity.bd_addr,
+                            };
+                            if let Some(sm) = sm.as_ref().filter(|sm| sm.peer_address() == peer_address) {
                                 let mut rng = self.rng.borrow_mut();
                                 let res = sm.handle_event(
                                     pairing::Event::LinkEncryptedResult(
@@ -601,7 +615,7 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
                                     ),
                                     &mut PairingOpsImpl {
                                         security_manager: self,
-                                        peer_identity: storage.peer_identity.ok_or(Error::InvalidValue)?,
+                                        peer_identity,
                                         connections,
                                         storage,
                                         conn_handle: storage.handle.ok_or(Error::InvalidValue)?,
@@ -616,16 +630,23 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
                                     }
                                     x => x,
                                 }?
-                            } else if let Some(identity) = storage.peer_identity.as_ref() {
-                                match self.get_peer_bond_information(identity) {
+                            } else {
+                                match self.get_peer_bond_information(&peer_identity) {
                                     Some(bond) if event_data.enabled != EncryptionEnabledLevel::Off => {
-                                        info!("[smp] Encryption changed to true using bond {:?}", bond.identity);
+                                        info!("[smp] Encryption enabled using stored bond");
+                                        let newly_encrypted = !storage.security_level.encrypted();
                                         storage.security_level = bond.security_level;
+                                        if newly_encrypted && bond.security_level.encrypted() {
+                                            storage
+                                                .events
+                                                .try_send(ConnectionEvent::BondedEncryptionEstablished)
+                                                .map_err(|_| Error::OutOfMemory)?;
+                                        }
                                     }
                                     _ => {
                                         warn!(
                                             "[smp] Either encryption failed to enable or bond not found for {:?}",
-                                            identity
+                                            peer_identity
                                         );
                                         storage.security_level = SecurityLevel::NoEncryption
                                     }
@@ -766,6 +787,7 @@ impl<'sm, 'cm, 'cm2, 'cs, const B: usize, P: PacketPool> PairingOps<P> for Pairi
         let bond_info = BondInformation {
             ltk: *ltk,
             identity: self.peer_identity,
+            identity_address_kind: self.storage.peer_addr_kind.ok_or(Error::InvalidValue)?,
             is_bonded,
             security_level,
         };

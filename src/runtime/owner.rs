@@ -1,5 +1,5 @@
-#[cfg(feature = "dual-s3-wired")]
 use super::DeviceTaskCommand;
+use super::message::RealtimeInput;
 use super::{
     BridgeRuntime, DEFAULT_RUNTIME_CAPACITIES, DefaultRuntimeCommandQueues,
     RUNTIME_BLE_COMMAND_QUEUE_CAPACITY, RUNTIME_BLE_EVENT_CAPACITY, RUNTIME_BRIDGE_ACTION_CAPACITY,
@@ -8,6 +8,11 @@ use super::{
     RUNTIME_USB_INTERFACES_MAX, RuntimeCapacities, RuntimeCommand, RuntimeCommandQueues,
     RuntimeDispatchError, RuntimeError, RuntimeInput, message::RuntimeInputMessage,
 };
+use crate::bridge::ControlDemand;
+use crate::dataplane::{ActiveRoute, DataPlaneOutput, PreparedInput};
+use crate::output_target::OutputTarget;
+#[cfg(test)]
+use crate::runtime::message::ControlMessage;
 use crate::storage::{StorageError, StoragePersistPriority, StorageState};
 
 pub type DefaultRuntimeOwner = RuntimeOwner<
@@ -22,7 +27,15 @@ pub type DefaultRuntimeOwner = RuntimeOwner<
     RUNTIME_STATUS_COMMAND_QUEUE_CAPACITY,
 >;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreparedRealtime {
+    input: PreparedInput,
+    target: Option<OutputTarget>,
+    #[cfg(test)]
+    pub(super) demand: ControlDemand,
+}
+
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, Eq, PartialEq)]
 pub struct RuntimeOwner<
     const HOSTS: usize,
     const USB_KEYBOARDS: usize,
@@ -37,30 +50,6 @@ pub struct RuntimeOwner<
     runtime: BridgeRuntime<HOSTS, USB_KEYBOARDS>,
     commands: heapless::Vec<RuntimeCommand, COMMANDS>,
     queues: RuntimeCommandQueues<BLE, USB, STORAGE, STATUS>,
-}
-
-/// Bridge state saved before task outboxes are dispatched.
-///
-/// The checkpoint deliberately excludes commands and per-task queues: those
-/// are outputs of the attempted input and must be discarded on rollback.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[must_use]
-pub struct RuntimeCheckpoint<const HOSTS: usize, const USB_KEYBOARDS: usize> {
-    runtime: BridgeRuntime<HOSTS, USB_KEYBOARDS>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[must_use]
-// The full checkpoint is intentionally stored inline. Runtime is no_std and
-// allocation-free; boxing this infrequent management rollback would add a
-// heap dependency to an otherwise fixed-capacity transaction boundary.
-#[allow(clippy::large_enum_variant)]
-pub enum RuntimeRollbackCheckpoint<const HOSTS: usize, const USB_KEYBOARDS: usize> {
-    /// Realtime input is internally transactional until its outbox exists.
-    /// Once accepted, its latest-state snapshot remains committed even when
-    /// downstream delivery drops it; a later snapshot heals the receiver.
-    Realtime,
-    Full(RuntimeCheckpoint<HOSTS, USB_KEYBOARDS>),
 }
 
 impl<
@@ -95,14 +84,6 @@ impl<
         &self.runtime
     }
 
-    #[cfg(feature = "dual-s3-wired")]
-    pub fn try_wired_fast_input(
-        &mut self,
-        frame: &crate::input::InputFrame,
-    ) -> Result<Option<heapless::Vec<super::WiredStandardReport, 3>>, RuntimeError> {
-        self.runtime.try_wired_fast_input(frame)
-    }
-
     pub const fn commands(&self) -> &heapless::Vec<RuntimeCommand, COMMANDS> {
         &self.commands
     }
@@ -121,147 +102,132 @@ impl<
             .transpose()
     }
 
-    pub fn checkpoint_runtime(&self) -> RuntimeCheckpoint<HOSTS, USB_KEYBOARDS> {
-        RuntimeCheckpoint {
-            runtime: self.runtime.clone(),
-        }
-    }
-
-    pub fn rollback_runtime(&mut self, checkpoint: RuntimeCheckpoint<HOSTS, USB_KEYBOARDS>) {
-        self.runtime = checkpoint.runtime;
-        self.commands.clear();
-        self.queues = RuntimeCommandQueues::new();
-    }
-
-    pub fn checkpoint_for_message(
-        &self,
-        message: &RuntimeInputMessage,
-    ) -> RuntimeRollbackCheckpoint<HOSTS, USB_KEYBOARDS> {
-        if matches!(
-            message,
-            RuntimeInputMessage::BridgeEvent(crate::bridge::BridgeEvent::InputFrame(_))
-        ) {
-            RuntimeRollbackCheckpoint::Realtime
-        } else {
-            RuntimeRollbackCheckpoint::Full(self.checkpoint_runtime())
-        }
-    }
-
-    pub fn rollback_message(
-        &mut self,
-        checkpoint: RuntimeRollbackCheckpoint<HOSTS, USB_KEYBOARDS>,
-    ) {
-        match checkpoint {
-            RuntimeRollbackCheckpoint::Realtime => {
-                self.commands.clear();
-                self.queues = RuntimeCommandQueues::new();
-            }
-            RuntimeRollbackCheckpoint::Full(checkpoint) => self.rollback_runtime(checkpoint),
-        }
-    }
-
     pub fn process_input(
         &mut self,
         input: RuntimeInput<'_>,
     ) -> Result<&RuntimeCommandQueues<BLE, USB, STORAGE, STATUS>, RuntimeOwnerError> {
-        let mut next_runtime = self.runtime.clone();
-        let mut next_commands = heapless::Vec::new();
-        let mut next_queues = RuntimeCommandQueues::new();
-        next_runtime
-            .handle_input_in_place::<COMMANDS, ACTIONS, EVENTS>(input, &mut next_commands)?;
-        next_queues.dispatch_from(next_commands.as_slice())?;
-        self.runtime = next_runtime;
-        self.commands = next_commands;
-        self.queues = next_queues;
+        if let Some(input) = input.realtime() {
+            self.process_realtime(input)?;
+            return Ok(&self.queues);
+        }
+        self.control_demand(&input)?;
+        self.process_validated_control(input)
+    }
+
+    pub(super) fn process_validated_control(
+        &mut self,
+        input: RuntimeInput<'_>,
+    ) -> Result<&RuntimeCommandQueues<BLE, USB, STORAGE, STATUS>, RuntimeOwnerError> {
+        self.runtime
+            .handle_validated_input::<COMMANDS, ACTIONS, EVENTS>(input, &mut self.commands)?;
+        self.queues.dispatch_from(self.commands.as_slice())?;
         Ok(&self.queues)
+    }
+
+    pub(super) fn control_demand(
+        &self,
+        input: &RuntimeInput<'_>,
+    ) -> Result<ControlDemand, RuntimeOwnerError> {
+        let demand = self.runtime.control_demand::<ACTIONS, EVENTS>(input)?;
+        if demand.total() > COMMANDS {
+            return Err(RuntimeError::CommandCapacity.into());
+        }
+        self.queues.validate_demand(demand)?;
+        Ok(demand)
     }
 
     pub fn process_message(
         &mut self,
         message: &RuntimeInputMessage,
     ) -> Result<&RuntimeCommandQueues<BLE, USB, STORAGE, STATUS>, RuntimeOwnerError> {
-        self.process_input(message.as_runtime_input())
+        if let Some(input) = message.realtime() {
+            self.process_realtime(input)?;
+            Ok(&self.queues)
+        } else {
+            self.process_input(message.as_runtime_input())
+        }
     }
 
-    pub fn staged_message(&self, message: &RuntimeInputMessage) -> Result<Self, RuntimeOwnerError> {
-        // Only bridge state participates in the transaction. Commands and
-        // per-task queues are outputs from the previous input and are rebuilt
-        // below, so copying their full fixed capacities adds latency without
-        // adding rollback safety on the embedded hot path.
-        let mut next = Self::from_runtime(self.runtime.clone());
-        next.process_message_in_place(message)?;
-        Ok(next)
+    #[inline(never)]
+    pub fn process_realtime(&mut self, input: RealtimeInput) -> Result<(), RuntimeOwnerError> {
+        let prepared = self.prepare_realtime(input)?;
+        self.commit_realtime(prepared)
     }
 
-    /// Processes one owned task-boundary message without cloning bridge state.
-    ///
-    /// Management callers that need transactional rollback must take a
-    /// [`RuntimeCheckpoint`] first. Realtime input commits latest-state
-    /// snapshots and intentionally only discards its outbox on sink failure.
-    pub fn process_message_in_place(
+    pub(super) fn prepare_realtime(
+        &self,
+        input: RealtimeInput,
+    ) -> Result<PreparedRealtime, RuntimeOwnerError> {
+        let input = self.runtime.prepare_data_plane(
+            input,
+            super::RELEASE_REPORTS_MAX,
+            super::RELEASE_REPORTS_MAX,
+        )?;
+        let (target, mut demand) = self.runtime.shortcut_demand::<ACTIONS>(&input.output)?;
+        if demand.total() > COMMANDS {
+            return Err(RuntimeError::CommandCapacity.into());
+        }
+        demand.append(input.output.report_demand());
+        self.queues.validate_demand(demand)?;
+        Ok(PreparedRealtime {
+            input,
+            target,
+            #[cfg(test)]
+            demand,
+        })
+    }
+
+    pub(super) fn commit_realtime(
         &mut self,
-        message: &RuntimeInputMessage,
+        prepared: PreparedRealtime,
     ) -> Result<(), RuntimeOwnerError> {
+        let output = self.runtime.commit_data_plane(prepared.input);
         self.commands.clear();
-        #[cfg(feature = "dual-s3-wired")]
-        if let RuntimeInputMessage::UsbEndpointIn {
-            device_id,
-            report,
-            standard,
-        } = message
-        {
-            self.queues.clear();
-            if self.runtime.active_physical_mirror_source() == Some(*device_id) {
+        self.queues.clear();
+        match output {
+            DataPlaneOutput::Standard { route, reports, .. } => {
+                for (report, reason) in reports {
+                    match route {
+                        ActiveRoute::Ble(host_id) => self
+                            .queues
+                            .ble
+                            .push(super::BleTaskCommand::Notify {
+                                host_id,
+                                report: report.into(),
+                                reason,
+                            })
+                            .map_err(|_| RuntimeDispatchError::BleQueueCapacity)?,
+                        ActiveRoute::Wired => self
+                            .queues
+                            .device
+                            .push(DeviceTaskCommand::StandardReport { report, reason })
+                            .map_err(|_| RuntimeDispatchError::DeviceQueueCapacity)?,
+                        _ => {}
+                    }
+                }
+            }
+            DataPlaneOutput::MirrorRaw(report) => {
                 self.queues
                     .device
-                    .push(DeviceTaskCommand::RawEndpointIn(*report))
+                    .push(DeviceTaskCommand::RawEndpointIn(report))
                     .map_err(|_| RuntimeDispatchError::DeviceQueueCapacity)?;
-                return Ok(());
             }
-            let Some(frame) = standard else {
-                return Ok(());
-            };
-            return self.process_realtime_frame_in_place(frame);
+            _ => {}
         }
-        if let RuntimeInputMessage::BridgeEvent(crate::bridge::BridgeEvent::InputFrame(frame)) =
-            message
-        {
-            return self.process_realtime_frame_in_place(frame);
+        if let Some(target) = prepared.target {
+            self.dispatch_shortcut(target)?;
         }
-        self.runtime
-            .handle_input_in_place::<COMMANDS, ACTIONS, EVENTS>(
-                message.as_runtime_input(),
-                &mut self.commands,
-            )?;
-        self.queues.dispatch_from(self.commands.as_slice())?;
         Ok(())
     }
 
-    fn process_realtime_frame_in_place(
-        &mut self,
-        frame: &crate::input::InputFrame,
-    ) -> Result<(), RuntimeOwnerError> {
-        if self.runtime.input_frame_would_trigger_shortcut(frame) {
-            self.runtime
-                .handle_input_in_place::<COMMANDS, ACTIONS, EVENTS>(
-                    RuntimeInput::BridgeEvent(crate::bridge::BridgeEvent::InputFrame(
-                        frame.clone(),
-                    )),
-                    &mut self.commands,
-                )?;
-            self.queues.dispatch_from(self.commands.as_slice())?;
-            return Ok(());
-        }
-        self.queues.clear();
-        #[cfg(not(feature = "dual-s3-wired"))]
+    #[cold]
+    #[inline(never)]
+    fn dispatch_shortcut(&mut self, target: crate::OutputTarget) -> Result<(), RuntimeOwnerError> {
         self.runtime
-            .handle_realtime_input_frame_in_place(frame.clone(), &mut self.queues.ble)?;
-        #[cfg(feature = "dual-s3-wired")]
-        self.runtime.handle_realtime_input_frame_in_place(
-            frame.clone(),
-            &mut self.queues.ble,
-            &mut self.queues.device,
-        )?;
+            .handle_shortcut_target_switch::<COMMANDS, ACTIONS>(target, &mut self.commands)?;
+        for command in &self.commands {
+            self.queues.dispatch_one(command)?;
+        }
         Ok(())
     }
 
@@ -343,6 +309,8 @@ mod tests {
                 usize::MAX,
             ),
             ("RuntimeInputMessage", size_of::<RuntimeInputMessage>(), 320),
+            ("ControlMessage", size_of::<crate::ControlMessage>(), 280),
+            ("RealtimeInput", size_of::<RealtimeInput>(), 128),
             ("RuntimeCommand", size_of::<RuntimeCommand>(), 320),
             ("StorageTaskCommand", size_of::<StorageTaskCommand>(), 8),
             (
@@ -396,8 +364,8 @@ mod tests {
         let mut owner = TestOwner::new(0);
 
         let queues = owner
-            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(1),
+            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
             }))
             .unwrap();
         assert_eq!(queues.storage.len(), 1);
@@ -405,7 +373,7 @@ mod tests {
         let (snapshot, priority) = owner.pending_storage_snapshot().unwrap().unwrap();
         assert_eq!(snapshot.generation, 1);
         assert_eq!(snapshot.last_active_host, Some(HostId(1)));
-        assert_eq!(priority, StoragePersistPriority::Lazy);
+        assert_eq!(priority, StoragePersistPriority::Normal);
 
         let queues = owner
             .process_input(RuntimeInput::BridgeEvent(BridgeEvent::HostConnected {
@@ -425,109 +393,90 @@ mod tests {
     }
 
     #[test]
-    fn staged_message_rebuilds_outboxes_without_mutating_the_source_owner() {
-        let mut owner = TestOwner::new(0);
-        owner
-            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(1),
-            }))
-            .unwrap();
-        let source = owner.clone();
-
-        let staged = owner
-            .staged_message(&RuntimeInputMessage::BridgeEvent(
-                BridgeEvent::HostConnected { host_id: HostId(1) },
-            ))
-            .unwrap();
-
-        assert_eq!(owner, source);
-        assert_eq!(staged.queues.storage.len(), 0);
-        assert_eq!(staged.queues.status.len(), 1);
-    }
-
-    #[test]
-    fn runtime_checkpoint_rolls_back_state_and_discards_uncommitted_outboxes() {
-        let mut owner = ready_owner();
-        let before = owner.runtime().clone();
-        let checkpoint = owner.checkpoint_runtime();
-
-        owner
-            .process_message_in_place(&RuntimeInputMessage::BridgeEvent(
-                BridgeEvent::HostConnected { host_id: HostId(2) },
-            ))
-            .unwrap();
-        assert_ne!(owner.runtime(), &before);
-        assert!(!owner.queues().status.is_empty());
-
-        owner.rollback_runtime(checkpoint);
-
-        assert_eq!(owner.runtime(), &before);
-        assert!(owner.commands().is_empty());
-        assert!(owner.queues().ble.is_empty());
-        assert!(owner.queues().usb_host.is_empty());
-        assert!(owner.queues().storage.is_empty());
-        assert!(owner.queues().status.is_empty());
-        assert!(owner.queues().effects.is_empty());
-    }
-
-    #[test]
-    fn realtime_rollback_discards_outbox_but_retains_latest_state() {
-        let mut owner = ready_owner();
-        let before = owner.runtime().clone();
-        let mut keyboard = crate::input::KeyboardFrame::new(crate::input::ModifierState::empty());
-        keyboard.push_key(crate::input::KeyUsage(4)).unwrap();
-        let message = RuntimeInputMessage::BridgeEvent(BridgeEvent::InputFrame(
-            crate::input::InputFrame::Standard(crate::input::StandardInputFrame {
-                device_id: DeviceId(7),
-                interface_id: InterfaceId(1),
-                keyboard: Some(keyboard),
-                mouse: None,
-                consumer: None,
-            }),
-        ));
-        let checkpoint = owner.checkpoint_for_message(&message);
-        assert!(matches!(checkpoint, RuntimeRollbackCheckpoint::Realtime));
-
-        owner.process_message_in_place(&message).unwrap();
-        assert_ne!(owner.runtime(), &before);
-        assert_eq!(owner.queues().ble.len(), 1);
-        let committed = owner.runtime().clone();
-        owner.rollback_message(checkpoint);
-
-        assert_eq!(owner.runtime(), &committed);
-        assert!(owner.commands().is_empty());
-        assert!(owner.queues().ble.is_empty());
-
-        let management =
-            RuntimeInputMessage::BridgeEvent(BridgeEvent::HostConnected { host_id: HostId(2) });
-        assert!(matches!(
-            owner.checkpoint_for_message(&management),
-            RuntimeRollbackCheckpoint::Full(_)
-        ));
-    }
-
-    #[test]
     fn in_place_input_frame_dispatches_directly_to_typed_ble_queue() {
         let mut expected = ready_owner();
         let mut actual = expected.clone();
         let mut keyboard = crate::input::KeyboardFrame::new(crate::input::ModifierState::empty());
         keyboard.push_key(crate::input::KeyUsage(4)).unwrap();
-        let message = RuntimeInputMessage::BridgeEvent(BridgeEvent::InputFrame(
-            crate::input::InputFrame::Standard(crate::input::StandardInputFrame {
+        let message = RuntimeInputMessage::Realtime(
+            crate::runtime::message::RealtimeInput::Standard(crate::input::StandardInputFrame {
                 device_id: DeviceId(7),
                 interface_id: InterfaceId(1),
                 keyboard: Some(keyboard),
                 mouse: None,
                 consumer: None,
             }),
-        ));
+        );
 
         expected.process_message(&message).unwrap();
-        actual.process_message_in_place(&message).unwrap();
+        actual.process_message(&message).unwrap();
 
         assert_eq!(actual.runtime(), expected.runtime());
         assert_eq!(actual.queues(), expected.queues());
         assert!(actual.commands().is_empty());
+    }
+
+    #[test]
+    fn serial_key_press_and_release_all_produce_ordered_ble_keyboard_reports() {
+        use crate::bridge::NotifyReason;
+        use crate::e2e::{E2eCommand, E2ePacket};
+        use crate::input::InputFrame;
+        use crate::reports::{BleHidReport, BleKeyboard6KroReport};
+        use crate::runtime::{BleCommandLane, BleTaskCommand};
+        use crate::support::SerialLineBuffer;
+
+        let mut owner = ready_owner();
+        let mut lines = SerialLineBuffer::<160>::new();
+        let mut reports = std::vec::Vec::new();
+        for (sequence, command) in [
+            E2eCommand::ReleaseAll,
+            E2eCommand::Keyboard {
+                modifiers: 0,
+                keys: [4, 0, 0, 0, 0, 0],
+            },
+            E2eCommand::ReleaseAll,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let packet = E2ePacket {
+                sequence: sequence as u32,
+                command,
+            };
+            for byte in packet.encode_line().into_iter().chain([b'\n']) {
+                let Some(line) = lines.push(byte) else {
+                    continue;
+                };
+                let parsed = E2ePacket::decode_line(lines.line(line)).unwrap();
+                for frame in parsed.input_frames().unwrap().into_iter().flatten() {
+                    let InputFrame::Standard(frame) = frame else {
+                        panic!("expected a standard input frame");
+                    };
+                    owner
+                        .process_realtime(RealtimeInput::Standard(frame))
+                        .unwrap();
+                    for command in &owner.queues().ble {
+                        if let BleTaskCommand::Notify {
+                            host_id,
+                            report: BleHidReport::Keyboard(report),
+                            reason,
+                        } = command
+                        {
+                            assert_eq!(*host_id, HostId(1));
+                            assert_eq!(command.lane(), BleCommandLane::Notify);
+                            reports.push((*report, *reason));
+                        }
+                    }
+                }
+            }
+        }
+
+        let release = BleKeyboard6KroReport::release();
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[0], (release, NotifyReason::Input));
+        assert_eq!(reports[1].0.as_bytes(), &[0, 0, 4, 0, 0, 0, 0, 0]);
+        assert_eq!(reports[1].1, NotifyReason::Input);
+        assert_eq!(reports[2], (release, NotifyReason::InputRelease));
     }
 
     #[test]
@@ -537,19 +486,21 @@ mod tests {
         let before = owner.runtime().clone();
         let mut keyboard = crate::input::KeyboardFrame::new(crate::input::ModifierState::empty());
         keyboard.push_key(crate::input::KeyUsage(4)).unwrap();
-        let message = RuntimeInputMessage::BridgeEvent(BridgeEvent::InputFrame(
-            crate::input::InputFrame::Standard(crate::input::StandardInputFrame {
+        let message = RuntimeInputMessage::Realtime(
+            crate::runtime::message::RealtimeInput::Standard(crate::input::StandardInputFrame {
                 device_id: DeviceId(7),
                 interface_id: InterfaceId(1),
                 keyboard: Some(keyboard),
                 mouse: None,
                 consumer: None,
             }),
-        ));
+        );
 
         assert_eq!(
-            owner.process_message_in_place(&message),
-            Err(RuntimeOwnerError::Runtime(RuntimeError::CommandCapacity))
+            owner.process_message(&message).map(|_| ()),
+            Err(RuntimeOwnerError::Dispatch(
+                RuntimeDispatchError::BleQueueCapacity
+            ))
         );
         assert_eq!(owner.runtime(), &before);
         assert!(owner.queues().ble.is_empty());
@@ -561,8 +512,8 @@ mod tests {
         let before = owner.clone();
 
         let err = owner
-            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(1),
+            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
             }))
             .unwrap_err();
 
@@ -578,9 +529,11 @@ mod tests {
         let mut action_limited = RuntimeOwner::<2, 1, 16, 0, 2, 16, 16, 16, 16>::new(0);
         let before = action_limited.clone();
         assert!(matches!(
-            action_limited.process_input(RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(1)
-            })),
+            action_limited.process_input(RuntimeInput::BridgeEvent(
+                BridgeEvent::SelectOutputTarget {
+                    target: crate::OutputTarget::Ble(HostId(1))
+                }
+            )),
             Err(RuntimeOwnerError::Runtime(RuntimeError::Bridge(
                 BridgeError::ActionCapacity
             )))
@@ -590,9 +543,11 @@ mod tests {
         let mut command_limited = RuntimeOwner::<2, 1, 0, 16, 2, 16, 16, 16, 16>::new(0);
         let before = command_limited.clone();
         assert_eq!(
-            command_limited.process_input(RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(1)
-            })),
+            command_limited.process_input(RuntimeInput::BridgeEvent(
+                BridgeEvent::SelectOutputTarget {
+                    target: crate::OutputTarget::Ble(HostId(1))
+                }
+            )),
             Err(RuntimeOwnerError::Runtime(RuntimeError::CommandCapacity))
         );
         assert_eq!(command_limited, before);
@@ -614,8 +569,8 @@ mod tests {
 
         let mut usb_limited = RuntimeOwner::<2, 1, 16, 16, 2, 16, 0, 16, 16>::new(0);
         usb_limited
-            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(1),
+            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
             }))
             .unwrap();
         let before = usb_limited.clone();
@@ -633,7 +588,9 @@ mod tests {
 
         let mut setup = RuntimeOwner::<2, 1, 16, 16, 2, 16, 16, 16, 16>::new(0);
         for event in [
-            BridgeEvent::SwitchTarget { target: HostId(1) },
+            BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
+            },
             BridgeEvent::HostConnected { host_id: HostId(1) },
             BridgeEvent::HostSecurityChanged {
                 host_id: HostId(1),
@@ -715,15 +672,19 @@ mod tests {
         let mut owner = ready_owner_with_usb();
 
         let queues = owner
-            .process_message(&RuntimeInputMessage::BleHostEvent {
-                host_id: HostId(1),
-                event: crate::runtime::message::RuntimeBleHostEvent::GattWrite {
-                    encrypted: true,
-                    attribute: BleHidAttribute::BootKeyboardOutputReport,
-                    data: crate::runtime::message::RuntimeBleGattWrite::from_slice(&[0b0000_0010])
+            .process_message(&RuntimeInputMessage::Control(
+                ControlMessage::BleHostEvent {
+                    host_id: HostId(1),
+                    event: crate::runtime::message::RuntimeBleHostEvent::GattWrite {
+                        encrypted: true,
+                        attribute: BleHidAttribute::BootKeyboardOutputReport,
+                        data: crate::runtime::message::RuntimeBleGattWrite::from_slice(&[
+                            0b0000_0010,
+                        ])
                         .unwrap(),
+                    },
                 },
-            })
+            ))
             .unwrap();
 
         assert_eq!(queues.usb_host.len(), 1);
@@ -742,14 +703,23 @@ mod tests {
     #[test]
     fn owner_accepts_static_storage_restore_message() {
         let mut owner = TestOwner::new(0);
-        static STORAGE: StorageState = {
+        static STORAGE: std::sync::OnceLock<StorageState> = std::sync::OnceLock::new();
+        let storage = STORAGE.get_or_init(|| {
             let mut storage = StorageState::new(22);
             storage.last_active_host = Some(HostId(2));
             storage
-        };
+                .push_host(crate::StoredHostProfile {
+                    host_id: HostId(2),
+                    ..crate::StoredHostProfile::empty()
+                })
+                .unwrap();
+            storage
+        });
 
         let queues = owner
-            .process_message(&RuntimeInputMessage::RestoreStorage(&STORAGE))
+            .process_message(&RuntimeInputMessage::Control(
+                ControlMessage::RestoreStorage(storage),
+            ))
             .unwrap();
 
         assert_eq!(queues.ble.len(), 0);
@@ -766,8 +736,8 @@ mod tests {
     fn ready_owner() -> TestOwner {
         let mut owner = TestOwner::new(0);
         owner
-            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SwitchTarget {
-                target: HostId(1),
+            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+                target: crate::OutputTarget::Ble(HostId(1)),
             }))
             .unwrap();
         owner

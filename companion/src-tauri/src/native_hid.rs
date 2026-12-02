@@ -5,9 +5,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hidapi::{BusType, DeviceInfo, HidApi, HidDevice};
-use hidshift::{
-    MANAGEMENT_EVENT_LEN, MANAGEMENT_RESPONSE_LEN, ManagementCommand, ManagementResponse,
-};
+use hidshift::{MANAGEMENT_EVENT_LEN, MANAGEMENT_RESPONSE_LEN, ManagementCommand};
 use hidshift_client::{
     HidManagementFrame, ManagementClient, PendingRequest, decode_hid_input_packet,
     encode_hid_request, is_management_hid_identity,
@@ -16,11 +14,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 const IO_TIMEOUT_MS: i32 = 50;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct NativeHid {
     requests: Sender<PendingRequest>,
-    responses: Receiver<[u8; MANAGEMENT_RESPONSE_LEN]>,
     events: Option<UnboundedReceiver<NativeHidEvent>>,
     worker_stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -30,12 +26,12 @@ pub struct NativeHid {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NativeHidEvent {
     Management([u8; MANAGEMENT_EVENT_LEN]),
+    Response([u8; MANAGEMENT_RESPONSE_LEN]),
     Disconnected(String),
 }
 
 struct SpawnedWorker {
     requests: Sender<PendingRequest>,
-    responses: Receiver<[u8; MANAGEMENT_RESPONSE_LEN]>,
     events: UnboundedReceiver<NativeHidEvent>,
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -64,7 +60,6 @@ impl NativeHid {
         let worker = spawn_worker(device)?;
         Ok(Self {
             requests: worker.requests,
-            responses: worker.responses,
             events: Some(worker.events),
             worker_stop: worker.stop,
             worker: Some(worker.thread),
@@ -80,43 +75,10 @@ impl NativeHid {
         self.events.take()
     }
 
-    pub fn request(
-        &mut self,
-        client: &mut ManagementClient,
-        command: ManagementCommand,
-    ) -> Result<ManagementResponse, String> {
-        let pending = client
-            .begin(command)
-            .map_err(|error| format!("{error:?}"))?;
-        self.requests.send(pending).map_err(|_| {
-            let _ = client.cancel();
-            "USB HID management connection closed".to_string()
-        })?;
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
-        loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                let _ = client.cancel();
-                return Err("USB HID management request timed out".into());
-            };
-            match self.responses.recv_timeout(remaining) {
-                Ok(bytes) => match client.accept_notification(&bytes) {
-                    Ok(Some(response)) => return Ok(response),
-                    Ok(None) => {}
-                    Err(error) => {
-                        let _ = client.cancel();
-                        return Err(format!("{error:?}"));
-                    }
-                },
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let _ = client.cancel();
-                    return Err("USB HID management request timed out".into());
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let _ = client.cancel();
-                    return Err("USB HID management connection closed".into());
-                }
-            }
-        }
+    pub fn send(&self, request: PendingRequest) -> Result<(), String> {
+        self.requests
+            .send(request)
+            .map_err(|_| "USB HID management connection closed".into())
     }
 }
 
@@ -168,25 +130,17 @@ fn probe(device: &HidDevice) -> Result<(), String> {
 
 fn spawn_worker(device: HidDevice) -> Result<SpawnedWorker, String> {
     let (request_sender, requests) = mpsc::channel::<PendingRequest>();
-    let (response_sender, responses) = mpsc::channel();
     let (event_sender, events) = tokio::sync::mpsc::unbounded_channel();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
         .name("hidshift-hid-worker".into())
         .spawn(move || {
-            hid_worker(
-                &device,
-                &requests,
-                &response_sender,
-                &event_sender,
-                &thread_stop,
-            );
+            hid_worker(&device, &requests, &event_sender, &thread_stop);
         })
         .map_err(|error| format!("failed to start USB HID worker: {error}"))?;
     Ok(SpawnedWorker {
         requests: request_sender,
-        responses,
         events,
         stop,
         thread,
@@ -196,7 +150,6 @@ fn spawn_worker(device: HidDevice) -> Result<SpawnedWorker, String> {
 fn hid_worker(
     device: &HidDevice,
     requests: &Receiver<PendingRequest>,
-    responses: &Sender<[u8; MANAGEMENT_RESPONSE_LEN]>,
     events: &UnboundedSender<NativeHidEvent>,
     stop: &AtomicBool,
 ) {
@@ -210,18 +163,18 @@ fn hid_worker(
         }
         match device.read_timeout(&mut bytes, IO_TIMEOUT_MS) {
             Ok(0) => {}
-            Ok(length) => match decode_hid_input_packet(&bytes[..length]) {
-                Some(HidManagementFrame::Response(response))
-                    if responses.send(response).is_err() =>
-                {
+            Ok(length) => {
+                let event = match decode_hid_input_packet(&bytes[..length]) {
+                    Some(HidManagementFrame::Response(response)) => {
+                        NativeHidEvent::Response(response)
+                    }
+                    Some(HidManagementFrame::Event(event)) => NativeHidEvent::Management(event),
+                    None => continue,
+                };
+                if events.send(event).is_err() {
                     return;
                 }
-                Some(HidManagementFrame::Response(_)) => {}
-                Some(HidManagementFrame::Event(event)) => {
-                    let _ = events.send(NativeHidEvent::Management(event));
-                }
-                None => {}
-            },
+            }
             Err(error) => {
                 let _ = events.send(NativeHidEvent::Disconnected(error.to_string()));
                 return;

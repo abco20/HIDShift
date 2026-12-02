@@ -1,6 +1,30 @@
-use std::collections::VecDeque;
+use std::fs;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::*;
+use anyhow::{Context, Result, bail, ensure};
+use hidshift::HostId;
+use hidshift::e2e::E2eCommand;
+use serde::Serialize;
+
+use crate::bluetooth::{
+    bluetoothctl, discover_hidshift_address, pair_linux_host, power_on_linux_bluetooth,
+    wait_linux_link,
+};
+use crate::cli::Args;
+use crate::evdev::{EV_REL, LinuxInputObserver, ObservedInputEvent};
+use crate::flash::{DUT_CHIP, build_and_flash_linux, resolve_linux_dut};
+use crate::latency::{
+    DutInputTimestamps, read_dut_input_timestamp, read_dut_snapshot, sample_phase_delay,
+};
+use crate::management::{read_management_status, select_ble_host, start_pairing};
+use crate::metrics::{
+    BaselineComparison, LatencyStats, PerformanceBaseline, ble_game_latency_passes,
+    compare_baseline, latency_stats,
+};
+use crate::report::{TestResult, read_baseline};
+use crate::serial::{Harness, Source, open_dut_harness, wait_for_dut_readiness};
 
 const MIN_MOUSE_STREAM_SOURCE_RATE_HZ: f64 = 900.0;
 const MOUSE_STREAM_BATCH_INTERVAL_MS: f64 = 0.5;
@@ -70,7 +94,16 @@ pub(super) fn run_suite(args: &Args, repo: &Path) -> Result<()> {
     let mut input = LinuxInputObserver::open_bluetooth("HIDShift", Duration::from_secs(15))?;
     input.drain();
 
-    let mut tests = run_linux_functional_tests(&mut harness, &mut input)?;
+    let mut tests = run_linux_functional_tests(&mut harness, &mut input).map_err(|error| {
+        let sequence = harness.sequence.wrapping_sub(1);
+        for line in harness.lines.try_iter() {
+            eprintln!("{:?}: {}", line.source, line.text);
+        }
+        let snapshot = read_dut_snapshot(&mut harness);
+        error.context(format!(
+            "Linux functional test failed after DUT command {sequence}. Latest DUT telemetry {snapshot:?}"
+        ))
+    })?;
     input.drain();
     let (keyboard, mouse) =
         run_linux_latency_tests(&mut harness, &mut input, args.latency_samples)?;
@@ -203,67 +236,6 @@ pub(super) fn run_suite(args: &Args, repo: &Path) -> Result<()> {
     Ok(())
 }
 
-fn resolve_linux_dut(args: &Args, repo: &Path) -> Result<PathBuf> {
-    ensure!(
-        args.probe_port.is_none() && args.probe_chip.is_none(),
-        "--linux-only does not use Probe arguments"
-    );
-    if let Some(dut) = &args.dut_port {
-        if !args.skip_flash {
-            verify_chip(repo, dut, DUT_CHIP)?;
-        }
-        return Ok(dut.clone());
-    }
-    ensure!(
-        !args.skip_flash,
-        "--reuse-firmware --linux-only requires --dut-port to avoid resetting boards during discovery"
-    );
-    for path in serial_by_path_candidates(Path::new("/dev/serial/by-path"))? {
-        if let Ok(info) = board_info(repo, &path)
-            && parse_chip_type(&info).as_deref() == Some(DUT_CHIP)
-            && parse_mac_address(&info).is_some_and(|mac| mac.eq_ignore_ascii_case(DUT_MAC))
-        {
-            return Ok(path);
-        }
-    }
-    bail!("the configured ESP32-S3 DUT MAC was not found")
-}
-
-fn build_and_flash_linux(repo: &Path, dut: &Path) -> Result<()> {
-    let export = esp_export_path()?;
-    remove_cached_hidshift_devices();
-    let linux_address = linux_controller_address()?;
-    let _ = bluetoothctl(&["power", "off"], 10);
-    let build = format!(
-        ". '{}' && HIDSHIFT_E2E_LINUX_ADDRESS='{}' HIDSHIFT_E2E_LINUX_ONLY=1 cargo +esp build --locked -Zbuild-std=core,alloc --release --manifest-path firmware/Cargo.toml --bin firmware --features hardware-e2e --target xtensa-esp32s3-none-elf",
-        export.display(),
-        linux_address
-    );
-    run(Command::new("sh").arg("-c").arg(build), repo)?;
-    run(
-        Command::new("espflash")
-            .args(["flash", "--chip", DUT_CHIP, "--port"])
-            .arg(dut)
-            .args(DUT_FLASH_SETTINGS)
-            .args([
-                "--partition-table",
-                "partitions/bridge.csv",
-                "--target-app-partition",
-                "ota_0",
-                "target/xtensa-esp32s3-none-elf/release/firmware",
-            ]),
-        repo,
-    )?;
-    run(
-        Command::new("espflash")
-            .args(["erase-parts", "--chip", DUT_CHIP, "--port"])
-            .arg(dut)
-            .args(["--partition-table", "partitions/bridge.csv", "bridge"]),
-        repo,
-    )?;
-    Ok(())
-}
-
 fn provision_linux_host(harness: &mut Harness) -> Result<()> {
     power_on_linux_bluetooth()?;
     let status = read_management_status(harness)?;
@@ -280,13 +252,7 @@ fn provision_linux_host(harness: &mut Harness) -> Result<()> {
     bluetoothctl(&["trust", &address], 10)?;
     println!("provisioning: LinuxLink");
     wait_linux_link(&address, Duration::from_secs(60))?;
-    let request_id = harness.send_management(ManagementCommand::SelectHost(HostId(1)))?;
-    let response = harness.wait_management_response(request_id, Duration::from_secs(3))?;
-    ensure!(
-        response.result == ManagementResult::Ok,
-        "DUT rejected Linux host selection: {:?}",
-        response.result
-    );
+    select_ble_host(harness, HostId(1))?;
     thread::sleep(Duration::from_secs(2));
     let status = read_management_status(harness)?;
     ensure!(
@@ -337,7 +303,6 @@ fn wait_for_host_bond(harness: &mut Harness, host_id: HostId, timeout: Duration)
 }
 
 const EV_KEY: u16 = 1;
-const EV_REL: u16 = 2;
 const KEY_A: u16 = 30;
 const KEY_B: u16 = 48;
 const KEY_C: u16 = 46;
@@ -685,195 +650,6 @@ fn read_settled_dut_snapshot(
     }
 }
 
-struct ObservedInputEvent {
-    event_type: u16,
-    code: u16,
-    value: i32,
-    received: Instant,
-    kernel_time_us: i64,
-}
-
-struct LinuxInputFile {
-    file: File,
-    pending: Vec<u8>,
-}
-
-struct LinuxInputObserver {
-    inputs: Vec<LinuxInputFile>,
-    events: VecDeque<ObservedInputEvent>,
-}
-
-impl LinuxInputObserver {
-    fn open_bluetooth(name: &str, timeout: Duration) -> Result<Self> {
-        const BUS_BLUETOOTH: &str = "0005";
-        let paths = find_evdevs_on_bus(name, Some(BUS_BLUETOOTH), timeout)?;
-        let inputs = paths
-            .iter()
-            .map(|path| {
-                Ok(LinuxInputFile {
-                    file: open_nonblocking(path)?,
-                    pending: Vec::new(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            inputs,
-            events: VecDeque::new(),
-        })
-    }
-
-    fn drain(&mut self) {
-        self.events.clear();
-        for input in &mut self.inputs {
-            input.pending.clear();
-            drain_file(&mut input.file);
-        }
-    }
-
-    fn wait_for(
-        &mut self,
-        event_type: u16,
-        code: u16,
-        value: i32,
-        timeout: Duration,
-    ) -> Result<ObservedInputEvent> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            while let Some(event) = self.events.pop_front() {
-                if (event.event_type, event.code, event.value) == (event_type, code, value) {
-                    return Ok(event);
-                }
-            }
-            if Instant::now() >= deadline {
-                bail!(
-                    "timed out waiting for Linux input type={event_type} code={code} value={value}"
-                );
-            }
-            self.read_available()?;
-            if self.events.is_empty() {
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
-    }
-
-    fn wait_for_all(&mut self, expected: &[(u16, u16, i32)], timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
-        let mut remaining = expected.to_vec();
-        while !remaining.is_empty() {
-            let duration = deadline
-                .checked_duration_since(Instant::now())
-                .context("timed out waiting for Linux input event set")?;
-            let event = self.wait_for_any(duration)?;
-            if let Some(index) = remaining
-                .iter()
-                .position(|candidate| *candidate == (event.event_type, event.code, event.value))
-            {
-                remaining.swap_remove(index);
-            }
-        }
-        Ok(())
-    }
-
-    fn wait_for_any(&mut self, timeout: Duration) -> Result<ObservedInputEvent> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(event) = self.events.pop_front() {
-                return Ok(event);
-            }
-            if Instant::now() >= deadline {
-                bail!("timed out waiting for Linux input event");
-            }
-            self.read_available()?;
-            if self.events.is_empty() {
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
-    }
-
-    fn collect_relative_sum(
-        &mut self,
-        code: u16,
-        expected: i64,
-        timeout: Duration,
-    ) -> Result<Vec<ObservedInputEvent>> {
-        let deadline = Instant::now() + timeout;
-        let mut total = 0i64;
-        let mut events = Vec::new();
-        while total != expected {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .context("timed out waiting for Linux relative movement sum")?;
-            let event = self.wait_for_any(remaining)?;
-            if (event.event_type, event.code) != (EV_REL, code) {
-                continue;
-            }
-            total += i64::from(event.value);
-            events.push(event);
-            let exceeded = if expected >= 0 {
-                total > expected
-            } else {
-                total < expected
-            };
-            ensure!(
-                !exceeded,
-                "Linux relative movement passed expected sum: {total} vs {expected}"
-            );
-        }
-        Ok(events)
-    }
-
-    fn read_available(&mut self) -> Result<()> {
-        for input in &mut self.inputs {
-            let mut buffer = [0; 256];
-            loop {
-                match input.file.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        input.pending.extend_from_slice(&buffer[..count]);
-                        let received = Instant::now();
-                        self.events
-                            .extend(parse_input_events(&mut input.pending, received));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn parse_input_events(pending: &mut Vec<u8>, received: Instant) -> Vec<ObservedInputEvent> {
-    let event_len = std::mem::size_of::<libc::timeval>() + 8;
-    let complete = pending.len() / event_len;
-    let mut events = Vec::with_capacity(complete);
-    for event in pending[..complete * event_len].chunks_exact(event_len) {
-        let offset = std::mem::size_of::<libc::timeval>();
-        events.push(ObservedInputEvent {
-            event_type: u16::from_ne_bytes([event[offset], event[offset + 1]]),
-            code: u16::from_ne_bytes([event[offset + 2], event[offset + 3]]),
-            value: i32::from_ne_bytes([
-                event[offset + 4],
-                event[offset + 5],
-                event[offset + 6],
-                event[offset + 7],
-            ]),
-            received,
-            kernel_time_us: input_event_time_us(event),
-        });
-    }
-    pending.drain(..complete * event_len);
-    events
-}
-
-fn input_event_time_us(event: &[u8]) -> i64 {
-    // SAFETY: parse_input_events calls this only with one complete Linux
-    // input_event, whose first bytes are an initialized timeval. Unaligned
-    // access is required because the bytes came from a compact read buffer.
-    let timestamp = unsafe { std::ptr::read_unaligned(event.as_ptr().cast::<libc::timeval>()) };
-    timestamp.tv_sec.saturating_mul(1_000_000) + timestamp.tv_usec
-}
-
 fn firmware_latency_ms(timestamps: DutInputTimestamps) -> Result<f64> {
     ensure!(
         timestamps.ingress_us <= timestamps.hci_submit_us,
@@ -885,35 +661,7 @@ fn firmware_latency_ms(timestamps: DutInputTimestamps) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn input_parser_preserves_complete_events_and_partial_tail() {
-        let event_len = std::mem::size_of::<libc::timeval>() + 8;
-        let mut bytes = vec![0; event_len * 2 + 3];
-        let offset = std::mem::size_of::<libc::timeval>();
-        bytes[offset..offset + 2].copy_from_slice(&1u16.to_ne_bytes());
-        bytes[offset + 2..offset + 4].copy_from_slice(&30u16.to_ne_bytes());
-        bytes[offset + 4..offset + 8].copy_from_slice(&1i32.to_ne_bytes());
-        let second = event_len + offset;
-        bytes[second..second + 2].copy_from_slice(&2u16.to_ne_bytes());
-        bytes[second + 2..second + 4].copy_from_slice(&0u16.to_ne_bytes());
-        bytes[second + 4..second + 8].copy_from_slice(&(-1i32).to_ne_bytes());
-        let received = Instant::now();
-
-        let events = parse_input_events(&mut bytes, received);
-
-        assert_eq!(events.len(), 2);
-        assert_eq!(
-            (events[0].event_type, events[0].code, events[0].value),
-            (1, 30, 1)
-        );
-        assert_eq!(
-            (events[1].event_type, events[1].code, events[1].value),
-            (2, 0, -1)
-        );
-        assert!(events.iter().all(|event| event.received == received));
-        assert_eq!(bytes, vec![0; 3]);
-    }
+    use crate::latency::parse_dut_input_timestamp;
 
     #[test]
     fn firmware_latency_uses_one_dut_clock() {

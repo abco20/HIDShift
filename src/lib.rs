@@ -28,36 +28,24 @@ pub const FIRMWARE_VERSION_MINOR: u8 = parse_version_component(env!("CARGO_PKG_V
 pub const FIRMWARE_VERSION_PATCH: u8 = parse_version_component(env!("CARGO_PKG_VERSION_PATCH"));
 
 pub mod ble;
-pub mod ble_connection;
-pub mod ble_notify;
-pub mod ble_runtime;
 pub mod bridge;
 pub mod checksum;
 mod cobs;
-#[cfg(feature = "experimental-domain")]
-pub mod domain;
+pub mod dataplane;
 pub mod e2e;
 #[cfg(feature = "hardware-e2e")]
 pub mod e2e_mirror;
-#[cfg(feature = "dual-s3-wired")]
 pub mod fallback;
 pub mod ids;
 pub mod input;
-#[path = "domain/input_profile.rs"]
 pub mod input_profile;
-#[cfg(feature = "dual-s3-wired")]
 pub mod interchip;
-#[path = "domain/key_mapping.rs"]
 pub mod key_mapping;
 pub mod management;
-#[cfg(feature = "dual-s3-wired")]
 pub mod mirror;
-pub mod mouse_accumulator;
 pub mod output_target;
-#[cfg(feature = "dual-s3-wired")]
 pub mod remote_wakeup;
 pub mod reports;
-pub mod routing;
 pub mod runtime;
 pub mod settings;
 pub mod storage;
@@ -65,38 +53,32 @@ pub mod support;
 pub mod target_control;
 pub mod usb_hid;
 
-pub use ble::{
-    BleHidAttribute, BleHostAdapterError, BleHostAdapterEvent, bridge_events_from_ble_host_event,
-    cccd_notify_enabled,
-};
-pub use ble_connection::{
+pub use ble::connection::{
     BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD, BLE_PAIRING_BACKOFF_STEPS_MS, BleBondRevocations,
     BleConnectionEntry, BleConnectionParameters, BleConnectionSlot, BleConnectionSlotError,
     BleConnectionSlots, BleConnectionTiming, BleConnectionTimingGate, BleInputGate,
     BleNotifyFailureAction, BleNotifyHealth, BlePairingBackoff, BlePairingBackoffEntry,
-    BlePeerIdentity, connection_timing_update_required, low_latency_ble_connection_timing,
-    resolve_host_id as resolve_ble_host_id, restrict_advertising_to_bonded_peers,
+    BlePeerIdentity, bonded_peers_fit_accept_list, connection_timing_update_required,
+    low_latency_ble_connection_timing, resolve_host_id as resolve_ble_host_id,
 };
-pub use ble_notify::{
+pub use ble::notify::{
     BleNotificationDispatchError, BleNotificationSink, BleTypedNotification,
     BleTypedNotificationError, dispatch_ble_task_command, dispatch_input_report_notifications,
     typed_notification,
 };
-pub use ble_runtime::{
+pub use ble::runtime::{
     BleHidAttributeHandles, connected_message as ble_connected_message,
     disconnected_message as ble_disconnected_message, gatt_write_message as ble_gatt_write_message,
     security_changed_message as ble_security_changed_message,
+};
+pub use ble::{
+    BleHidAttribute, BleHostAdapterError, BleHostAdapterEvent, bridge_events_from_ble_host_event,
+    cccd_notify_enabled,
 };
 pub use bridge::{
     BleHostStateMachine, Bridge, BridgeAction, BridgeError, BridgeEvent, BridgeStatus,
     HostRuntimeState, HostStateError, NotifyReason, PairingMode, PairingSession, ReportReady,
     keyboard_led_event_from_ble_output,
-};
-#[cfg(feature = "experimental-domain")]
-pub use domain::{
-    ChangeSet, DESTINATION_CAPACITY, Destination, DestinationError, DestinationId,
-    DestinationRegistry, DomainRevision, FirmwareNode, FirmwareUpdate, FirmwareUpdateError,
-    FirmwareUpdatePhase, ImageMetadata, Revisions, SESSION_CAPACITY, SessionId, UpdateTarget,
 };
 pub use ids::{
     DeviceId, HOST_SLOT_COUNT, HOST_SLOT_MAX, HOST_SLOT_MIN, HostId, HostSlot, InterfaceId,
@@ -115,8 +97,7 @@ pub use input_profile::{
 pub use key_mapping::{
     CHORD_REMAP_CAPACITY, CONSUMER_REMAP_CAPACITY, ChordRemap, ConsumerRemap,
     DestinationMappingSettings, HostKeyboardLayout, HostPlatform, KEY_REMAP_CAPACITY, KeyChord,
-    KeyRemap, ModifierPreset, PhysicalKeyboardLayout, SourceMappingSettings,
-    transform_for_destination,
+    KeyRemap, ModifierPreset, PhysicalKeyboardLayout, transform_for_destination,
 };
 pub use management::frame::{
     FRAME_CAPACITY, FRAME_CRC_LEN, FRAME_HEADER_LEN, FRAME_PAYLOAD_CAPACITY, FRAME_VERSION, Frame,
@@ -124,26 +105,22 @@ pub use management::frame::{
     encode_stream,
 };
 pub use management::{
-    MANAGEMENT_CAPABILITY_COMPANION_EVENTS, MANAGEMENT_EVENT_LEN, MANAGEMENT_EVENT_UUID,
-    MANAGEMENT_HID_EVENT_PACKET_LEN, MANAGEMENT_HID_EVENT_REPORT_ID,
-    MANAGEMENT_HID_REQUEST_PACKET_LEN, MANAGEMENT_HID_REQUEST_REPORT_ID,
-    MANAGEMENT_HID_RESPONSE_PACKET_LEN, MANAGEMENT_HID_RESPONSE_REPORT_ID, MANAGEMENT_HID_USAGE,
-    MANAGEMENT_HID_USAGE_PAGE, MANAGEMENT_HOST_NAME_LEN, MANAGEMENT_PROTOCOL_VERSION,
-    MANAGEMENT_REQUEST_LEN, MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_LEN,
-    MANAGEMENT_RESPONSE_UUID, MANAGEMENT_SERIAL_EVENT_PREFIX, MANAGEMENT_SERVICE_UUID,
-    ManagementClientSession, ManagementCommand, ManagementDestination, ManagementDiagnostics,
-    ManagementEvent, ManagementHistoryEvent, ManagementHostInfo, ManagementHostName,
-    ManagementHostStatus, ManagementHostTiming, ManagementProtocolError, ManagementRequest,
-    ManagementResponse, ManagementResponsePayload, ManagementResult, ManagementSchema,
-    ManagementSetting, ManagementStatus, ManagementUsbDevice, ManagementUsbStatus,
+    MANAGEMENT_CAPABILITY_COMPANION_EVENTS, MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS,
+    MANAGEMENT_EVENT_LEN, MANAGEMENT_EVENT_UUID, MANAGEMENT_HID_EVENT_PACKET_LEN,
+    MANAGEMENT_HID_EVENT_REPORT_ID, MANAGEMENT_HID_REQUEST_PACKET_LEN,
+    MANAGEMENT_HID_REQUEST_REPORT_ID, MANAGEMENT_HID_RESPONSE_PACKET_LEN,
+    MANAGEMENT_HID_RESPONSE_REPORT_ID, MANAGEMENT_HID_USAGE, MANAGEMENT_HID_USAGE_PAGE,
+    MANAGEMENT_HOST_NAME_LEN, MANAGEMENT_PROTOCOL_VERSION, MANAGEMENT_REQUEST_LEN,
+    MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_LEN, MANAGEMENT_RESPONSE_UUID,
+    MANAGEMENT_SERIAL_EVENT_PREFIX, MANAGEMENT_SERVICE_UUID, ManagementClientSession,
+    ManagementCommand, ManagementDestination, ManagementDiagnostics, ManagementEvent,
+    ManagementHistoryEvent, ManagementHostInfo, ManagementHostName, ManagementHostStatus,
+    ManagementHostTiming, ManagementMirrorCandidate, ManagementOutputTarget,
+    ManagementOutputTargetStatus, ManagementProtocolError, ManagementRequest, ManagementResponse,
+    ManagementResponsePayload, ManagementResult, ManagementSchema, ManagementSetting,
+    ManagementSettingsBatch, ManagementStatus, ManagementUsbDevice, ManagementUsbPresentationKind,
+    ManagementUsbStatus,
 };
-#[cfg(feature = "dual-s3-wired")]
-pub use management::{
-    MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS, MANAGEMENT_CAPABILITY_DUAL_S3_WIRED,
-    ManagementMirrorCandidate, ManagementOutputTarget, ManagementOutputTargetStatus,
-    ManagementUsbPresentationKind,
-};
-#[cfg(feature = "dual-s3-wired")]
 pub use mirror::{
     CapturedMirrorProfile, MirrorCandidateError, MirrorCandidateMetadata, MirrorCandidateRegistry,
     MirrorCandidateRegistryError, MirrorCandidateSource, MirrorCaptureError, MirrorCaptureSource,
@@ -164,7 +141,6 @@ pub use reports::{
     OUTPUT_REPORT_TYPE, ReportKind, StandardHidReport, V1_COMBINED_REPORT_MAP,
     notifications_for_input_report, report_id, report_type,
 };
-pub use routing::{ActiveTargetError, HostRouter};
 pub use runtime::{
     BleCommandLane, BleTaskCommand, BleTaskCommandVec, BridgeRuntime, CommandClass,
     DEFAULT_RUNTIME_CAPACITIES, DefaultBridgeRuntime, DefaultRuntimeCommandQueues,
@@ -179,17 +155,12 @@ pub use runtime::{
     RuntimeError, RuntimeInput, RuntimeTransportMetrics, StatusSnapshot, StatusTaskCommand,
     StatusTaskCommandVec, StorageTaskCommand, StorageTaskCommandVec, UsbHidInterfaceRuntimeState,
     UsbHostTaskCommand, UsbHostTaskCommandVec,
-    bootstrap::prepare_ready_host,
-    driver::{
-        RuntimeDriverError, RuntimeTaskKind, RuntimeTaskSink, dispatch_runtime_queues,
-        drive_runtime_message,
-    },
     message::{
-        RuntimeBleGattWrite, RuntimeBleHostEvent, RuntimeInputMessage, RuntimeInputMessageError,
+        ControlMessage, RealtimeInput, RuntimeBleGattWrite, RuntimeBleHostEvent,
+        RuntimeInputMessage, RuntimeInputMessageError,
     },
     owner::{DefaultRuntimeOwner, RuntimeOwner, RuntimeOwnerError},
 };
-#[cfg(feature = "dual-s3-wired")]
 pub use runtime::{DeviceTaskCommand, RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY};
 pub use settings::{
     GlobalSettings, InputSettings, KeyboardShortcut, SETTING_COUNT, SETTING_DESCRIPTORS,

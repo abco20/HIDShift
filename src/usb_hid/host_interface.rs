@@ -31,6 +31,23 @@ pub enum HidInterfaceLookupError {
     TooManyInterfaces,
 }
 
+/// Uses a vacant interrupt IN slot first. An occupied slot records whether
+/// its reader supplies standard input.
+pub fn select_hid_reader_slot(
+    slots: impl IntoIterator<Item = Option<bool>>,
+    standard_input: bool,
+) -> Option<usize> {
+    let mut raw_only = None;
+    for (index, slot) in slots.into_iter().enumerate() {
+        match slot {
+            None => return Some(index),
+            Some(false) if standard_input && raw_only.is_none() => raw_only = Some(index),
+            _ => {}
+        }
+    }
+    raw_only
+}
+
 pub fn config_descriptor_has_interface_class(config_desc: &[u8], interface_class: u8) -> bool {
     if config_desc.len() < 9 || config_desc[1] != 0x02 {
         return false;
@@ -148,6 +165,20 @@ pub fn find_hid_interfaces<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hid_readers_prefer_a_free_slot_and_reclaim_raw_only_slots_for_standard_input() {
+        let with_free_slot = [Some(true), Some(false), None, Some(true), Some(true)];
+        assert_eq!(select_hid_reader_slot(with_free_slot, true), Some(2));
+        assert_eq!(select_hid_reader_slot(with_free_slot, false), Some(2));
+
+        // REALFORCE has four interfaces. The receiver's mouse used the
+        // last free slot before its keyboard interface was discovered.
+        let full = [Some(true), Some(true), Some(false), Some(true), Some(true)];
+        assert_eq!(select_hid_reader_slot(full, true), Some(2));
+        assert_eq!(select_hid_reader_slot(full, false), None);
+        assert_eq!(select_hid_reader_slot([Some(true); 5], true), None);
+    }
 
     #[test]
     fn finds_multiple_hid_interfaces_in_composite_configuration() {

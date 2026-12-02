@@ -26,8 +26,11 @@ impl<const TASKS: usize> HeartbeatGroup<TASKS> {
     ) -> bool {
         let mut healthy = true;
         for index in 0..TASKS {
-            let task_healthy = self.monitors[index].should_feed_watchdog(heartbeats[index]);
-            if required[index] && !task_healthy {
+            let monitor = &mut self.monitors[index];
+            if !required[index] {
+                monitor.last_heartbeat = heartbeats[index];
+                monitor.missed_intervals = 0;
+            } else if !monitor.should_feed_watchdog(heartbeats[index]) {
                 healthy = false;
             }
         }
@@ -88,5 +91,18 @@ mod tests {
         assert!(!group.should_feed_watchdog([3, 11], [true, true]));
         assert!(group.should_feed_watchdog([4, 11], [true, false]));
         assert!(group.should_feed_watchdog([5, 12], [true, true]));
+    }
+
+    #[test]
+    fn resumed_task_gets_the_full_heartbeat_grace_period() {
+        let mut group = HeartbeatGroup::new([10, 0], 2);
+
+        for ble_heartbeat in 1..=4 {
+            assert!(group.should_feed_watchdog([10, ble_heartbeat], [false, true]));
+        }
+
+        assert!(group.should_feed_watchdog([10, 5], [true, true]));
+        assert!(group.should_feed_watchdog([10, 6], [true, true]));
+        assert!(!group.should_feed_watchdog([10, 7], [true, true]));
     }
 }

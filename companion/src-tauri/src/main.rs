@@ -35,6 +35,7 @@ async fn connect_hidshift(state: tauri::State<'_, CompanionHandle>) -> Result<St
 async fn management_request(
     state: tauri::State<'_, CompanionHandle>,
     request: Vec<u8>,
+    fresh: Option<bool>,
 ) -> Result<Vec<u8>, String> {
     let request =
         hidshift::ManagementRequest::decode(&request).map_err(|error| format!("{error:?}"))?;
@@ -42,7 +43,11 @@ async fn management_request(
     let (send, receive) = tokio::sync::oneshot::channel();
     state
         .0
-        .send(ActorCommand::Request(request.command, send))
+        .send(ActorCommand::Request(
+            request.command,
+            fresh.unwrap_or(true),
+            send,
+        ))
         .await
         .map_err(|_| "companion stopped".to_string())?;
     receive

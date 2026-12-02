@@ -16,11 +16,10 @@ rust = {
 description = "Run the host checks used by CI in order"
 run = [
   "cargo test --locked --all-targets",
-  "cargo test --locked --all-targets --features dual-s3-wired,experimental-domain",
+  "cargo test --locked --manifest-path vendor/embassy-usb-synopsys-otg-0.4.0/Cargo.toml --features host --lib",
   "cargo fmt --check",
   "cargo check --locked --lib",
-  "cargo clippy --locked --lib -- -D warnings",
-  "cargo clippy --locked --all-targets --features dual-s3-wired -- -D warnings",
+  "cargo clippy --locked --all-targets -- -D warnings",
   "cargo test --locked --manifest-path tools/hidshift-client/Cargo.toml",
   "cargo test --locked --manifest-path manager-ui/Cargo.toml",
   "cargo test --locked --manifest-path tools/hidshiftctl/Cargo.toml",
@@ -82,7 +81,7 @@ espup install \
 """
 
 [tasks."firmware:build"]
-description = "Build the production ESP32-S3 firmware"
+description = "Build the production Host S3 firmware"
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
@@ -105,27 +104,18 @@ cargo +esp build \
   --target xtensa-esp32s3-none-elf
 """
 
-[tasks."firmware:build-dual"]
-description = "Build the optional dual-S3 Host firmware"
+[tasks."firmware:check-iram"]
+description = "Verify hot functions in both ESP32-S3 release ELFs"
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
 
 export_file="$MISE_PROJECT_ROOT/.mise/esp/export-esp.sh"
-if [[ ! -f "$export_file" ]]; then
-  echo "ESP toolchain is not installed. Run: mise run esp:install" >&2
-  exit 1
+if [[ -f "$export_file" ]]; then
+  source "$export_file"
 fi
-source "$export_file"
 
-cargo +esp build \
-  --locked \
-  -Zbuild-std=core,alloc \
-  --release \
-  --manifest-path firmware/Cargo.toml \
-  --bin firmware \
-  --features dual-s3-wired \
-  --target xtensa-esp32s3-none-elf
+python3 "$MISE_PROJECT_ROOT/tools/check_iram.py"
 """
 
 [tasks."device-firmware:build"]
@@ -171,26 +161,6 @@ cargo +esp check \
   --target xtensa-esp32s3-none-elf
 """
 
-[tasks."firmware:flash-dual"]
-description = "Flash the optional dual-S3 Host firmware using HIDSHIFT_HOST_PORT"
-depends = ["firmware:build-dual"]
-run = """
-#!/usr/bin/env bash
-set -euo pipefail
-: "${HIDSHIFT_HOST_PORT:?Set HIDSHIFT_HOST_PORT to the Host S3 UART path}"
-
-export_file="$MISE_PROJECT_ROOT/.mise/esp/export-esp.sh"
-source "$export_file"
-
-espflash flash \
-  --chip esp32s3 \
-  --flash-mode dio --flash-freq 80mhz \
-  --port "$HIDSHIFT_HOST_PORT" \
-  --partition-table partitions/bridge.csv \
-  --target-app-partition ota_0 \
-  target/xtensa-esp32s3-none-elf/release/firmware
-"""
-
 [tasks."device-firmware:flash"]
 description = "Flash the native USB Device firmware via Host-managed USB-JTAG handoff"
 depends = ["device-firmware:build"]
@@ -232,12 +202,20 @@ cargo +esp check \
   -Zbuild-std=core,alloc \
   --manifest-path firmware/Cargo.toml \
   --bin firmware \
+  --target xtensa-esp32s3-none-elf
+
+cargo +esp check \
+  --locked \
+  -Zbuild-std=core,alloc \
+  --manifest-path firmware/Cargo.toml \
+  --bin firmware \
   --features hardware-e2e \
   --target xtensa-esp32s3-none-elf
 
 cargo +esp check \
   --locked \
   -Zbuild-std=core,alloc \
+  --release \
   --manifest-path e2e/probe-firmware/Cargo.toml \
   --no-default-features \
   --features esp32s3 \
@@ -245,7 +223,7 @@ cargo +esp check \
 """
 
 [tasks."firmware:flash"]
-description = "Build and flash the production ESP32-S3 firmware"
+description = "Build and flash the production Host S3 firmware"
 depends = ["firmware:build"]
 run = """
 #!/usr/bin/env bash
@@ -260,12 +238,18 @@ fi
 
 source "$export_file"
 
+args=()
+if [[ -n "${HIDSHIFT_HOST_PORT:-}" ]]; then
+  args+=(--port "$HIDSHIFT_HOST_PORT")
+fi
+
 espflash flash \
+  "${args[@]}" \
   --chip esp32s3 \
   --flash-mode dio --flash-freq 80mhz \
   --partition-table partitions/bridge.csv \
   --target-app-partition ota_0 \
-target/xtensa-esp32s3-none-elf/release/firmware
+  target/xtensa-esp32s3-none-elf/release/firmware
 """
 
 [tasks."e2e:pc"]

@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use embassy_usb_host::class::hid::ReportDescriptor as EmbassyReportDescriptor;
 use hidreport::{Field, Report, ReportDescriptor};
+use hidshift::usb_hid::frame::decode_standard_input_frame;
 use hidshift::usb_hid::output::{KeyboardLedOutputError, KeyboardLedOutputReport};
 use hidshift::usb_hid::report::HidReportDescriptor;
+use hidshift::{DeviceId, InterfaceId, KeyUsage, ModifierState};
 
 // Keep fixture coverage aligned with the fixed capacities used by production firmware.
 const EMBASSY_FIELDS_MAX: usize = 48;
@@ -69,6 +71,107 @@ struct DescriptorSummary {
 impl DescriptorSummary {
     fn has_supported_domain(&self) -> bool {
         self.keyboard || self.mouse || self.consumer
+    }
+}
+
+#[test]
+fn realforce_nkro_descriptor_decodes_f14_and_other_keys() {
+    // Captured from USB interface 1 on a REALFORCE 91 JP (0853:0151).
+    let bytes = [
+        0x05, 0x01, 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75,
+        0x01, 0x95, 0x07, 0x09, 0xcd, 0x09, 0xb7, 0x09, 0xb6, 0x09, 0xb5, 0x09, 0xe2, 0x09, 0xea,
+        0x09, 0xe9, 0x81, 0x02, 0x95, 0x01, 0x75, 0x01, 0x81, 0x01, 0xc0, 0x05, 0x01, 0x09, 0x06,
+        0xa1, 0x01, 0x85, 0x02, 0x05, 0x07, 0x95, 0x01, 0x75, 0x08, 0x81, 0x03, 0x95, 0xe8, 0x75,
+        0x01, 0x15, 0x00, 0x25, 0x01, 0x05, 0x07, 0x19, 0x00, 0x29, 0xe7, 0x81, 0x00, 0xc0, 0x05,
+        0x01, 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x06,
+        0x75, 0x01, 0x0a, 0x23, 0x02, 0x0a, 0x8a, 0x01, 0x0a, 0x92, 0x01, 0x0a, 0x83, 0x01, 0x0a,
+        0x94, 0x01, 0x0a, 0x2a, 0x02, 0x81, 0x02, 0x95, 0x02, 0x75, 0x01, 0x81, 0x01, 0xc0,
+    ];
+    let embassy = EmbassyReportDescriptor::<EMBASSY_FIELDS_MAX>::parse(&bytes);
+    let descriptor = to_core_descriptor::<EMBASSY_FIELDS_MAX, CORE_FIELDS_MAX>(&embassy);
+
+    let mut report = [0; 31];
+    report[0] = 2;
+    for usage in [0x04, 0x69, 0xe7] {
+        report[2 + usage / 8] |= 1 << (usage % 8);
+    }
+    let keyboard = decode_standard_input_frame::<CORE_FIELDS_MAX, 8>(
+        DeviceId(2),
+        InterfaceId(2),
+        &descriptor,
+        &report,
+    )
+    .unwrap()
+    .keyboard
+    .unwrap();
+    assert_eq!(keyboard.keys_down(), &[KeyUsage(0x04), KeyUsage(0x69)]);
+    assert_eq!(keyboard.modifiers, ModifierState::RIGHT_GUI);
+
+    report[2..].fill(0);
+    let keyboard = decode_standard_input_frame::<CORE_FIELDS_MAX, 8>(
+        DeviceId(2),
+        InterfaceId(2),
+        &descriptor,
+        &report,
+    )
+    .unwrap()
+    .keyboard
+    .unwrap();
+    assert!(keyboard.keys_down().is_empty());
+    assert!(keyboard.modifiers.is_empty());
+}
+
+#[test]
+fn numbered_keyboard_descriptor_decodes_bitmap_and_6kro_array() {
+    #[rustfmt::skip]
+    let bytes = [
+        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, // Keyboard application
+        0x05, 0x07,                         // Keyboard usage page
+        0x85, 0x05,                         // Report ID 5: one bit per usage 0x30..=0x37
+        0x19, 0x30, 0x29, 0x37, 0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x08, 0x81, 0x00, // Input (Data, Array)
+        0x85, 0x06,                         // Report ID 6: six 8-bit usage values
+        0x19, 0x00, 0x29, 0x65, 0x15, 0x00, 0x25, 0x65,
+        0x75, 0x08, 0x95, 0x06, 0x81, 0x00, // Input (Data, Array)
+        0xc0,
+    ];
+    let embassy = EmbassyReportDescriptor::<EMBASSY_FIELDS_MAX>::parse(&bytes);
+    let descriptor = to_core_descriptor::<EMBASSY_FIELDS_MAX, CORE_FIELDS_MAX>(&embassy);
+    assert!(
+        descriptor
+            .fields()
+            .find(|field| field.report_id == 5)
+            .unwrap()
+            .is_variable()
+    );
+    assert!(
+        !descriptor
+            .fields()
+            .find(|field| field.report_id == 6)
+            .unwrap()
+            .is_variable()
+    );
+
+    for (report, expected_keys) in [
+        (
+            &[5, 0b1000_0101][..],
+            [KeyUsage(0x30), KeyUsage(0x32), KeyUsage(0x37)],
+        ),
+        (
+            &[6, 0x04, 0x05, 0x06, 0, 0, 0][..],
+            [KeyUsage(0x04), KeyUsage(0x05), KeyUsage(0x06)],
+        ),
+    ] {
+        let keyboard = decode_standard_input_frame::<CORE_FIELDS_MAX, 8>(
+            DeviceId(2),
+            InterfaceId(2),
+            &descriptor,
+            report,
+        )
+        .unwrap()
+        .keyboard
+        .unwrap();
+        assert_eq!(keyboard.keys_down(), &expected_keys);
     }
 }
 

@@ -21,6 +21,8 @@ exclude = [
     "tools/hidshiftctl",
     "manager-ui",
     "companion/src-tauri",
+    "vendor/embassy-usb-host-0.1.0",
+    "vendor/embassy-usb-synopsys-otg-0.4.0",
     "vendor/trouble-host-0.6.0",
     "vendor/usb-device-0.3.2",
     "web",
@@ -34,31 +36,34 @@ path = "src/lib.rs"
 [[example]]
 name = "generate_mirror_fixtures"
 path = "examples/generate_mirror_fixtures.rs"
-required-features = ["dual-s3-wired"]
 
 [features]
 default = []
-# Enables the transport-independent wired-output and dual-ESP32 core. Hardware
-# integration is enabled separately by the firmware crate feature of the same
-# name, so the default single-S3 BLE firmware keeps its current resource use.
-dual-s3-wired = []
 # Test-only synthetic Mirror transport. Firmware propagates this exclusively
 # from its hardware-e2e build so production binaries contain no fixture API.
 hardware-e2e = []
-# Future destination/input/update aggregate. It is intentionally excluded from
-# production firmware until adapters persist and execute this model end to end.
-experimental-domain = []
 
 [dependencies]
+# BLE host-side private address resolution uses the Core Specification's ah function.
+aes = { version = "0.8.4", default-features = false }
 bitflags = "2.10.0"
 embedded-storage = "0.3.1"
 heapless = "0.9.2"
 
 [dev-dependencies]
+# Run the firmware's USB hub driver against mocked host pipes.
+critical-section = { version = "1.2.0", features = ["std"] }
+embassy-time = { version = "0.5.1", features = ["std", "generic-queue-8"] }
+embassy-futures = "0.1.2"
+embassy-sync = "0.7.2"
+embassy-usb = "0.6.0"
+embassy-usb-driver = "0.2.2"
 embassy-usb-host = "0.1.0"
 hidreport = { version = "0.6.0", default-features = false }
 
 [patch.crates-io]
+# Keep device addresses reserved only after successful USB enumeration.
+embassy-usb-host = { path = "vendor/embassy-usb-host-0.1.0" }
 embassy-usb-synopsys-otg = { path = "vendor/embassy-usb-synopsys-otg-0.4.0" }
 # trouble-host 0.6.0 starts the optional Link Layer connection-parameter
 # procedure before its L2CAP fallback. Some Linux centrals reject that LL

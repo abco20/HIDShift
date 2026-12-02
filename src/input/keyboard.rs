@@ -52,17 +52,60 @@ impl Modifier {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct OrderedKeys {
+    keys: [KeyUsage; PHYSICAL_KEYBOARD_KEY_CAPACITY],
+    len: u8,
+}
+
+impl OrderedKeys {
+    const fn new() -> Self {
+        Self {
+            keys: [KeyUsage(0); PHYSICAL_KEYBOARD_KEY_CAPACITY],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, key: KeyUsage) -> Result<(), InputError> {
+        let slot = self
+            .keys
+            .get_mut(self.len as usize)
+            .ok_or(InputError::KeyCapacity)?;
+        *slot = key;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn remove(&mut self, index: usize) {
+        self.keys.copy_within(index + 1..self.len as usize, index);
+        self.len -= 1;
+        self.keys[self.len as usize] = KeyUsage(0);
+    }
+
+    fn clear(&mut self) {
+        *self = Self::new();
+    }
+}
+
+impl core::ops::Deref for OrderedKeys {
+    type Target = [KeyUsage];
+
+    fn deref(&self) -> &Self::Target {
+        &self.keys[..self.len as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KeyboardFrame {
     pub modifiers: ModifierState,
-    keys_down: heapless::Vec<KeyUsage, PHYSICAL_KEYBOARD_KEY_CAPACITY>,
+    keys_down: OrderedKeys,
 }
 
 impl KeyboardFrame {
     pub const fn new(modifiers: ModifierState) -> Self {
         Self {
             modifiers,
-            keys_down: heapless::Vec::new(),
+            keys_down: OrderedKeys::new(),
         }
     }
 
@@ -70,9 +113,7 @@ impl KeyboardFrame {
         if self.keys_down.contains(&key) {
             return Ok(());
         }
-        self.keys_down
-            .push(key)
-            .map_err(|_| InputError::KeyCapacity)
+        self.keys_down.push(key)
     }
 
     pub fn keys_down(&self) -> &[KeyUsage] {
@@ -80,17 +121,17 @@ impl KeyboardFrame {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PhysicalKeyboardState {
     pub modifiers: ModifierState,
-    keys: heapless::Vec<KeyUsage, PHYSICAL_KEYBOARD_KEY_CAPACITY>,
+    keys: OrderedKeys,
 }
 
 impl PhysicalKeyboardState {
     pub const fn new() -> Self {
         Self {
             modifiers: ModifierState::empty(),
-            keys: heapless::Vec::new(),
+            keys: OrderedKeys::new(),
         }
     }
 
@@ -141,7 +182,7 @@ impl PhysicalKeyboardState {
         self.modifiers = frame.modifiers;
         self.keys.clear();
         for key in frame.keys_down().iter().copied() {
-            self.keys.push(key).map_err(|_| InputError::KeyCapacity)?;
+            self.keys.push(key)?;
         }
         Ok(())
     }
@@ -150,7 +191,7 @@ impl PhysicalKeyboardState {
         if self.contains_key(key) {
             return Ok(());
         }
-        self.keys.push(key).map_err(|_| InputError::KeyCapacity)
+        self.keys.push(key)
     }
 
     pub fn release_key(&mut self, key: KeyUsage, suppression: &mut KeyboardSuppression) {
@@ -212,17 +253,17 @@ impl Default for PhysicalKeyboardState {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KeyboardSuppression {
     modifiers: ModifierState,
-    keys: heapless::Vec<KeyUsage, PHYSICAL_KEYBOARD_KEY_CAPACITY>,
+    keys: OrderedKeys,
 }
 
 impl KeyboardSuppression {
     pub const fn new() -> Self {
         Self {
             modifiers: ModifierState::empty(),
-            keys: heapless::Vec::new(),
+            keys: OrderedKeys::new(),
         }
     }
 
@@ -230,7 +271,7 @@ impl KeyboardSuppression {
         self.modifiers = state.modifiers;
         self.keys.clear();
         for key in state.keys().iter().copied() {
-            self.keys.push(key).map_err(|_| InputError::KeyCapacity)?;
+            self.keys.push(key)?;
         }
         Ok(())
     }
@@ -260,7 +301,7 @@ impl KeyboardSuppression {
                 visible += 1;
                 continue;
             }
-            self.keys.push(key).map_err(|_| InputError::KeyCapacity)?;
+            self.keys.push(key)?;
             added += 1;
         }
         Ok(added)
@@ -310,7 +351,7 @@ impl VisibleKeyboardState {
     }
 }
 
-fn remove_key<const N: usize>(keys: &mut heapless::Vec<KeyUsage, N>, key: KeyUsage) {
+fn remove_key(keys: &mut OrderedKeys, key: KeyUsage) {
     if let Some(index) = keys.iter().position(|candidate| *candidate == key) {
         keys.remove(index);
     }
