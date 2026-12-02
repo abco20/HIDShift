@@ -6,6 +6,7 @@ on:
     paths:
       - "web/**"
       - "src/**"
+      - "manager-ui/**"
       - "tools/hidshift-client/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -14,6 +15,7 @@ on:
     paths:
       - "web/**"
       - "src/**"
+      - "manager-ui/**"
       - "tools/hidshift-client/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -37,8 +39,6 @@ jobs:
           toolchain: "1.95.0"
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: web
       - name: Install Trunk
         uses: taiki-e/install-action@v2
         with:

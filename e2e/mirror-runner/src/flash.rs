@@ -194,7 +194,7 @@ fn flash_e2e_host(
             "partitions/bridge.csv",
             "--target-app-partition",
             "ota_0",
-            "target/xtensa-esp32s3-none-elf/release/firmware",
+            "firmware/target/xtensa-esp32s3-none-elf/release/firmware",
         ])
         .current_dir(root);
     run_command(&mut flash_host, "flash Host S3")?;

@@ -72,7 +72,7 @@ def main(argv=None):
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--host-only", action="store_true", help="check only the Host ELF")
     selection.add_argument("--device-only", action="store_true", help="check only the Device ELF")
-    parser.add_argument("--host-elf", type=Path, default=ROOT / RELEASE / "firmware")
+    parser.add_argument("--host-elf", type=Path, default=ROOT / "firmware" / RELEASE / "firmware")
     parser.add_argument("--device-elf", type=Path, default=ROOT / "device-firmware" / RELEASE / "hidshift-device")
     parser.add_argument("--objdump", help="path to a Rust-demangling ELF objdump")
     args = parser.parse_args(argv)

@@ -36,7 +36,7 @@ jobs:
       matrix:
         include:
           - artifact: firmware
-            workspace: .
+            workspace: firmware
             manifest: firmware/Cargo.toml
             bin: firmware
             image: hidshift
@@ -150,7 +150,6 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: tools/hidshiftctl
           key: release-${{ matrix.target }}
       - uses: actions/download-artifact@v4
         with:
@@ -160,11 +159,11 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --yes libdbus-1-dev pkg-config
       - name: Build hidshiftctl
-        run: cargo build --locked --release --manifest-path tools/hidshiftctl/Cargo.toml --target ${{ matrix.target }}
+        run: cargo build --locked --release -p hidshiftctl --target ${{ matrix.target }}
       - name: Verify hidshiftctl version
         shell: bash
         run: |
-          executable="tools/hidshiftctl/target/${{ matrix.target }}/release/hidshiftctl"
+          executable="target/${{ matrix.target }}/release/hidshiftctl"
           if [[ "${{ runner.os }}" == "Windows" ]]; then executable="${executable}.exe"; fi
           version="${RELEASE_TAG#v}"
           "${executable}" --version | grep -F "${version%%-*}"
@@ -175,7 +174,7 @@ jobs:
           version="${RELEASE_TAG#v}"
           package="hidshiftctl-${version}-${{ matrix.target }}"
           mkdir -p "dist/${package}"
-          executable="tools/hidshiftctl/target/${{ matrix.target }}/release/hidshiftctl"
+          executable="target/${{ matrix.target }}/release/hidshiftctl"
           if [[ "${{ runner.os }}" == "Windows" ]]; then executable="${executable}.exe"; fi
           cp "${executable}" README.md LICENSE THIRD_PARTY_NOTICES.md "dist/${package}/"
           cp licenses/THIRD_PARTY_LICENSES_HIDSHIFTCTL.html "dist/${package}/THIRD_PARTY_LICENSES.html"

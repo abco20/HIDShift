@@ -199,7 +199,7 @@ pub(super) fn build_and_flash(
                 "partitions/bridge.csv",
                 "--target-app-partition",
                 "ota_0",
-                "target/xtensa-esp32s3-none-elf/release/firmware",
+                "firmware/target/xtensa-esp32s3-none-elf/release/firmware",
             ]),
         repo,
     )?;
@@ -314,7 +314,7 @@ pub(super) fn build_and_flash_linux(repo: &Path, dut: &Path) -> Result<()> {
                 "partitions/bridge.csv",
                 "--target-app-partition",
                 "ota_0",
-                "target/xtensa-esp32s3-none-elf/release/firmware",
+                "firmware/target/xtensa-esp32s3-none-elf/release/firmware",
             ]),
         repo,
     )?;

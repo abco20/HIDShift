@@ -32,7 +32,7 @@ espflash flash \
   --port "$dut_port" \
   --partition-table partitions/bridge.csv \
   --target-app-partition ota_0 \
-  target/xtensa-esp32s3-none-elf/release/firmware
+  firmware/target/xtensa-esp32s3-none-elf/release/firmware
 
 cargo run --locked --release --manifest-path e2e/runner/Cargo.toml \
   --bin serial_management_smoke -- "$dut_port"

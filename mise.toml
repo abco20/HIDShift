@@ -14,29 +14,7 @@ rust = {
 
 [tasks."host:ci"]
 description = "Run the host checks used by CI in order"
-run = [
-  "cargo test --locked --all-targets",
-  "cargo test --locked --manifest-path vendor/embassy-usb-synopsys-otg-0.4.0/Cargo.toml --features host --lib",
-  "cargo fmt --check",
-  "cargo check --locked --lib",
-  "cargo clippy --locked --all-targets -- -D warnings",
-  "cargo test --locked --manifest-path tools/hidshift-client/Cargo.toml",
-  "cargo test --locked --manifest-path manager-ui/Cargo.toml",
-  "cargo test --locked --manifest-path tools/hidshiftctl/Cargo.toml",
-  "cargo test --locked --no-default-features --manifest-path companion/src-tauri/Cargo.toml",
-  "cargo test --locked --all-targets --manifest-path e2e/runner/Cargo.toml",
-  "cargo test --locked --all-targets --manifest-path e2e/mirror-runner/Cargo.toml",
-  "cargo test --locked --manifest-path web/Cargo.toml",
-  "cargo check --locked --manifest-path web/Cargo.toml --target wasm32-unknown-unknown",
-  "cargo fmt --check --manifest-path tools/hidshift-client/Cargo.toml",
-  "cargo fmt --check --manifest-path tools/hidshiftctl/Cargo.toml",
-  "cargo fmt --check --manifest-path e2e/runner/Cargo.toml",
-  "cargo fmt --check --manifest-path e2e/mirror-runner/Cargo.toml",
-  "cargo fmt --check --manifest-path web/Cargo.toml",
-  "cargo fmt --check --manifest-path manager-ui/Cargo.toml",
-  "cargo fmt --check --manifest-path companion/src-tauri/Cargo.toml",
-  "python3 -m unittest discover -s tools/release -p 'test_*.py'",
-]
+run = "bash tools/host-ci.sh"
 
 [tasks."web:serve"]
 description = "Serve the Web UI with Trunk"
@@ -62,7 +40,7 @@ run = [
 
 [tasks."companion:check"]
 description = "Check the Tauri Companion backend"
-run = "cargo check --locked --no-default-features --manifest-path companion/src-tauri/Cargo.toml"
+run = "cargo check --locked -p hidshift-companion --no-default-features"
 
 [tasks."companion:build"]
 description = "Build the desktop packages supported by the current OS"
@@ -250,7 +228,7 @@ espflash flash \
   --flash-mode dio --flash-freq 80mhz \
   --partition-table partitions/bridge.csv \
   --target-app-partition ota_0 \
-  target/xtensa-esp32s3-none-elf/release/firmware
+  firmware/target/xtensa-esp32s3-none-elf/release/firmware
 """
 
 [tasks."e2e:pc"]

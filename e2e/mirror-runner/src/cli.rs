@@ -50,7 +50,7 @@ pub(super) struct Arguments {
     pub(super) linux_controller_address: Option<String>,
     #[arg(long, default_value_t = 2)]
     pub(super) ble_host_slot: u8,
-    #[arg(long, default_value = "tools/hidshiftctl/target/release/hidshiftctl")]
+    #[arg(long, default_value = "target/release/hidshiftctl")]
     pub(super) hidshiftctl: PathBuf,
     #[arg(long, default_value = "e2e/fixtures/mirror/composite-a.hsmi")]
     pub(super) profile_a: PathBuf,

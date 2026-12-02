@@ -10,22 +10,24 @@ repository = "https://github.com/abco20/HIDShift"
 publish = false
 
 [workspace]
-members = ["firmware"]
-default-members = ["."]
-exclude = [
-    "device-firmware",
-    "e2e/probe-firmware",
-    "e2e/runner",
+members = [
+    "companion/src-tauri",
     "e2e/mirror-runner",
+    "e2e/runner",
+    "manager-ui",
     "tools/hidshift-client",
     "tools/hidshiftctl",
-    "manager-ui",
-    "companion/src-tauri",
+    "web",
+]
+default-members = ["."]
+exclude = [
+    "firmware",
+    "device-firmware",
+    "e2e/probe-firmware",
     "vendor/embassy-usb-host-0.1.0",
     "vendor/embassy-usb-synopsys-otg-0.4.0",
     "vendor/trouble-host-0.6.0",
     "vendor/usb-device-0.3.2",
-    "web",
 ]
 resolver = "3"
 
@@ -64,20 +66,3 @@ hidreport = { version = "0.6.0", default-features = false }
 [patch.crates-io]
 # Keep device addresses reserved only after successful USB enumeration.
 embassy-usb-host = { path = "vendor/embassy-usb-host-0.1.0" }
-embassy-usb-synopsys-otg = { path = "vendor/embassy-usb-synopsys-otg-0.4.0" }
-# trouble-host 0.6.0 starts the optional Link Layer connection-parameter
-# procedure before its L2CAP fallback. Some Linux centrals reject that LL
-# procedure asynchronously, after the API has already returned success, so the
-# fallback is never reached. The local patch exposes an explicit peripheral
-# L2CAP request used by the low-latency HID connection policy.
-trouble-host = { path = "vendor/trouble-host-0.6.0" }
-
-[profile.dev]
-debug = true
-opt-level = "z"
-
-[profile.release]
-codegen-units = 1
-debug = 2
-lto = "fat"
-opt-level = "s"
