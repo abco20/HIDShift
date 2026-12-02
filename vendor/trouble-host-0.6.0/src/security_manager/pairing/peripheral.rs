@@ -497,6 +497,7 @@ impl Pairing {
 
         if let Some(ref mut bond) = &mut pairing_data.bond_information {
             bond.identity.bd_addr = addr;
+            bond.identity_address_kind = kind;
         }
 
         trace!(
@@ -1019,6 +1020,7 @@ mod tests {
                 let bond_info = bond.as_ref().unwrap();
                 assert!(bond_info.identity.irk.is_some());
                 assert_eq!(bond_info.identity.irk.unwrap().0, u128::from_le_bytes(irk_data));
+                assert_eq!(bond_info.identity_address_kind, AddrKind::PUBLIC);
             }
             _ => panic!("Unexpected connection event"),
         }

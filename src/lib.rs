@@ -60,8 +60,8 @@ pub use ble::connection::{
     BleConnectionEntry, BleConnectionParameters, BleConnectionSlot, BleConnectionSlotError,
     BleConnectionSlots, BleConnectionTiming, BleConnectionTimingGate, BleInputGate,
     BleNotifyFailureAction, BleNotifyHealth, BlePairingBackoff, BlePairingBackoffEntry,
-    BlePeerIdentity, connection_timing_update_required, low_latency_ble_connection_timing,
-    resolve_host_id as resolve_ble_host_id, restrict_advertising_to_bonded_peers,
+    BlePeerIdentity, bonded_peers_fit_accept_list, connection_timing_update_required,
+    low_latency_ble_connection_timing, resolve_host_id as resolve_ble_host_id,
 };
 pub use ble::notify::{
     BleNotificationDispatchError, BleNotificationSink, BleTypedNotification,

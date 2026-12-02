@@ -17,6 +17,7 @@ use hidshift::reports::{
     V1_COMBINED_REPORT_MAP,
 };
 use hidshift::runtime::message::ControlMessage;
+use hidshift::storage::StoredHostProfile;
 use static_cell::StaticCell;
 use trouble_host::att::{AttClient, AttReq, AttRsp};
 use trouble_host::prelude::*;
@@ -134,6 +135,41 @@ pub(super) enum ConnectionProgress {
 // One GATT event can publish a write plus an encryption update, or a
 // disconnect plus its diagnostic. The connection loop drains these in order.
 pub(super) type GattPublications = heapless::Deque<ControlMessage, 2>;
+
+pub(super) fn restore_hid_subscriptions(
+    server: &Server<'_>,
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    host: Option<&StoredHostProfile>,
+) {
+    let Some(mut table) = server.get_cccd_table(conn.raw()) else {
+        log::warn!("firmware: missing CCCD table for admitted BLE peer");
+        return;
+    };
+    let handles = ble_hid_attribute_handles(server);
+    for (handle, enabled) in [
+        (
+            handles.keyboard_input_cccd,
+            host.is_some_and(|host| host.keyboard_cccd_enabled),
+        ),
+        (
+            handles.mouse_input_cccd,
+            host.is_some_and(|host| host.mouse_cccd_enabled),
+        ),
+        (
+            handles.consumer_input_cccd,
+            host.is_some_and(|host| host.consumer_cccd_enabled),
+        ),
+        (
+            handles.keyboard_output_cccd,
+            host.is_some_and(|host| host.keyboard_output_cccd_enabled),
+        ),
+    ] {
+        if let Some(handle) = handle {
+            table.set_notify(handle, enabled);
+        }
+    }
+    server.set_cccd_table(conn.raw(), table);
+}
 
 pub(super) async fn process_gatt_event<P>(
     event: GattConnectionEvent<'_, '_, P>,
@@ -278,6 +314,13 @@ where
                 ConnectionProgress::Stay
             }
         }
+        GattConnectionEvent::BondedEncryptionEstablished => {
+            if report_encryption_if_ready(slot, conn, publications, host_id, encryption_reported) {
+                ConnectionProgress::SecurityEstablished { bond_ready: false }
+            } else {
+                ConnectionProgress::Stay
+            }
+        }
         GattConnectionEvent::PairingComplete {
             security_level,
             bond,
@@ -298,9 +341,7 @@ where
                 host_id,
                 security_level.encrypted(),
                 bonded,
-                bond.map(|bond| {
-                    crate::platform::ble_bonds::from_trouble(bond, conn.raw().peer_addr_kind())
-                }),
+                bond.map(crate::platform::ble_bonds::from_trouble),
             ));
             log::info!(
                 "firmware: ble slot {} pairing complete level={:?} bonded={}",

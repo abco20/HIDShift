@@ -15,26 +15,20 @@ where
         let Some(bond) = host.bond else {
             continue;
         };
-        match to_trouble(bond) {
-            Some(bond_information) => {
-                log::debug!(
-                    "firmware: restoring bond host={} identity={:?} bonded={} level={:?}",
-                    host.host_id.0,
-                    bond_information.identity,
-                    bond_information.is_bonded,
-                    bond_information.security_level
-                );
-                if let Err(err) = stack.add_bond_information(bond_information) {
-                    log::error!(
-                        "firmware: failed to restore bond for host={} err={:?}",
-                        host.host_id.0,
-                        err
-                    );
-                } else {
-                    restored += 1;
-                }
-            }
-            None => log::warn!("firmware: invalid stored bond for host={}", host.host_id.0),
+        log::debug!(
+            "firmware: restoring bond host={} has_irk={} level={:?}",
+            host.host_id.0,
+            bond.peer_irk.is_some(),
+            bond.security_level
+        );
+        if let Err(err) = stack.add_bond_information(to_trouble(bond)) {
+            log::error!(
+                "firmware: failed to restore bond for host={} err={:?}",
+                host.host_id.0,
+                err
+            );
+        } else {
+            restored += 1;
         }
     }
     log::info!(
@@ -44,10 +38,10 @@ where
     );
 }
 
-pub(super) fn from_trouble(bond: BondInformation, address_kind: AddrKind) -> StoredBond {
+pub(super) fn from_trouble(bond: BondInformation) -> StoredBond {
     StoredBond {
         peer_address: bond.identity.bd_addr.into_inner(),
-        peer_address_kind: if address_kind == AddrKind::RANDOM {
+        peer_address_kind: if bond.identity_address_kind == AddrKind::RANDOM {
             StoredAddressKind::Random
         } else {
             StoredAddressKind::Public
@@ -63,13 +57,17 @@ pub(super) fn from_trouble(bond: BondInformation, address_kind: AddrKind) -> Sto
     }
 }
 
-pub(super) fn to_trouble(bond: StoredBond) -> Option<BondInformation> {
+fn to_trouble(bond: StoredBond) -> BondInformation {
     let identity = Identity {
         bd_addr: BdAddr::new(bond.peer_address),
         irk: bond.peer_irk.map(IdentityResolvingKey::from_le_bytes),
     };
-    Some(BondInformation::new(
+    BondInformation::new(
         identity,
+        match bond.peer_address_kind {
+            StoredAddressKind::Public => AddrKind::PUBLIC,
+            StoredAddressKind::Random => AddrKind::RANDOM,
+        },
         LongTermKey::from_le_bytes(bond.ltk),
         match bond.security_level {
             StoredSecurityLevel::NoEncryption => SecurityLevel::NoEncryption,
@@ -77,5 +75,5 @@ pub(super) fn to_trouble(bond: StoredBond) -> Option<BondInformation> {
             StoredSecurityLevel::EncryptedAuthenticated => SecurityLevel::EncryptedAuthenticated,
         },
         bond.is_bonded,
-    ))
+    )
 }

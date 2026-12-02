@@ -89,6 +89,9 @@ pub enum GattConnectionEvent<'stack, 'server, P: PacketPool> {
     /// Input the pass key
     PassKeyInput,
     #[cfg(feature = "security")]
+    /// The link was encrypted using an existing bond.
+    BondedEncryptionEstablished,
+    #[cfg(feature = "security")]
     /// Pairing completed
     PairingComplete {
         /// Security level of this pairing
@@ -179,6 +182,9 @@ impl<'stack, 'server, P: PacketPool> GattConnection<'stack, 'server, P> {
 
                 #[cfg(feature = "security")]
                 ConnectionEvent::PassKeyInput => GattConnectionEvent::PassKeyInput,
+
+                #[cfg(feature = "security")]
+                ConnectionEvent::BondedEncryptionEstablished => GattConnectionEvent::BondedEncryptionEstablished,
 
                 #[cfg(feature = "security")]
                 ConnectionEvent::PairingComplete { security_level, bond } => {

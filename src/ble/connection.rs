@@ -1,5 +1,8 @@
+use aes::Aes128;
+use aes::cipher::{Block, BlockEncrypt, KeyInit};
+
 use crate::ids::HostId;
-use crate::storage::{StorageState, StoredBond};
+use crate::storage::{StorageState, StoredAddressKind, StoredBond, StoredHostProfile};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BleInputGate<const HOSTS: usize> {
@@ -89,13 +92,19 @@ impl Default for BleNotifyHealth {
     }
 }
 
-/// Restrict connectable advertising once at least one peer is bonded, except
-/// while the user has explicitly opened a pairing window for another peer.
+/// An address-only controller accept list can cover every bond only when
+/// there is at least one bond and none of the peers can reconnect with an RPA.
+pub fn bonded_peers_fit_accept_list(bonds: impl IntoIterator<Item = StoredBond>) -> bool {
+    let mut bonds = bonds.into_iter().peekable();
+    bonds.peek().is_some() && bonds.all(|bond| bond.peer_irk.is_none())
+}
+
 pub const fn restrict_advertising_to_bonded_peers(
+    accept_list_ready: bool,
     bonded_peer_count: usize,
     pairing_open: bool,
 ) -> bool {
-    bonded_peer_count != 0 && !pairing_open
+    accept_list_ready && bonded_peer_count != 0 && !pairing_open
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -193,6 +202,7 @@ pub enum BleConnectionSlotError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlePeerIdentity {
     pub peer_address: [u8; 6],
+    pub peer_address_kind: StoredAddressKind,
     pub peer_irk: Option<[u8; 16]>,
 }
 
@@ -200,7 +210,12 @@ impl BlePeerIdentity {
     pub fn matches_bond(self, bond: StoredBond) -> bool {
         match (self.peer_irk, bond.peer_irk) {
             (Some(peer_irk), Some(bond_irk)) if peer_irk == bond_irk => true,
-            _ => self.peer_address == bond.peer_address,
+            _ => {
+                self.peer_address == bond.peer_address
+                    || bond
+                        .peer_irk
+                        .is_some_and(|irk| self.matches_private_address(irk))
+            }
         }
     }
 
@@ -209,6 +224,23 @@ impl BlePeerIdentity {
             (Some(irk), Some(other_irk)) if irk == other_irk => true,
             _ => self.peer_address == other.peer_address,
         }
+    }
+
+    fn matches_private_address(self, mut irk: [u8; 16]) -> bool {
+        let [hash0, hash1, hash2, rand0, rand1, rand2] = self.peer_address;
+        if self.peer_address_kind != StoredAddressKind::Random
+            || rand2 & 0xc0 != 0x40
+            || irk == [0; 16]
+        {
+            return false;
+        }
+        // SMP keys and HCI addresses arrive least-significant octet first.
+        // Bluetooth ah encrypts the padded prand and takes the low 24 bits.
+        irk.reverse();
+        let mut block = Block::<Aes128>::default();
+        block[13..].copy_from_slice(&[rand2, rand1, rand0]);
+        Aes128::new(&irk.into()).encrypt_block(&mut block);
+        block[13..] == [hash2, hash1, hash0]
     }
 }
 
@@ -283,7 +315,7 @@ impl<const CAPACITY: usize> BlePairingBackoff<CAPACITY> {
     pub fn blocked_remaining_ms(&self, peer: BlePeerIdentity, now_ms: u64) -> Option<u64> {
         self.entries.iter().flatten().find_map(|entry| {
             (entry.peer.matches_peer(peer) && entry.blocked_until_ms > now_ms)
-                .then_some(entry.blocked_until_ms - now_ms)
+                .then(|| entry.blocked_until_ms - now_ms)
         })
     }
 
@@ -543,20 +575,19 @@ pub fn resolve_host_id(
     peer_identity: BlePeerIdentity,
     pairing_host: Option<HostId>,
 ) -> Option<HostId> {
-    if let Some(storage) = storage {
-        for host in storage.hosts().iter().copied() {
-            if let Some(bond) = host.bond
-                && peer_identity.matches_bond(bond)
-            {
-                return Some(host.host_id);
-            }
-        }
-    }
+    resolve_bonded_host(storage, peer_identity)
+        .map(|host| host.host_id)
+        .or(pairing_host)
+}
 
-    if pairing_host.is_some() {
-        return pairing_host;
-    }
-    None
+pub fn resolve_bonded_host(
+    storage: Option<&StorageState>,
+    peer: BlePeerIdentity,
+) -> Option<&StoredHostProfile> {
+    storage?
+        .hosts()
+        .iter()
+        .find(|host| host.bond.is_some_and(|bond| peer.matches_bond(bond)))
 }
 
 #[cfg(test)]
@@ -564,10 +595,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bonded_advertising_is_filtered_except_during_explicit_pairing() {
-        assert!(!restrict_advertising_to_bonded_peers(0, false));
-        assert!(restrict_advertising_to_bonded_peers(1, false));
-        assert!(!restrict_advertising_to_bonded_peers(1, true));
+    fn address_only_filter_requires_a_bond_and_must_cover_every_peer() {
+        let public = stored_host(1, address_peer(1)).bond.unwrap();
+        let private = stored_host(2, peer(2)).bond.unwrap();
+        assert!(!bonded_peers_fit_accept_list([]));
+        assert!(bonded_peers_fit_accept_list([public]));
+        assert!(!bonded_peers_fit_accept_list([private]));
+        let mixed_list_eligible = bonded_peers_fit_accept_list([public, private]);
+        assert!(!restrict_advertising_to_bonded_peers(
+            mixed_list_eligible,
+            2,
+            false
+        ));
+        assert!(restrict_advertising_to_bonded_peers(true, 1, false));
+        assert!(!restrict_advertising_to_bonded_peers(true, 1, true));
+        assert!(!restrict_advertising_to_bonded_peers(true, 0, false));
     }
 
     #[test]
@@ -631,6 +673,7 @@ mod tests {
     fn peer(index: u8) -> BlePeerIdentity {
         BlePeerIdentity {
             peer_address: [index, 2, 3, 4, 5, 6],
+            peer_address_kind: StoredAddressKind::Public,
             peer_irk: Some([index; 16]),
         }
     }
@@ -638,6 +681,7 @@ mod tests {
     fn address_peer(index: u8) -> BlePeerIdentity {
         BlePeerIdentity {
             peer_address: [index, 2, 3, 4, 5, 6],
+            peer_address_kind: StoredAddressKind::Public,
             peer_irk: None,
         }
     }
@@ -653,7 +697,7 @@ mod tests {
             name: FixedName::empty(),
             bond: Some(StoredBond {
                 peer_address: identity.peer_address,
-                peer_address_kind: crate::storage::StoredAddressKind::Public,
+                peer_address_kind: identity.peer_address_kind,
                 peer_irk: identity.peer_irk,
                 ltk: [host_id; 16],
                 is_bonded: true,
@@ -779,6 +823,49 @@ mod tests {
     }
 
     #[test]
+    fn rotating_private_addresses_reconnect_to_the_same_stored_host() {
+        // Bluetooth Core sample IRK and RPA, followed by a second RPA for the same IRK.
+        let identity = BlePeerIdentity {
+            peer_address: [1, 2, 3, 4, 5, 6],
+            peer_address_kind: StoredAddressKind::Public,
+            peer_irk: Some(0xec0234a357c8ad05341010a60a397d9bu128.to_le_bytes()),
+        };
+        let mut storage = StorageState::new(3);
+        storage.push_host(stored_host(1, peer(1))).unwrap();
+        storage.push_host(stored_host(3, identity)).unwrap();
+        let mut revocations = BleBondRevocations::<4>::new();
+        revocations.revoke(HostId(3), storage.hosts()[1].bond);
+
+        for peer_address in [
+            [0xaa, 0xfb, 0x0d, 0x94, 0x81, 0x70],
+            [0x4a, 0xfd, 0x98, 0x10, 0x32, 0x41],
+        ] {
+            let peer = BlePeerIdentity {
+                peer_address,
+                peer_address_kind: StoredAddressKind::Random,
+                peer_irk: None,
+            };
+            assert_eq!(resolve_host_id(Some(&storage), peer, None), Some(HostId(3)));
+            assert_eq!(
+                resolve_host_id(Some(&storage), peer, Some(HostId(2))),
+                Some(HostId(3))
+            );
+            assert!(revocations.blocks(peer));
+
+            let mut unknown = peer;
+            unknown.peer_address[0] ^= 1;
+            assert_eq!(resolve_host_id(Some(&storage), unknown, None), None);
+            assert!(!revocations.blocks(unknown));
+
+            let public = BlePeerIdentity {
+                peer_address_kind: StoredAddressKind::Public,
+                ..peer
+            };
+            assert_eq!(resolve_host_id(Some(&storage), public, None), None);
+        }
+    }
+
+    #[test]
     fn pairing_host_is_used_for_unknown_peer() {
         let mut storage = StorageState::new(1);
         storage.push_host(stored_host(1, peer(1))).unwrap();
@@ -831,6 +918,7 @@ mod tests {
         revocations.revoke(HostId(2), Some(bond));
         let rotated = BlePeerIdentity {
             peer_address: [9, 8, 7, 6, 5, 4],
+            peer_address_kind: StoredAddressKind::Random,
             peer_irk: identity.peer_irk,
         };
 
@@ -1009,6 +1097,7 @@ mod tests {
         backoff.record_failure(peer, 100);
         assert_eq!(backoff.blocked_remaining_ms(peer, 2_099), Some(1));
         assert_eq!(backoff.blocked_remaining_ms(peer, 2_100), None);
+        assert_eq!(backoff.blocked_remaining_ms(peer, 2_101), None);
 
         backoff.clear_peer(peer);
         assert_eq!(backoff.blocked_remaining_ms(peer, 2_100), None);

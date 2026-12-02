@@ -207,6 +207,9 @@ pub enum ConnectionEvent {
     /// Request to make the user input the pass key
     PassKeyInput,
     #[cfg(feature = "security")]
+    /// The link was encrypted using an existing bond.
+    BondedEncryptionEstablished,
+    #[cfg(feature = "security")]
     /// Pairing completed
     PairingComplete {
         /// Security level of this pairing

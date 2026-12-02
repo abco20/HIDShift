@@ -1,8 +1,10 @@
 use super::advertising::{
     BleConnectionAdmission, admit_ble_connection, advertise_ble, advertise_if_slot_available,
-    configure_ble_accept_list, is_pairing_candidate, reject_ble_connection,
+    configure_ble_accept_list, reject_ble_connection,
 };
-use super::gatt::{ConnectionProgress, GattPublications, Server, process_gatt_event};
+use super::gatt::{
+    ConnectionProgress, GattPublications, Server, process_gatt_event, restore_hid_subscriptions,
+};
 use super::notify::try_receive_ble_command;
 use super::notify::{
     dispatch_ble_command_to_connected_slot, log_ble_command_without_connection, receive_ble_command,
@@ -21,6 +23,7 @@ use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::{Receiver, TrySendError};
 use embassy_time::{Duration, Instant, with_timeout};
+use hidshift::ble::connection::restrict_advertising_to_bonded_peers;
 use hidshift::ble::runtime::{BleManagementReadback, connected_message, disconnected_message};
 use hidshift::ids::HostId;
 use hidshift::runtime::message::ControlMessage;
@@ -28,7 +31,7 @@ use hidshift::runtime::{
     BleTaskCommand, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY, RUNTIME_HOSTS_MAX,
     RuntimeDiagnosticsEvent,
 };
-use hidshift::storage::{FixedName, StorageState};
+use hidshift::storage::{FixedName, StorageState, StoredHostProfile};
 use hidshift::{
     BleBondRevocations, BleConnectionSlots, BleConnectionTimingGate, BleInputGate, BleNotifyHealth,
     BlePairingBackoff, BlePeerIdentity,
@@ -38,6 +41,7 @@ use trouble_host::prelude::*;
 pub(super) struct BleControlState<'backoff> {
     pairing_allowed: [bool; RUNTIME_HOSTS_MAX],
     restored_bond: [bool; RUNTIME_HOSTS_MAX],
+    accept_list_ready: bool,
     revoked_bonds: BleBondRevocations<RUNTIME_HOSTS_MAX>,
     input_gate: BleInputGate<RUNTIME_HOSTS_MAX>,
     pairing_backoff: &'backoff mut BlePairingBackoff<RUNTIME_HOSTS_MAX>,
@@ -48,10 +52,12 @@ impl<'backoff> BleControlState<'backoff> {
         restored_state: Option<&StorageState>,
         pairable_host: Option<HostId>,
         pairing_backoff: &'backoff mut BlePairingBackoff<RUNTIME_HOSTS_MAX>,
+        accept_list_ready: bool,
     ) -> Self {
         let mut state = Self {
             pairing_allowed: [false; RUNTIME_HOSTS_MAX],
             restored_bond: [false; RUNTIME_HOSTS_MAX],
+            accept_list_ready,
             revoked_bonds: BleBondRevocations::new(),
             input_gate: BleInputGate::new(),
             pairing_backoff,
@@ -142,13 +148,6 @@ impl<'backoff> BleControlState<'backoff> {
         self.input_gate.should_drop_input(host_id)
     }
 
-    pub(super) fn restored_bond(&self, host_id: HostId) -> bool {
-        host_id_index(host_id)
-            .and_then(|index| self.restored_bond.get(index))
-            .copied()
-            .unwrap_or(false)
-    }
-
     pub(super) fn pairing_host(&self) -> Option<HostId> {
         self.pairing_allowed
             .iter()
@@ -161,14 +160,12 @@ impl<'backoff> BleControlState<'backoff> {
     }
 
     pub(super) fn restrict_advertising_to_bonds(&self) -> bool {
-        if telemetry::ENABLED {
-            true
-        } else {
-            hidshift::restrict_advertising_to_bonded_peers(
+        telemetry::ENABLED
+            || restrict_advertising_to_bonded_peers(
+                self.accept_list_ready,
                 self.bonded_peer_count(),
                 self.pairing_host().is_some(),
             )
-        }
     }
 
     fn set_pairing_allowed(&mut self, host_id: HostId, allowed: bool) {
@@ -211,8 +208,13 @@ pub(super) async fn accept_ble_connections<'values, 'server, C>(
         + ControllerCmdSync<LeClearFilterAcceptList>
         + ControllerCmdSync<LeAddDeviceToFilterAcceptList>,
 {
-    let mut control = BleControlState::new(restored_state, pairable_host, pairing_backoff);
-    configure_ble_accept_list(stack, restored_state).await;
+    let accept_list_ready = configure_ble_accept_list(stack, restored_state).await;
+    let mut control = BleControlState::new(
+        restored_state,
+        pairable_host,
+        pairing_backoff,
+        accept_list_ready,
+    );
     // A completed synchronous HCI command proves that the controller runner
     // has finished Reset/event-mask setup and RF initialization. Starting the
     // second core any earlier can expose a pending level-6 radio interrupt to
@@ -233,8 +235,12 @@ pub(super) async fn accept_ble_connections<'values, 'server, C>(
                     &control,
                     Instant::now().as_millis(),
                 );
-                let (host_id, peer) = match admission {
-                    BleConnectionAdmission::Accept { host_id, peer } => (host_id, peer),
+                let (host_id, peer, restored_host) = match admission {
+                    BleConnectionAdmission::Accept {
+                        host_id,
+                        peer,
+                        restored_host,
+                    } => (host_id, peer, restored_host),
                     BleConnectionAdmission::RejectUnknown => {
                         log::warn!(
                             "firmware: rejecting unknown BLE peer peer_address={:02X?}",
@@ -253,16 +259,9 @@ pub(super) async fn accept_ble_connections<'values, 'server, C>(
                         continue;
                     }
                 };
-                let pairing_candidate = is_pairing_candidate(restored_state, &control, peer);
-                configure_ble_connection(
-                    0,
-                    host_id,
-                    &conn,
-                    sender,
-                    control.pairing_allowed(host_id) && pairing_candidate,
-                    control.restored_bond(host_id),
-                )
-                .await;
+                let pairing_candidate = restored_host.is_none();
+                configure_ble_connection(0, host_id, &conn, server, sender, peer, restored_host)
+                    .await;
                 manage_ble_connections(
                     stack,
                     peripheral,
@@ -381,8 +380,12 @@ async fn manage_ble_connections<'values, 'server, C>(
                         control,
                         Instant::now().as_millis(),
                     );
-                    let (host_id, peer_identity) = match admission {
-                        BleConnectionAdmission::Accept { host_id, peer } => (host_id, peer),
+                    let (host_id, peer_identity, restored_host) = match admission {
+                        BleConnectionAdmission::Accept {
+                            host_id,
+                            peer,
+                            restored_host,
+                        } => (host_id, peer, restored_host),
                         BleConnectionAdmission::RejectUnknown => {
                             log::warn!(
                                 "firmware: rejecting unknown BLE peer peer_address={:02X?}",
@@ -401,17 +404,17 @@ async fn manage_ble_connections<'values, 'server, C>(
                             continue 'connections;
                         }
                     };
-                    let pairing_candidate =
-                        is_pairing_candidate(restored_state, control, peer_identity);
+                    let pairing_candidate = restored_host.is_none();
                     match slots.connect_first_free(host_id, peer_identity) {
                         Ok(assigned_slot) => {
                             configure_ble_connection(
                                 assigned_slot.index(),
                                 host_id,
                                 &conn,
+                                server,
                                 sender,
-                                control.pairing_allowed(host_id) && pairing_candidate,
-                                control.restored_bond(host_id),
+                                peer_identity,
+                                restored_host,
                             )
                             .await;
                             assign_connection_to_slot(
@@ -689,28 +692,30 @@ pub(super) async fn disconnect_connection_slot(
     }
 }
 
-async fn configure_ble_connection<P>(
+async fn configure_ble_connection(
     slot: usize,
     host_id: HostId,
-    conn: &GattConnection<'_, '_, P>,
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    server: &Server<'_>,
     sender: crate::runtime_task::ControlSender,
-    pairing_allowed: bool,
-    restored_bond: bool,
-) where
-    P: PacketPool,
-{
+    peer: BlePeerIdentity,
+    restored_host: Option<&StoredHostProfile>,
+) {
+    let restored_bond = restored_host.is_some();
+    let pairing_allowed = !restored_bond;
     // trouble-host snapshots the bondable flag when pairing starts. A central
     // may initiate pairing immediately after connecting, so this must happen
     // before connection-parameter negotiation or any other await point.
     if let Err(err) = conn.raw().set_bondable(pairing_allowed) {
         log::warn!("firmware: ble set_bondable failed: {:?}", err);
     }
+    restore_hid_subscriptions(server, conn, restored_host);
     telemetry::ble_connected(|| conn.raw().params());
     // Do not initiate a PHY LLCP from the ESP32-S3 peripheral. The controller
     // asserts when it overlaps encryption or a central-initiated PHY update.
     // Central-initiated PHY changes remain supported and are recorded below.
     sender.send(connected_message(host_id)).await;
-    if let Some(name) = fallback_ble_peer_name(conn) {
+    if let Some(name) = fallback_ble_peer_name(peer.peer_address) {
         sender
             .send(ControlMessage::HostNameDiscovered { host_id, name })
             .await;
@@ -815,11 +820,7 @@ async fn request_low_latency_ble_connection_parameters<C, P>(
     }
 }
 
-fn fallback_ble_peer_name<P>(conn: &GattConnection<'_, '_, P>) -> Option<FixedName>
-where
-    P: PacketPool,
-{
-    let address = conn.raw().peer_identity().bd_addr.into_inner();
+fn fallback_ble_peer_name(address: [u8; 6]) -> Option<FixedName> {
     let mut name = heapless::String::<16>::new();
     write!(
         name,

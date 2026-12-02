@@ -1484,6 +1484,7 @@ dependencies = [
 name = "hidshift"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "bitflags 2.13.0",
  "embassy-usb-host",
  "embedded-storage",

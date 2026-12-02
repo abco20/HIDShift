@@ -5,26 +5,33 @@ use crate::telemetry;
 use bt_hci::cmd::le::{LeAddDeviceToFilterAcceptList, LeClearFilterAcceptList};
 use bt_hci::controller::ControllerCmdSync;
 use core::future::pending;
+use hidshift::ble::connection::resolve_bonded_host;
 use hidshift::ids::HostId;
-use hidshift::storage::{StorageState, StoredAddressKind};
-use hidshift::{BlePeerIdentity, resolve_ble_host_id};
+use hidshift::storage::{StorageState, StoredAddressKind, StoredHostProfile};
+use hidshift::{BlePeerIdentity, bonded_peers_fit_accept_list};
 use trouble_host::prelude::*;
 
-pub(super) fn connection_peer_identity<P>(conn: &GattConnection<'_, '_, P>) -> BlePeerIdentity
+fn connection_peer_identity<P>(conn: &GattConnection<'_, '_, P>) -> BlePeerIdentity
 where
     P: PacketPool,
 {
     let identity = conn.raw().peer_identity();
     BlePeerIdentity {
         peer_address: identity.bd_addr.into_inner(),
+        peer_address_kind: if conn.raw().peer_addr_kind() == AddrKind::RANDOM {
+            StoredAddressKind::Random
+        } else {
+            StoredAddressKind::Public
+        },
         peer_irk: identity.irk.map(|irk| irk.to_le_bytes()),
     }
 }
 
-pub(super) enum BleConnectionAdmission {
+pub(super) enum BleConnectionAdmission<'storage> {
     Accept {
         host_id: HostId,
         peer: BlePeerIdentity,
+        restored_host: Option<&'storage StoredHostProfile>,
     },
     RejectUnknown,
     RejectBackoff {
@@ -32,12 +39,12 @@ pub(super) enum BleConnectionAdmission {
     },
 }
 
-pub(super) fn admit_ble_connection<P>(
+pub(super) fn admit_ble_connection<'storage, P>(
     conn: &GattConnection<'_, '_, P>,
-    restored_state: Option<&StorageState>,
+    restored_state: Option<&'storage StorageState>,
     control: &BleControlState<'_>,
     now_ms: u64,
-) -> BleConnectionAdmission
+) -> BleConnectionAdmission<'storage>
 where
     P: PacketPool,
 {
@@ -49,47 +56,44 @@ where
     }
 
     // A live trouble-host runner owns its security-manager `RefCell`. Removing
-    // a bond from that table concurrently can panic, so a revoked peer is
-    // treated as unknown until the next storage quiesce rebuilds the stack.
-    let peer_is_revoked = control.peer_is_revoked(peer);
-    let peer_matches_stored_bond =
-        !peer_is_revoked && resolve_ble_host_id(restored_state, peer, None).is_some();
+    // a bond from that table concurrently can panic. Wait for the updated
+    // storage snapshot to rebuild the stack before admitting a revoked peer.
+    if control.peer_is_revoked(peer) {
+        return BleConnectionAdmission::RejectUnknown;
+    }
+    let restored_host = resolve_bonded_host(restored_state, peer);
     if control.pairing_host().is_some()
-        && !peer_matches_stored_bond
+        && restored_host.is_none()
         && let Some(remaining_ms) = control.pairing_backoff_remaining_ms(peer, now_ms)
     {
         return BleConnectionAdmission::RejectBackoff { remaining_ms };
     }
 
-    let resolved_host = if peer_is_revoked {
-        control.pairing_host()
-    } else {
-        resolve_ble_host_id(restored_state, peer, control.pairing_host())
-    };
+    let resolved_host = restored_host
+        .map(|host| host.host_id)
+        .or(control.pairing_host());
     let Some(host_id) = resolved_host else {
         return BleConnectionAdmission::RejectUnknown;
     };
-    // An existing bond remains admissible while a pairing window is open,
-    // but it must not be made bondable or treated as a new pairing candidate.
-    let is_pairing = control.pairing_allowed(host_id);
     let reconnect_enabled = restored_state
         .map(|state| state.global_settings.auto_reconnect)
         .unwrap_or(true);
-    if is_pairing || reconnect_enabled {
-        BleConnectionAdmission::Accept { host_id, peer }
+    if control.pairing_allowed(host_id) || reconnect_enabled {
+        let peer = restored_host
+            .and_then(|host| host.bond)
+            .map_or(peer, |bond| BlePeerIdentity {
+                peer_address: bond.peer_address,
+                peer_address_kind: bond.peer_address_kind,
+                peer_irk: bond.peer_irk,
+            });
+        BleConnectionAdmission::Accept {
+            host_id,
+            peer,
+            restored_host,
+        }
     } else {
         BleConnectionAdmission::RejectUnknown
     }
-}
-
-pub(super) fn is_pairing_candidate(
-    restored_state: Option<&StorageState>,
-    control: &BleControlState<'_>,
-    peer: BlePeerIdentity,
-) -> bool {
-    control.pairing_host().is_some()
-        && (control.peer_is_revoked(peer)
-            || resolve_ble_host_id(restored_state, peer, None).is_none())
 }
 
 pub(super) fn reject_ble_connection<P>(conn: &GattConnection<'_, '_, P>)
@@ -103,7 +107,8 @@ where
 pub(super) async fn configure_ble_accept_list<C, P>(
     stack: &Stack<'_, C, P>,
     restored_state: Option<&StorageState>,
-) where
+) -> bool
+where
     C: Controller
         + ControllerCmdSync<LeClearFilterAcceptList>
         + ControllerCmdSync<LeAddDeviceToFilterAcceptList>,
@@ -111,38 +116,41 @@ pub(super) async fn configure_ble_accept_list<C, P>(
 {
     if let Err(error) = stack.command(LeClearFilterAcceptList::new()).await {
         log::error!("firmware: accept-list clear failed: {:?}", error);
-        return;
+        return false;
     }
 
-    if !telemetry::ENABLED
-        && let Some(storage) = restored_state
-    {
-        let mut added = 0usize;
-        for host in storage.hosts() {
-            let Some(bond) = host.bond else {
-                continue;
-            };
-            let address_kind = match bond.peer_address_kind {
-                StoredAddressKind::Public => AddrKind::PUBLIC,
-                StoredAddressKind::Random => AddrKind::RANDOM,
-            };
-            match stack
-                .command(LeAddDeviceToFilterAcceptList::new(
-                    address_kind,
-                    BdAddr::new(bond.peer_address),
-                ))
-                .await
-            {
-                Ok(()) => added += 1,
-                Err(error) => log::error!(
-                    "firmware: accept-list add failed host={} err={:?}",
-                    host.host_id.0,
-                    error
-                ),
-            }
-        }
-        log::info!("firmware: programmed {} bonded accept-list peer(s)", added);
+    let Some(storage) = restored_state.filter(|_| !telemetry::ENABLED) else {
+        return false;
+    };
+    if !bonded_peers_fit_accept_list(storage.hosts().iter().filter_map(|host| host.bond)) {
+        return false;
     }
+
+    for host in storage.hosts() {
+        let Some(bond) = host.bond else {
+            continue;
+        };
+        let address_kind = match bond.peer_address_kind {
+            StoredAddressKind::Public => AddrKind::PUBLIC,
+            StoredAddressKind::Random => AddrKind::RANDOM,
+        };
+        if let Err(error) = stack
+            .command(LeAddDeviceToFilterAcceptList::new(
+                address_kind,
+                BdAddr::new(bond.peer_address),
+            ))
+            .await
+        {
+            log::error!(
+                "firmware: accept-list add failed host={} err={:?}",
+                host.host_id.0,
+                error
+            );
+            return false;
+        }
+    }
+    log::info!("firmware: programmed bonded accept list");
+    true
 }
 
 pub(super) async fn advertise_if_slot_available<'values, 'server, C>(
