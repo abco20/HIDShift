@@ -15,6 +15,7 @@ struct ReportInputState {
     keyboard: PhysicalKeyboardState,
     mouse_buttons: MouseButtons,
     consumer: ConsumerState,
+    consumer_suppressed: bool,
     consumer_generation: u64,
 }
 
@@ -27,6 +28,7 @@ impl ReportInputState {
             keyboard: PhysicalKeyboardState::new(),
             mouse_buttons: MouseButtons::empty(),
             consumer: ConsumerState::new(),
+            consumer_suppressed: false,
             consumer_generation: 0,
         }
     }
@@ -36,6 +38,14 @@ impl ReportInputState {
             && self.keyboard.keys().is_empty()
             && self.mouse_buttons == MouseButtons::empty()
             && self.consumer.active.is_none()
+    }
+
+    fn visible_consumer(&self) -> ConsumerState {
+        if self.consumer_suppressed {
+            ConsumerState::new()
+        } else {
+            self.consumer
+        }
     }
 }
 
@@ -86,8 +96,20 @@ impl<const DEVICES: usize, const ADDITIONAL_REPORTS: usize>
         &self.aggregate
     }
 
+    pub(crate) fn suppress_held_consumer(&mut self) {
+        for entry in self
+            .interfaces
+            .iter_mut()
+            .flatten()
+            .chain(&mut self.additional_reports)
+        {
+            entry.consumer_suppressed = entry.consumer.active.is_some();
+        }
+        self.aggregate.consumer = ConsumerState::new();
+    }
+
     pub fn apply_frame(&mut self, frame: &StandardInputFrame) -> Result<(), InputError> {
-        let prepared = self.prepare_frame(frame)?;
+        let prepared = self.prepare_frame(None, frame)?;
         self.commit_frame(prepared);
         Ok(())
     }
@@ -100,19 +122,12 @@ impl<const DEVICES: usize, const ADDITIONAL_REPORTS: usize>
         report_id: ReportId,
         frame: &StandardInputFrame,
     ) -> Result<(), InputError> {
-        let prepared = self.prepare_report_frame(Some(report_id), frame)?;
+        let prepared = self.prepare_frame(Some(report_id), frame)?;
         self.commit_frame(prepared);
         Ok(())
     }
 
     pub(crate) fn prepare_frame(
-        &self,
-        frame: &StandardInputFrame,
-    ) -> Result<PreparedInputFrame<DEVICES, ADDITIONAL_REPORTS>, InputError> {
-        self.prepare_report_frame(None, frame)
-    }
-
-    pub(crate) fn prepare_report_frame(
         &self,
         report_id: Option<ReportId>,
         frame: &StandardInputFrame,
@@ -155,6 +170,7 @@ impl<const DEVICES: usize, const ADDITIONAL_REPORTS: usize>
             next_entry.mouse_buttons = mouse.buttons;
         }
         if let Some(consumer) = frame.consumer {
+            next_entry.consumer_suppressed &= next_entry.consumer.active == consumer.active;
             next_entry.consumer.active = consumer.active;
             next_entry.consumer_generation = self.next_consumer_generation;
         }
@@ -206,7 +222,7 @@ impl<const DEVICES: usize, const ADDITIONAL_REPORTS: usize>
         }
         if frame.consumer.is_some() {
             aggregate.consumer = if only_source {
-                next_entry.consumer
+                next_entry.visible_consumer()
             } else {
                 rebuild_consumer(self.entries_replacing(index, replacement.as_ref()))
             };
@@ -354,12 +370,13 @@ fn rebuild_consumer<'a>(entries: impl Iterator<Item = &'a ReportInputState>) -> 
     let mut consumer = ConsumerState::new();
     let mut newest_generation = None;
     for entry in entries {
-        if entry.consumer.active.is_some()
+        let visible = entry.visible_consumer();
+        if visible.active.is_some()
             && newest_generation.is_none_or(|generation| {
                 generation_is_newer_or_equal(entry.consumer_generation, generation)
             })
         {
-            consumer = entry.consumer;
+            consumer = visible;
             newest_generation = Some(entry.consumer_generation);
         }
     }
@@ -576,21 +593,24 @@ mod tests {
     fn movement_only_prepare_reuses_current_aggregate_without_staging_a_copy() {
         let aggregator = InputAggregator::<2>::new();
         let prepared = aggregator
-            .prepare_frame(&StandardInputFrame {
-                device_id: DeviceId(1),
-                interface_id: InterfaceId(1),
-                keyboard: None,
-                mouse: Some(MouseFrame {
-                    buttons: MouseButtons::empty(),
-                    movement: MouseMovement {
-                        x: 1,
-                        y: -1,
-                        wheel: 0,
-                        pan: 0,
-                    },
-                }),
-                consumer: None,
-            })
+            .prepare_frame(
+                None,
+                &StandardInputFrame {
+                    device_id: DeviceId(1),
+                    interface_id: InterfaceId(1),
+                    keyboard: None,
+                    mouse: Some(MouseFrame {
+                        buttons: MouseButtons::empty(),
+                        movement: MouseMovement {
+                            x: 1,
+                            y: -1,
+                            wheel: 0,
+                            pan: 0,
+                        },
+                    }),
+                    consumer: None,
+                },
+            )
             .unwrap();
 
         assert!(prepared.aggregate.is_none());

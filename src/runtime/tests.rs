@@ -2929,6 +2929,168 @@ fn composite_interfaces_share_one_input_profile_and_transform_before_aggregation
     );
 }
 
+fn numbered_usb_keyboard_input(bytes: [u8; 2]) -> RealtimeInput {
+    use crate::usb_hid::frame::decode_standard_input_frame;
+    use crate::usb_hid::report::{HidReportDescriptor, ReportField, USAGE_PAGE_KEYBOARD};
+
+    let mut descriptor = HidReportDescriptor::<2>::new(true);
+    for report_id in [1, 2] {
+        descriptor
+            .push(ReportField {
+                report_id,
+                usage_page: USAGE_PAGE_KEYBOARD,
+                usage_min: 0,
+                usage_max: 0x65,
+                bit_offset: 0,
+                bit_size: 8,
+                count: 1,
+                flags: 0,
+                logical_min: 0,
+                logical_max: 0x65,
+            })
+            .unwrap();
+    }
+    let device_id = DeviceId(1);
+    let interface_id = InterfaceId(1);
+    let standard =
+        decode_standard_input_frame::<2, 1>(device_id, interface_id, &descriptor, &bytes).unwrap();
+    RealtimeInput::RawEndpoint {
+        device_id,
+        interface_id,
+        report_id: Some(crate::ReportId(bytes[0])),
+        report: RawEndpointReport::new(0x81, 1, &bytes).unwrap(),
+        standard: Some(standard),
+    }
+}
+
+#[test]
+fn numbered_usb_keyboard_reports_release_independently_and_on_disconnect() {
+    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    for event in [
+        BridgeEvent::WiredAvailabilityChanged {
+            availability: OutputTargetAvailability::Ready,
+        },
+        BridgeEvent::UsbHidInterfaceConnected {
+            interface_id: InterfaceId(1),
+            device_id: DeviceId(1),
+            led_output: None,
+        },
+    ] {
+        owner
+            .process_input(RuntimeInput::BridgeEvent(event))
+            .unwrap();
+    }
+
+    for (bytes, keys, reason) in [
+        ([1, 4], [4, 0], NotifyReason::Input),
+        ([2, 5], [4, 5], NotifyReason::Input),
+        ([1, 0], [5, 0], NotifyReason::InputRelease),
+        ([1, 4], [5, 4], NotifyReason::Input),
+    ] {
+        owner
+            .process_realtime(numbered_usb_keyboard_input(bytes))
+            .unwrap();
+        let [
+            DeviceTaskCommand::StandardReport {
+                report: crate::reports::StandardHidReport::Keyboard(report),
+                reason: actual_reason,
+            },
+        ] = owner.queues().device.as_slice()
+        else {
+            panic!("expected one wired keyboard report");
+        };
+        assert_eq!(report.as_bytes(), &[0, 0, keys[0], keys[1], 0, 0, 0, 0]);
+        assert_eq!(*actual_reason, reason);
+    }
+
+    let queues = owner
+        .process_message(&message::RuntimeInputMessage::Control(
+            message::ControlMessage::UsbHidInterfaceDisconnected {
+                interface_id: InterfaceId(1),
+            },
+        ))
+        .unwrap();
+    assert!(queues.device.iter().any(|command| matches!(
+        command,
+        DeviceTaskCommand::StandardReport {
+            report: crate::reports::StandardHidReport::Keyboard(report),
+            reason: NotifyReason::UsbDeviceRemovedRelease,
+        } if *report == crate::reports::Keyboard6KroReport::release()
+    )));
+    let data_plane = &owner.runtime().bridge().state().data_plane;
+    assert!(data_plane.input.keyboard.keys().is_empty());
+    assert!(
+        data_plane
+            .input_devices
+            .aggregate()
+            .keyboard
+            .keys()
+            .is_empty()
+    );
+}
+
+#[test]
+fn target_switch_releases_and_suppresses_both_numbered_usb_keyboard_reports() {
+    let mut runtime = ready_runtime();
+    attach_input_profile(&mut runtime, DeviceId(1), InterfaceId(1), 7, 0x02);
+    let mut owner = owner::RuntimeOwner::<2, 1, 16, 16, 2, 8, 8, 2, 8>::from_runtime(runtime);
+    owner
+        .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+            target: OutputTarget::Wired,
+        }))
+        .unwrap();
+    owner
+        .process_input(RuntimeInput::DeviceUsbState(crate::interchip::UsbState {
+            attached: true,
+            configured: true,
+            fallback_active: true,
+            healthy: true,
+            active_profile_hash: 0,
+            error_code: 0,
+        }))
+        .unwrap();
+    for bytes in [[1, 4], [2, 5]] {
+        owner
+            .process_realtime(numbered_usb_keyboard_input(bytes))
+            .unwrap();
+    }
+    let queues = owner
+        .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+            target: OutputTarget::Ble(HostId(1)),
+        }))
+        .unwrap();
+    assert!(queues.device.iter().any(|command| matches!(
+        command,
+        DeviceTaskCommand::StandardReport {
+            report: crate::reports::StandardHidReport::Keyboard(report),
+            reason: NotifyReason::TargetSwitchRelease,
+        } if *report == crate::reports::Keyboard6KroReport::release()
+    )));
+
+    for (bytes, key) in [
+        ([1, 4], 0),
+        ([2, 5], 0),
+        ([1, 0], 0),
+        ([1, 4], 4),
+        ([2, 0], 4),
+    ] {
+        owner
+            .process_realtime(numbered_usb_keyboard_input(bytes))
+            .unwrap();
+        let [
+            BleTaskCommand::Notify {
+                host_id: HostId(1),
+                report: BleHidReport::Keyboard(report),
+                ..
+            },
+        ] = owner.queues().ble.as_slice()
+        else {
+            panic!("expected one BLE keyboard report");
+        };
+        assert_eq!(report.as_bytes(), &[0, 0, key, 0, 0, 0, 0, 0]);
+    }
+}
+
 #[test]
 fn devices_with_the_same_profile_keep_separate_mouse_remainders() {
     let mut runtime = BridgeRuntime::<2, 2>::new(0);

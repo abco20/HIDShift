@@ -2,7 +2,7 @@ use crate::ble::{BleHostAdapterError, BleHostAdapterEvent};
 use crate::bridge::{
     Bridge, BridgeError, BridgeEvent, BridgeStatus, ControlDemand, PairingSession,
 };
-use crate::dataplane::{ActiveRoute, DataPlaneOutput, PreparedInput};
+use crate::dataplane::{ActiveRoute, DataPlaneOutput, PreparedInput, StandardInputContext};
 use crate::ids::{DeviceId, HostId};
 use crate::input_profile::{InputIdentity, InputProfileId, InputProfileRegistry};
 use crate::interchip::{
@@ -319,15 +319,27 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             _ => device_capacity,
         };
         match input {
-            RealtimeInput::Standard(frame) => {
-                data_plane.prepare_standard_frame(frame, profile, capacity)
-            }
+            RealtimeInput::Standard(frame) => data_plane.prepare_standard_frame(
+                frame,
+                Some(StandardInputContext {
+                    report_id: None,
+                    profile,
+                }),
+                capacity,
+            ),
             RealtimeInput::RawEndpoint {
                 device_id,
+                report_id,
                 report,
                 standard,
                 ..
-            } => data_plane.prepare_raw_endpoint_in(device_id, report, standard, profile, capacity),
+            } => data_plane.prepare_raw_endpoint_in(
+                device_id,
+                report,
+                standard,
+                StandardInputContext { report_id, profile },
+                capacity,
+            ),
         }
         .map_err(|error| match error {
             BridgeError::ActionCapacity => RuntimeError::CommandCapacity,
