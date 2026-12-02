@@ -10,8 +10,8 @@ use super::notify::{
     dispatch_ble_command_to_connected_slot, log_ble_command_without_connection, receive_ble_command,
 };
 use super::{
-    BLE_ACTIVE_CONNECTIONS, BLE_ACTIVE_HOST_MASK, BLE_CONNECTION_PARAMETER_REQUEST_TIMEOUT_MS,
-    BLE_CONNECTIONS_MAX, BLE_CONTROLLER_READY, HCI_CONNECTION_TERMINATED_BY_LOCAL_HOST,
+    BLE_ACTIVE_CONNECTIONS, BLE_CONNECTION_PARAMETER_REQUEST_TIMEOUT_MS, BLE_CONNECTIONS_MAX,
+    BLE_CONTROLLER_READY, HCI_CONNECTION_TERMINATED_BY_LOCAL_HOST,
 };
 use crate::{notification_queue, telemetry};
 use bt_hci::cmd::le::{LeAddDeviceToFilterAcceptList, LeClearFilterAcceptList};
@@ -50,7 +50,6 @@ pub(super) struct BleControlState<'backoff> {
 impl<'backoff> BleControlState<'backoff> {
     pub(super) fn new(
         restored_state: Option<&StorageState>,
-        pairable_host: Option<HostId>,
         pairing_backoff: &'backoff mut BlePairingBackoff<RUNTIME_HOSTS_MAX>,
         accept_list_ready: bool,
     ) -> Self {
@@ -68,9 +67,6 @@ impl<'backoff> BleControlState<'backoff> {
                     state.set_restored_bond(host.host_id, true);
                 }
             }
-        }
-        if let Some(host_id) = pairable_host {
-            state.set_pairing_allowed(host_id, true);
         }
         state
     }
@@ -201,7 +197,6 @@ pub(super) async fn accept_ble_connections<'values, 'server, C>(
         RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY,
     >,
     restored_state: Option<&StorageState>,
-    pairable_host: Option<HostId>,
     pairing_backoff: &mut BlePairingBackoff<RUNTIME_HOSTS_MAX>,
 ) where
     C: Controller
@@ -209,12 +204,7 @@ pub(super) async fn accept_ble_connections<'values, 'server, C>(
         + ControllerCmdSync<LeAddDeviceToFilterAcceptList>,
 {
     let accept_list_ready = configure_ble_accept_list(stack, restored_state).await;
-    let mut control = BleControlState::new(
-        restored_state,
-        pairable_host,
-        pairing_backoff,
-        accept_list_ready,
-    );
+    let mut control = BleControlState::new(restored_state, pairing_backoff, accept_list_ready);
     // A completed synchronous HCI command proves that the controller runner
     // has finished Reset/event-mask setup and RF initialization. Starting the
     // second core any earlier can expose a pending level-6 radio interrupt to
@@ -720,7 +710,6 @@ async fn configure_ble_connection(
             .send(ControlMessage::HostNameDiscovered { host_id, name })
             .await;
     }
-    mark_host_connected(host_id);
     let active = BLE_ACTIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
     log::info!(
         "firmware: ble slot {} connected host={} active_ble={} pairing_allowed={} restored_bond={}",
@@ -893,7 +882,6 @@ pub(super) fn record_ble_disconnected(host_id: HostId) -> usize {
     notification_queue::invalidate(host_id);
     telemetry::ble_disconnected();
     let active = decrement_active_ble_connections();
-    mark_host_disconnected(host_id);
     active
 }
 
@@ -910,21 +898,4 @@ pub(super) async fn report_ble_disconnected(
         ))
         .await;
     active
-}
-
-fn host_mask(host_id: HostId) -> usize {
-    host_id
-        .0
-        .checked_sub(1)
-        .filter(|index| (*index as usize) < usize::BITS as usize)
-        .map(|index| 1usize << index)
-        .unwrap_or(0)
-}
-
-fn mark_host_connected(host_id: HostId) {
-    BLE_ACTIVE_HOST_MASK.fetch_or(host_mask(host_id), Ordering::AcqRel);
-}
-
-fn mark_host_disconnected(host_id: HostId) {
-    BLE_ACTIVE_HOST_MASK.fetch_and(!host_mask(host_id), Ordering::AcqRel);
 }

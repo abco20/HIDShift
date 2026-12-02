@@ -3,7 +3,7 @@
 
 extern crate alloc;
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_executor::SendSpawner;
 use embassy_executor::{SpawnError, SpawnToken, Spawner};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -27,8 +27,7 @@ use hidshift::runtime::{
 };
 use hidshift::runtime::{DeviceTaskCommand, RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY};
 use hidshift::storage::StorageState;
-use platform::ble_hid::active_ble_connections;
-use platform::ble_hid::{BleRuntimeSnapshot, BleTaskResources};
+use platform::ble_hid::BleTaskResources;
 use platform::button_task::control_task;
 use platform::mirror_uart::{MirrorUartResources, WIRED_INPUT_QUEUE_CAPACITY, WiredInput};
 use platform::storage_task::storage_command_task;
@@ -40,8 +39,6 @@ esp_bootloader_esp_idf::esp_app_desc!();
 static RUNTIME_TICK_PENDING: hidshift::runtime::RuntimeTickPending =
     hidshift::runtime::RuntimeTickPending::new();
 static RUNTIME_HEARTBEAT: AtomicU32 = AtomicU32::new(0);
-static BLE_EXECUTOR_HEARTBEAT: AtomicU32 = AtomicU32::new(0);
-static RUNTIME_QUIESCED: AtomicBool = AtomicBool::new(false);
 static BLE_CONTROL_COMMAND_CHANNEL: Channel<
     CriticalSectionRawMutex,
     BleTaskCommand,
@@ -65,15 +62,6 @@ static DEVICE_COMMAND_CHANNEL: Channel<
 static FACTORY_RESET_CHANNEL: Channel<CriticalSectionRawMutex, (), 1> = Channel::new();
 static BLE_RESTORE_CHANNEL: Channel<CriticalSectionRawMutex, Option<StorageState>, 1> =
     Channel::new();
-static BLE_QUIESCE_REQUEST_CHANNEL: Channel<CriticalSectionRawMutex, (), 1> = Channel::new();
-static BLE_QUIESCE_READY_CHANNEL: Channel<CriticalSectionRawMutex, Option<StorageState>, 1> =
-    Channel::new();
-static BLE_QUIESCE_DONE_CHANNEL: Channel<CriticalSectionRawMutex, (), 1> = Channel::new();
-static BLE_RUNTIME_BARRIER_REQUEST_CHANNEL: Channel<CriticalSectionRawMutex, usize, 1> =
-    Channel::new();
-static BLE_RUNTIME_BARRIER_DONE_CHANNEL: Channel<CriticalSectionRawMutex, BleRuntimeSnapshot, 1> =
-    Channel::new();
-static BLE_RUNTIME_BARRIER_RESUME_CHANNEL: Channel<CriticalSectionRawMutex, (), 1> = Channel::new();
 static EXECUTOR: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
 // Thread mode and interrupt execution share the 24 KiB AppCpu stack.
 // Allocate it outside the DRAM shared with the IRAM code and radio.
@@ -228,34 +216,15 @@ fn spawn_ble(spawner: &Spawner, resources: BleTaskResources) {
     };
     spawn_or_reset(
         spawner,
-        ble_executor_heartbeat_task(),
-        "ble-executor-heartbeat",
-    );
-    spawn_or_reset(
-        spawner,
         platform::ble_hid::ble_host_event_task(
             runtime_task::CONTROL.sender(),
             BLE_CONTROL_COMMAND_CHANNEL.receiver(),
             BLE_RESTORE_CHANNEL.receiver(),
-            BLE_QUIESCE_REQUEST_CHANNEL.receiver(),
-            BLE_QUIESCE_READY_CHANNEL.sender(),
-            BLE_QUIESCE_DONE_CHANNEL.receiver(),
-            BLE_RUNTIME_BARRIER_REQUEST_CHANNEL.sender(),
-            BLE_RUNTIME_BARRIER_DONE_CHANNEL.receiver(),
-            BLE_RUNTIME_BARRIER_RESUME_CHANNEL.sender(),
             resources,
             server,
         ),
         "ble-host-event",
     );
-}
-
-#[embassy_executor::task]
-async fn ble_executor_heartbeat_task() {
-    loop {
-        BLE_EXECUTOR_HEARTBEAT.fetch_add(1, Ordering::Relaxed);
-        embassy_time::Timer::after_millis(500).await;
-    }
 }
 
 #[inline(never)]
@@ -286,12 +255,7 @@ fn start_wired_core(resources: WiredCoreResources) {
         executor.run(|spawner| {
             spawn_or_reset(
                 &spawner,
-                runtime_task::run(
-                    BLE_RUNTIME_BARRIER_REQUEST_CHANNEL.receiver(),
-                    BLE_RUNTIME_BARRIER_DONE_CHANNEL.sender(),
-                    BLE_RUNTIME_BARRIER_RESUME_CHANNEL.receiver(),
-                    runtime_sink::init(),
-                ),
+                runtime_task::run(runtime_sink::init()),
                 "runtime-owner",
             );
             telemetry::spawn_wired();
@@ -378,10 +342,6 @@ async fn startup_task(
             FACTORY_RESET_CHANNEL.receiver(),
             storage_sender,
             BLE_RESTORE_CHANNEL.sender(),
-            BLE_QUIESCE_REQUEST_CHANNEL.sender(),
-            BLE_QUIESCE_READY_CHANNEL.receiver(),
-            BLE_QUIESCE_DONE_CHANNEL.sender(),
-            active_ble_connections,
             flash,
         ),
         "storage-command",
@@ -406,7 +366,6 @@ async fn watchdog_task(mut watchdog: Wdt<esp_hal::peripherals::TIMG0<'static>>) 
     const WATCHDOG_TIMEOUT_SECONDS: u64 = 5;
     const HEARTBEAT_SAMPLE_SECONDS: u64 = 1;
     const ALLOWED_MISSED_INTERVALS: u8 = 2;
-    const MAX_QUIESCED_INTERVALS: u8 = 31;
 
     watchdog.set_timeout(
         MwdtStage::Stage0,
@@ -415,15 +374,11 @@ async fn watchdog_task(mut watchdog: Wdt<esp_hal::peripherals::TIMG0<'static>>) 
     watchdog.enable();
     watchdog.feed();
     let mut heartbeat_group = hidshift::support::HeartbeatGroup::new(
-        [
-            RUNTIME_HEARTBEAT.load(Ordering::Relaxed),
-            BLE_EXECUTOR_HEARTBEAT.load(Ordering::Relaxed),
-        ],
+        [RUNTIME_HEARTBEAT.load(Ordering::Relaxed)],
         ALLOWED_MISSED_INTERVALS,
     );
     let mut minimum_heap_free = esp_alloc::HEAP.free();
     let mut heap_log_interval = 0u8;
-    let mut quiesced_intervals = 0u8;
     log::info!(
         "firmware: watchdog enabled timeout_s={}",
         WATCHDOG_TIMEOUT_SECONDS
@@ -431,18 +386,8 @@ async fn watchdog_task(mut watchdog: Wdt<esp_hal::peripherals::TIMG0<'static>>) 
 
     loop {
         embassy_time::Timer::after_secs(HEARTBEAT_SAMPLE_SECONDS).await;
-        // Resume publishes runtime progress before clearing the quiesce flag.
-        let quiesced = RUNTIME_QUIESCED.load(Ordering::Acquire);
         let heartbeat = RUNTIME_HEARTBEAT.load(Ordering::Relaxed);
-        let ble_executor_heartbeat = BLE_EXECUTOR_HEARTBEAT.load(Ordering::Relaxed);
-        if quiesced {
-            quiesced_intervals = quiesced_intervals.saturating_add(1);
-        } else {
-            quiesced_intervals = 0;
-        }
-        let task_heartbeats_healthy = heartbeat_group
-            .should_feed_watchdog([heartbeat, ble_executor_heartbeat], [!quiesced, true]);
-        let healthy = task_heartbeats_healthy && quiesced_intervals <= MAX_QUIESCED_INTERVALS;
+        let healthy = heartbeat_group.should_feed_watchdog([heartbeat], [true]);
         if healthy {
             watchdog.feed();
             minimum_heap_free = minimum_heap_free.min(esp_alloc::HEAP.free());
@@ -457,10 +402,8 @@ async fn watchdog_task(mut watchdog: Wdt<esp_hal::peripherals::TIMG0<'static>>) 
             }
         } else {
             log::error!(
-                "firmware: task heartbeat stalled runtime={} ble_executor={} quiesced_intervals={}; watchdog reset pending",
-                heartbeat,
-                ble_executor_heartbeat,
-                quiesced_intervals
+                "firmware: runtime heartbeat stalled value={}; watchdog reset pending",
+                heartbeat
             );
             core::future::pending::<()>().await;
         }

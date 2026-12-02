@@ -50,72 +50,29 @@ pub enum StoragePersistPriority {
     Critical,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StorageTaskPolicy {
+    // The runtime integration test still exercises the previous policy.
+    #[cfg(test)]
     pub active_ble_retry_ms: u64,
+    #[cfg(test)]
     pub critical_force_quiesce_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageTaskAction {
     AwaitCommand,
-    WaitForDeadline { delay_ms: u64 },
-    DeferForActiveBle { delay_ms: u64 },
-    QuiesceAndPersist { forced: bool },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum QuiescedPersistCompletionAction {
-    /// Let the runtime consume input again before sending anything to its
-    /// bounded queue. Otherwise a full queue creates a circular wait between
-    /// storage, the quiesced runtime, and the transport owner.
-    ReleaseQuiesce,
-    ReportStorageHealth(StorageHealth),
-    ReportFlashWrite {
-        success: bool,
+    WaitForDeadline {
+        delay_ms: u64,
     },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct QuiescedPersistCompletion {
-    next_health: Option<StorageHealth>,
-    write_succeeded: bool,
-    phase: u8,
-}
-
-impl QuiescedPersistCompletion {
-    pub const fn new(next_health: Option<StorageHealth>, write_succeeded: bool) -> Self {
-        Self {
-            next_health,
-            write_succeeded,
-            phase: 0,
-        }
-    }
-}
-
-impl Iterator for QuiescedPersistCompletion {
-    type Item = QuiescedPersistCompletionAction;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let action = match self.phase {
-            0 => QuiescedPersistCompletionAction::ReleaseQuiesce,
-            1 => match self.next_health {
-                Some(health) => QuiescedPersistCompletionAction::ReportStorageHealth(health),
-                None => QuiescedPersistCompletionAction::ReportFlashWrite {
-                    success: self.write_succeeded,
-                },
-            },
-            2 if self.next_health.is_some() => QuiescedPersistCompletionAction::ReportFlashWrite {
-                success: self.write_succeeded,
-            },
-            _ => return None,
-        };
-        self.phase = self.phase.saturating_add(1);
-        if self.phase == 2 && self.next_health.is_none() {
-            self.phase = 3;
-        }
-        Some(action)
-    }
+    Persist,
+    #[cfg(test)]
+    DeferForActiveBle {
+        delay_ms: u64,
+    },
+    #[cfg(test)]
+    QuiesceAndPersist {
+        forced: bool,
+    },
 }
 
 impl StoragePersistence {
@@ -147,10 +104,6 @@ impl StoragePersistence {
         self.pending_priority = Some(merged_priority);
         // A newer snapshot coalesces into the retry already scheduled for the flash.
         if self.consecutive_failures != 0 {
-            if priority == StoragePersistPriority::Critical && previous_priority != Some(priority) {
-                // An overdue noncritical retry must still give this bond its BLE grace period.
-                self.deadline_ms = self.deadline_ms.map(|deadline| deadline.max(now_ms));
-            }
             return;
         }
 
@@ -164,22 +117,6 @@ impl StoragePersistence {
             }
             _ => new_deadline,
         });
-    }
-
-    pub fn stage_quiesce_snapshot(&mut self, state: StorageState, now_ms: u64) {
-        if self
-            .pending_state
-            .as_ref()
-            .is_some_and(|pending| pending.generation == state.generation)
-        {
-            self.pending_state = Some(state);
-            return;
-        }
-        self.pending_state = Some(state);
-        self.pending_priority = Some(StoragePersistPriority::Critical);
-        if self.consecutive_failures == 0 {
-            self.deadline_ms = Some(now_ms);
-        }
     }
 
     pub fn is_pending(&self) -> bool {
@@ -233,7 +170,8 @@ impl StoragePersistence {
         self.pending_priority
     }
 
-    pub fn overdue_ms(&self, now_ms: u64) -> Option<u64> {
+    #[cfg(test)]
+    fn overdue_ms(&self, now_ms: u64) -> Option<u64> {
         let deadline_ms = self.deadline_ms?;
         Some(now_ms.saturating_sub(deadline_ms))
     }
@@ -290,6 +228,15 @@ impl StoragePersistence {
 }
 
 impl StorageTaskPolicy {
+    pub fn next_action(persistence: &StoragePersistence, now_ms: u64) -> StorageTaskAction {
+        match persistence.remaining_ms(now_ms) {
+            Some(0) => StorageTaskAction::Persist,
+            Some(delay_ms) => StorageTaskAction::WaitForDeadline { delay_ms },
+            None => StorageTaskAction::AwaitCommand,
+        }
+    }
+
+    #[cfg(test)]
     pub fn evaluate(
         &self,
         persistence: &StoragePersistence,
@@ -371,22 +318,6 @@ mod tests {
             restore_latest_storage_state(&backend).unwrap().generation,
             3
         );
-    }
-
-    #[test]
-    fn quiesce_snapshot_replaces_pending_state_and_is_due_immediately() {
-        let mut persistence = StoragePersistence::new(1_000, 5_000);
-        persistence.stage(StorageState::new(1), StoragePersistPriority::Normal, 0);
-
-        persistence.stage_quiesce_snapshot(StorageState::new(2), 100);
-
-        assert_eq!(
-            persistence.pending_priority(),
-            Some(StoragePersistPriority::Critical)
-        );
-        let mut backend = CountingBackend::empty();
-        let result = persistence.persist_due(&mut backend, 100).unwrap().unwrap();
-        assert_eq!(result.state.generation, 2);
     }
 
     #[test]
@@ -482,76 +413,6 @@ mod tests {
     }
 
     #[test]
-    fn critical_restage_keeps_the_first_force_quiesce_deadline() {
-        let mut persistence = StoragePersistence::new(100, 1_000);
-        let policy = StorageTaskPolicy {
-            active_ble_retry_ms: 1_000,
-            critical_force_quiesce_ms: 5_000,
-        };
-        persistence.stage(StorageState::new(1), StoragePersistPriority::Critical, 0);
-        persistence.stage(
-            StorageState::new(2),
-            StoragePersistPriority::Critical,
-            4_999,
-        );
-
-        assert_eq!(
-            policy.evaluate(&persistence, 5_000, 1),
-            StorageTaskAction::QuiesceAndPersist { forced: true }
-        );
-    }
-
-    #[test]
-    fn first_critical_snapshot_gets_a_full_ble_grace_period() {
-        let mut persistence = StoragePersistence::new(100, 1_000);
-        let policy = StorageTaskPolicy {
-            active_ble_retry_ms: 1_000,
-            critical_force_quiesce_ms: 5_000,
-        };
-        persistence.stage(StorageState::new(1), StoragePersistPriority::Lazy, 0);
-        persistence.stage(
-            StorageState::new(2),
-            StoragePersistPriority::Critical,
-            6_000,
-        );
-
-        assert_eq!(
-            policy.evaluate(&persistence, 6_000, 1),
-            StorageTaskAction::DeferForActiveBle { delay_ms: 1_000 }
-        );
-        assert_eq!(
-            policy.evaluate(&persistence, 11_000, 1),
-            StorageTaskAction::QuiesceAndPersist { forced: true }
-        );
-    }
-
-    #[test]
-    fn overdue_noncritical_retry_does_not_force_a_new_critical_snapshot_immediately() {
-        let mut backend = AlwaysFailBackend::new();
-        let mut persistence = StoragePersistence::new(100, 1_000);
-        let policy = StorageTaskPolicy {
-            active_ble_retry_ms: 1_000,
-            critical_force_quiesce_ms: 5_000,
-        };
-        persistence.stage(StorageState::new(1), StoragePersistPriority::Normal, 0);
-        assert_eq!(
-            persistence.persist_due(&mut backend, 100),
-            Err(StorageError::FlashWrite)
-        );
-        persistence.stage(
-            StorageState::new(2),
-            StoragePersistPriority::Critical,
-            7_000,
-        );
-
-        assert_eq!(
-            policy.evaluate(&persistence, 7_000, 1),
-            StorageTaskAction::DeferForActiveBle { delay_ms: 1_000 }
-        );
-        assert_eq!(persistence.consecutive_failures(), 1);
-    }
-
-    #[test]
     fn newer_pairing_snapshots_keep_flash_failure_backoff() {
         let mut backend = AlwaysFailBackend::new();
         let mut persistence = StoragePersistence::new(100, 1_000);
@@ -566,7 +427,11 @@ mod tests {
         assert_eq!(persistence.persist_due(&mut backend, 999), Ok(None));
         assert_eq!(persistence.consecutive_failures(), 1);
 
-        persistence.stage_quiesce_snapshot(StorageState::new(3), 1_000);
+        persistence.stage(
+            StorageState::new(3),
+            StoragePersistPriority::Critical,
+            1_000,
+        );
         assert_eq!(
             persistence.persist_due(&mut backend, 1_000),
             Err(StorageError::FlashWrite)
@@ -603,12 +468,8 @@ mod tests {
         }
 
         assert!(persistence.retry_suspended());
-        let policy = StorageTaskPolicy {
-            active_ble_retry_ms: 250,
-            critical_force_quiesce_ms: 2_000,
-        };
         assert_eq!(
-            policy.evaluate(&persistence, now.saturating_add(1_000_000), 0),
+            StorageTaskPolicy::next_action(&persistence, now.saturating_add(1_000_000)),
             StorageTaskAction::AwaitCommand
         );
 
@@ -620,107 +481,34 @@ mod tests {
     #[test]
     fn storage_task_policy_waits_for_command_without_pending_snapshot() {
         let persistence = StoragePersistence::new(100, 1_000);
-        let policy = StorageTaskPolicy {
-            active_ble_retry_ms: 250,
-            critical_force_quiesce_ms: 2_000,
-        };
 
         assert_eq!(
-            policy.evaluate(&persistence, 1_000, 0),
+            StorageTaskPolicy::next_action(&persistence, 1_000),
             StorageTaskAction::AwaitCommand
         );
     }
 
     #[test]
-    fn storage_task_policy_waits_for_pending_deadline() {
-        let mut persistence = StoragePersistence::new(100, 1_000);
-        let policy = StorageTaskPolicy {
-            active_ble_retry_ms: 250,
-            critical_force_quiesce_ms: 2_000,
-        };
-        persistence.stage(StorageState::new(1), StoragePersistPriority::Normal, 1_000);
+    fn storage_task_policy_persists_every_priority_when_due() {
+        for (priority, delay_ms) in [
+            (StoragePersistPriority::Critical, 0),
+            (StoragePersistPriority::Normal, 100),
+            (StoragePersistPriority::Lazy, 1_000),
+        ] {
+            let mut persistence = StoragePersistence::new(100, 1_000);
+            persistence.stage(StorageState::new(1), priority, 1_000);
 
-        assert_eq!(
-            policy.evaluate(&persistence, 1_050, 0),
-            StorageTaskAction::WaitForDeadline { delay_ms: 50 }
-        );
-    }
-
-    #[test]
-    fn storage_task_policy_quiesces_due_snapshot_when_ble_is_idle() {
-        let mut persistence = StoragePersistence::new(100, 1_000);
-        let policy = StorageTaskPolicy {
-            active_ble_retry_ms: 250,
-            critical_force_quiesce_ms: 2_000,
-        };
-        persistence.stage(StorageState::new(1), StoragePersistPriority::Normal, 1_000);
-
-        assert_eq!(
-            policy.evaluate(&persistence, 1_100, 0),
-            StorageTaskAction::QuiesceAndPersist { forced: false }
-        );
-    }
-
-    #[test]
-    fn storage_task_policy_defers_noncritical_due_snapshot_while_ble_is_active() {
-        let mut persistence = StoragePersistence::new(100, 1_000);
-        let policy = StorageTaskPolicy {
-            active_ble_retry_ms: 250,
-            critical_force_quiesce_ms: 2_000,
-        };
-        persistence.stage(StorageState::new(1), StoragePersistPriority::Normal, 1_000);
-
-        assert_eq!(
-            policy.evaluate(&persistence, 1_100, 1),
-            StorageTaskAction::DeferForActiveBle { delay_ms: 250 }
-        );
-    }
-
-    #[test]
-    fn storage_task_policy_forces_quiesce_for_overdue_critical_snapshot() {
-        let mut persistence = StoragePersistence::new(100, 1_000);
-        let policy = StorageTaskPolicy {
-            active_ble_retry_ms: 250,
-            critical_force_quiesce_ms: 2_000,
-        };
-        persistence.stage(
-            StorageState::new(1),
-            StoragePersistPriority::Critical,
-            1_000,
-        );
-
-        assert_eq!(
-            policy.evaluate(&persistence, 3_000, 1),
-            StorageTaskAction::QuiesceAndPersist { forced: true }
-        );
-    }
-
-    #[test]
-    fn quiesced_persist_completion_releases_runtime_before_reporting_success() {
-        let actions = QuiescedPersistCompletion::new(None, true).collect::<heapless::Vec<_, 3>>();
-
-        assert_eq!(
-            actions.as_slice(),
-            [
-                QuiescedPersistCompletionAction::ReleaseQuiesce,
-                QuiescedPersistCompletionAction::ReportFlashWrite { success: true },
-            ]
-        );
-    }
-
-    #[test]
-    fn quiesced_persist_completion_reports_health_only_after_release() {
-        let actions = QuiescedPersistCompletion::new(Some(StorageHealth::Degraded), false)
-            .collect::<heapless::Vec<_, 3>>();
-
-        assert_eq!(
-            actions.as_slice(),
-            [
-                QuiescedPersistCompletionAction::ReleaseQuiesce,
-                QuiescedPersistCompletionAction::ReportStorageHealth(StorageHealth::Degraded),
-                QuiescedPersistCompletionAction::ReportFlashWrite { success: false },
-            ]
-        );
+            if delay_ms > 0 {
+                assert_eq!(
+                    StorageTaskPolicy::next_action(&persistence, 1_000),
+                    StorageTaskAction::WaitForDeadline { delay_ms }
+                );
+            }
+            assert_eq!(
+                StorageTaskPolicy::next_action(&persistence, 1_000 + delay_ms),
+                StorageTaskAction::Persist
+            );
+        }
     }
 
     #[test]

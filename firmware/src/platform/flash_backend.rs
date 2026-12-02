@@ -1,3 +1,4 @@
+use embassy_time::Instant;
 use esp_bootloader_esp_idf::partitions::{
     DataPartitionSubType, PARTITION_TABLE_MAX_LEN, PartitionType, read_partition_table,
 };
@@ -47,13 +48,32 @@ impl StorageSlotBackend for FirmwareStorageBackend {
         }
     }
 
+    fn can_append(&self, index: StorageSlotIndex) -> bool {
+        match self {
+            Self::Flash(backend) => backend.can_append(index),
+            Self::Volatile(_) | Self::Unavailable(_) => false,
+        }
+    }
+
     fn write_slot(
         &mut self,
         index: StorageSlotIndex,
         image: [u8; STORAGE_IMAGE_LEN],
     ) -> Result<(), StorageError> {
         match self {
-            Self::Flash(backend) => with_flash_access(|| backend.write_slot(index, image)),
+            Self::Flash(backend) => {
+                let erase = !backend.can_append(index);
+                let start = Instant::now();
+                let result = with_flash_access(|| backend.write_slot(index, image));
+                log::info!(
+                    "firmware: flash journal sector={:?} erase={} elapsed_us={} success={}",
+                    index,
+                    erase,
+                    start.elapsed().as_micros(),
+                    result.is_ok()
+                );
+                result
+            }
             Self::Volatile(backend) => backend.write_slot(index, image),
             Self::Unavailable(_) => Err(StorageError::Unavailable),
         }
@@ -66,8 +86,8 @@ fn with_flash_access<T>(operation: impl FnOnce() -> T) -> T {
         // while parked. Mask all local interrupt sources, including those above
         // the critical section's interrupt level, while the ROM can disable cache.
         interrupt::free(|| {
-            // SAFETY: This runs on ProCpu once AppCpu has acknowledged the runtime
-            // barrier. Startup is the only other user of the CPU control registers.
+            // SAFETY: The storage task runs on ProCpu. Startup is the only other
+            // user of the CPU control registers and returns before any write.
             let mut cpu_control = CpuControl::new(unsafe { CPU_CTRL::steal() });
             unsafe { cpu_control.park_core(Cpu::AppCpu) };
             let result = operation();

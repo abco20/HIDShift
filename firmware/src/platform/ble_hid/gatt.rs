@@ -32,7 +32,7 @@ use trouble_host::prelude::*;
 )]
 pub(crate) struct Server {
     pub(super) hid: HidService,
-    pub(super) device_information: DeviceInformationService,
+    _device_information: DeviceInformationService,
     pub(super) management: ManagementService,
 }
 
@@ -116,12 +116,6 @@ pub(super) struct DeviceInformationService {
     manufacturer_name: &'static str,
     #[characteristic(uuid = "2a24", read, value = "firmware")]
     model_number: &'static str,
-}
-
-pub(super) fn retain_gatt_service_fields(server: &Server) {
-    let _ = &server.hid;
-    let _ = &server.device_information;
-    let _ = &server.management;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
