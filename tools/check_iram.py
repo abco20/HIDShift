@@ -17,6 +17,7 @@ FUNCTION = re.compile(r"^[\da-f]+\s+.*?\bF\s+(\S+)\s+[\da-f]+\s+(.+)$", re.MULTI
 
 HOST = {
     "USB IRQ": r"^firmware::platform::usb_host::reader::__esp_hal_internal_usb_interrupt_handler$",
+    "USB interrupt IN": r"^<embassy_usb_synopsys_otg::host::Channel<.*pipe::Interrupt, .*pipe::In> as .*>::request_in::\{closure#0\}$",
     "USB reader": r"^<embassy_executor::raw::TaskStorage<firmware::platform::usb_host::reader::.*>>::poll$",
     "runtime task": r"^<embassy_executor::raw::TaskStorage<firmware::runtime_task::__run_task::.*>>::poll$",
     "runtime routing": r"^<hidshift::runtime::owner::RuntimeOwner<.*>>::process_realtime$",

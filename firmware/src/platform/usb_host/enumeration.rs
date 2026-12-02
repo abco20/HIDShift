@@ -1,15 +1,12 @@
-use super::hub::Hub;
 use super::mirror_profile::{
     MirrorCaptureScratch, publish_mirror_profile, read_usb_product_name, read_usb_string_units,
     to_core_descriptor,
 };
-use super::reader::{
-    ReaderGeneration, UsbInputDecoder, UsbReaderFailure, usb_interface_reader_task,
-};
+use super::reader::{READER_SLOTS, UsbInputDecoder, UsbReaderFailure, usb_interface_reader_task};
 use super::{
     ActiveUsbInterfaceSlot, BLE_QUIESCE_HANDSHAKE_TIMEOUT_MS, FirmwareBusHandle,
-    HID_REPORT_DESCRIPTOR_TIMEOUT_MS, HUB_CHILD_ENUMERATION_TIMEOUT_MS, MAX_ACTIVE_USB_INTERFACES,
-    MAX_HUB_PORTS, MAX_REPORT_EVENTS, MAX_REPORT_FIELDS, REPORT_DESCRIPTOR_BUF_LEN,
+    HID_REPORT_DESCRIPTOR_TIMEOUT_MS, MAX_ACTIVE_USB_INTERFACES, MAX_HUB_PORTS, MAX_REPORT_EVENTS,
+    MAX_REPORT_FIELDS, REPORT_DESCRIPTOR_BUF_LEN, USB_LED_WRITE_TIMEOUT_MS,
 };
 use crate::platform::mirror_uart::{DeviceCommandSender, device_link_session};
 use crate::platform::usb_output_transport::UsbKeyboardLedWriter;
@@ -63,6 +60,11 @@ pub(super) async fn usb_root_event_task(
     }
 }
 
+pub(super) enum HubAttachmentError {
+    Unregistered,
+    Registered(DeviceId),
+}
+
 pub(super) async fn handle_hub_device_enumerated<'d>(
     sender: &crate::runtime_task::ControlSender,
     bus_handle: &FirmwareBusHandle<'d>,
@@ -74,7 +76,8 @@ pub(super) async fn handle_hub_device_enumerated<'d>(
     child_config_desc: &[u8],
     mirror_capture: &mut MirrorCaptureScratch,
     device_commands: DeviceCommandSender,
-) where
+) -> Result<(), HubAttachmentError>
+where
     'd: 'static,
 {
     let Some(port_index) =
@@ -85,8 +88,7 @@ pub(super) async fn handle_hub_device_enumerated<'d>(
             port,
             MAX_HUB_PORTS
         );
-        bus_handle.free_address(child_info.device_address);
-        return;
+        return Err(HubAttachmentError::Unregistered);
     };
     let child_device_id = match topology.connect_device(
         child_info.device_address,
@@ -101,11 +103,10 @@ pub(super) async fn handle_hub_device_enumerated<'d>(
                 "firmware: usb topology downstream device register failed: {:?}",
                 error
             );
-            bus_handle.free_address(child_info.device_address);
-            return;
+            return Err(HubAttachmentError::Unregistered);
         }
     };
-    if attach_hid_interfaces_for_device(
+    attach_hid_interfaces_for_device(
         sender,
         bus_handle,
         topology,
@@ -119,13 +120,7 @@ pub(super) async fn handle_hub_device_enumerated<'d>(
         device_commands,
     )
     .await
-    .is_ok()
-    {
-        return;
-    }
-
-    let _ =
-        remove_device_and_notify(sender, bus_handle, topology, active_slots, child_device_id).await;
+    .map_err(|()| HubAttachmentError::Registered(child_device_id))
 }
 
 pub(super) async fn remove_hub_child<'d>(
@@ -220,52 +215,6 @@ pub(super) async fn resume_ble_after_usb_enumeration(
     {
         log::error!("firmware: USB BLE resume handshake timed out; rebooting");
         esp_hal::system::software_reset();
-    }
-}
-
-pub(super) async fn enumerate_hub_port_with_retries<
-    'd,
-    A: embassy_usb_driver::host::UsbHostAllocator<'d>,
->(
-    hub: &mut Hub<'d, A, MAX_HUB_PORTS>,
-    config_buf: &mut [u8],
-    port: u8,
-) -> Result<(embassy_usb_host::handler::EnumerationInfo, usize), embassy_usb_host::EnumerationError>
-{
-    const ATTEMPTS: usize = 4;
-    let mut attempt = 0usize;
-    loop {
-        attempt += 1;
-        let result = with_timeout(
-            Duration::from_millis(HUB_CHILD_ENUMERATION_TIMEOUT_MS),
-            hub.enumerate_port(config_buf, port),
-        )
-        .await;
-        match result {
-            Ok(Ok(result)) => return Ok(result),
-            Ok(Err(
-                error @ embassy_usb_host::EnumerationError::Transfer(PipeError::Disconnected),
-            )) => return Err(error),
-            Ok(Err(error)) if attempt < ATTEMPTS => {
-                log::debug!(
-                    "firmware: hub child enumerate retry port={} attempt={} err={:?}",
-                    port,
-                    attempt,
-                    error
-                );
-                Timer::after_millis(100).await;
-            }
-            Ok(Err(error)) => return Err(error),
-            Err(_) if attempt < ATTEMPTS => {
-                log::debug!(
-                    "firmware: hub child enumerate retry port={} attempt={} err=Timeout",
-                    port,
-                    attempt
-                );
-                Timer::after_millis(100).await;
-            }
-            Err(_) => return Err(embassy_usb_host::EnumerationError::RequestFailed),
-        }
     }
 }
 
@@ -466,9 +415,14 @@ where
             match report.build(KeyboardLedState::empty()) {
                 Ok(bytes) => {
                     match UsbKeyboardLedWriter::new_for_interface(bus_handle, hid_info, enum_info) {
-                        Ok(mut writer) => match writer.write_leds(bytes).await {
-                            Ok(()) => true,
-                            Err(error) => {
+                        Ok(mut writer) => match with_timeout(
+                            Duration::from_millis(USB_LED_WRITE_TIMEOUT_MS),
+                            writer.write_leds(bytes),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => true,
+                            error => {
                                 log::debug!(
                                     "firmware: usb led output unavailable interface={} err={:?}",
                                     interface_id.0,
@@ -586,11 +540,12 @@ where
                 return Err(());
             };
             UsbInputDecoder {
-                reader: ReaderGeneration::attach(slot_index),
+                reader: READER_SLOTS[slot_index].attach(),
                 endpoint: slot.hid_info.interrupt_in_ep,
                 descriptor: slot.session.descriptor().clone(),
             }
         };
+        let generation = decoder.reader;
         let reader_task = match usb_interface_reader_task(reader, device_id, interface_id, decoder)
         {
             Ok(token) => token,
@@ -603,6 +558,7 @@ where
                 return Err(());
             }
         };
+        generation.start();
         crate::spawn_wired_io(Ok(reader_task), "usb-interface-reader");
     }
 
@@ -655,21 +611,28 @@ pub(super) async fn remove_device_and_notify<'d>(
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
     device_id: DeviceId,
 ) -> Result<(), ()> {
-    let mut disconnected = heapless::Vec::<InterfaceId, MAX_ACTIVE_USB_INTERFACES>::new();
-    let mut result = Ok(());
+    let removal = topology.remove_device(device_id);
+    let disconnected = detach_active_slots(active_slots, |slot| {
+        slot.session.device_id() == device_id
+            || removal.as_ref().is_ok_and(|removal| {
+                removal
+                    .interfaces()
+                    .any(|interface| interface.interface_id == slot.interface_id)
+            })
+    })
+    .await;
 
-    match topology.remove_device(device_id) {
+    let result = match removal {
         Ok(removal) => {
-            for interface in removal.interfaces() {
-                detach_active_slot_by_interface(
-                    active_slots,
-                    interface.interface_id,
-                    &mut disconnected,
-                );
-            }
             for device in removal.devices() {
                 bus_handle.free_address(device.usb_address);
+                sender
+                    .send(ControlMessage::MirrorSourceDisconnected {
+                        device_id: device.device_id,
+                    })
+                    .await;
             }
+            Ok(())
         }
         Err(error) => {
             log::warn!(
@@ -677,20 +640,18 @@ pub(super) async fn remove_device_and_notify<'d>(
                 device_id.0,
                 error
             );
-            result = Err(());
+            sender
+                .send(ControlMessage::MirrorSourceDisconnected { device_id })
+                .await;
+            Err(())
         }
-    }
+    };
 
-    detach_active_slots_for_device(active_slots, device_id, &mut disconnected);
-    sender
-        .send(ControlMessage::MirrorSourceDisconnected { device_id })
-        .await;
     for interface_id in disconnected {
         sender
             .send(ControlMessage::UsbHidInterfaceDisconnected { interface_id })
             .await;
     }
-
     result
 }
 
@@ -708,52 +669,34 @@ async fn remove_interface_and_notify<'d>(
         );
     }
 
-    let mut disconnected = heapless::Vec::<InterfaceId, MAX_ACTIVE_USB_INTERFACES>::new();
-    detach_active_slot_by_interface(active_slots, interface_id, &mut disconnected);
-    for interface_id in disconnected {
+    for interface_id in
+        detach_active_slots(active_slots, |slot| slot.interface_id == interface_id).await
+    {
         sender
             .send(ControlMessage::UsbHidInterfaceDisconnected { interface_id })
             .await;
     }
 }
 
-fn detach_active_slot_by_interface<'d>(
+async fn detach_active_slots<'d>(
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
-    interface_id: InterfaceId,
-    disconnected: &mut heapless::Vec<InterfaceId, MAX_ACTIVE_USB_INTERFACES>,
-) {
+    matches: impl Fn(&ActiveUsbInterfaceSlot<'d>) -> bool,
+) -> heapless::Vec<InterfaceId, MAX_ACTIVE_USB_INTERFACES> {
+    let mut stopping = [false; MAX_ACTIVE_USB_INTERFACES];
+    let mut disconnected = heapless::Vec::new();
     for (index, slot) in active_slots.iter_mut().enumerate() {
-        let should_detach = matches!(slot, Some(slot) if slot.interface_id == interface_id);
-        if should_detach {
-            ReaderGeneration::detach(index);
+        if slot.as_ref().is_some_and(&matches) {
+            READER_SLOTS[index].cancel();
+            stopping[index] = true;
             if let Some(slot) = slot.take() {
-                push_unique_interface_id(disconnected, slot.interface_id);
+                let _ = disconnected.push(slot.interface_id);
             }
         }
     }
-}
-
-fn detach_active_slots_for_device<'d>(
-    active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
-    device_id: DeviceId,
-    disconnected: &mut heapless::Vec<InterfaceId, MAX_ACTIVE_USB_INTERFACES>,
-) {
-    for (index, slot) in active_slots.iter_mut().enumerate() {
-        let should_detach = matches!(slot, Some(slot) if slot.session.device_id() == device_id);
-        if should_detach {
-            ReaderGeneration::detach(index);
-            if let Some(slot) = slot.take() {
-                push_unique_interface_id(disconnected, slot.interface_id);
-            }
+    for (index, stop) in stopping.into_iter().enumerate() {
+        if stop {
+            READER_SLOTS[index].wait_stopped().await;
         }
     }
-}
-
-fn push_unique_interface_id<const N: usize>(
-    interfaces: &mut heapless::Vec<InterfaceId, N>,
-    interface_id: InterfaceId,
-) {
-    if !interfaces.iter().any(|existing| *existing == interface_id) {
-        let _ = interfaces.push(interface_id);
-    }
+    disconnected
 }

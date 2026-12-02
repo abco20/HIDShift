@@ -21,6 +21,7 @@ exclude = [
     "tools/hidshiftctl",
     "manager-ui",
     "companion/src-tauri",
+    "vendor/embassy-usb-host-0.1.0",
     "vendor/embassy-usb-synopsys-otg-0.4.0",
     "vendor/trouble-host-0.6.0",
     "vendor/usb-device-0.3.2",
@@ -53,12 +54,16 @@ heapless = "0.9.2"
 # Run the firmware's USB hub driver against mocked host pipes.
 critical-section = { version = "1.2.0", features = ["std"] }
 embassy-time = { version = "0.5.1", features = ["std", "generic-queue-8"] }
+embassy-futures = "0.1.2"
+embassy-sync = "0.7.2"
 embassy-usb = "0.6.0"
 embassy-usb-driver = "0.2.2"
 embassy-usb-host = "0.1.0"
 hidreport = { version = "0.6.0", default-features = false }
 
 [patch.crates-io]
+# Keep device addresses reserved only after successful USB enumeration.
+embassy-usb-host = { path = "vendor/embassy-usb-host-0.1.0" }
 embassy-usb-synopsys-otg = { path = "vendor/embassy-usb-synopsys-otg-0.4.0" }
 # trouble-host 0.6.0 starts the optional Link Layer connection-parameter
 # procedure before its L2CAP fallback. Some Linux centrals reject that LL
