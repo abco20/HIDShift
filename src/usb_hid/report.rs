@@ -170,9 +170,22 @@ impl<const N: usize> HidReportDescriptor<N> {
         self.len == 0
     }
 
-    pub fn push(&mut self, field: ReportField) -> Result<(), HidReportError> {
+    /// Adds a parsed Input field to the report layout.
+    pub fn push(&mut self, mut field: ReportField) -> Result<(), HidReportError> {
         if self.len == N {
             return Err(HidReportError::TooManyFields);
+        }
+
+        // Some keyboards declare a one-bit-per-usage bitmap as an Array.
+        if field.usage_page == USAGE_PAGE_KEYBOARD
+            && field.bit_size == 1
+            && field.logical_min == 0
+            && field.logical_max == 1
+            && !field.is_variable()
+            && field.usage_max >= field.usage_min
+            && u32::from(field.count) == u32::from(field.usage_max) - u32::from(field.usage_min) + 1
+        {
+            field.flags |= FIELD_FLAG_VARIABLE;
         }
 
         self.fields[self.len] = Some(field);
@@ -182,32 +195,6 @@ impl<const N: usize> HidReportDescriptor<N> {
 
     pub fn fields(&self) -> impl Iterator<Item = ReportField> + '_ {
         self.fields[..self.len].iter().filter_map(|field| *field)
-    }
-
-    /// Corrects known device-specific declarations in the parsed input layout.
-    pub fn apply_input_quirks(&mut self, vendor_id: u16, product_id: u16, interface_number: u8) {
-        if (vendor_id, product_id, interface_number) != (0x0853, 0x0151, 1) {
-            return;
-        }
-
-        // REALFORCE 91 JP describes its keyboard bitmap as an array.
-        const REALFORCE_BITMAP: ReportField = ReportField {
-            report_id: 2,
-            usage_page: USAGE_PAGE_KEYBOARD,
-            usage_min: 0,
-            usage_max: 0xe7,
-            bit_offset: 8,
-            bit_size: 1,
-            count: 0xe8,
-            flags: 0,
-            logical_min: 0,
-            logical_max: 1,
-        };
-        for field in self.fields[..self.len].iter_mut().flatten() {
-            if *field == REALFORCE_BITMAP {
-                field.flags = FIELD_FLAG_VARIABLE;
-            }
-        }
     }
 
     pub fn report_id_for<'a>(&self, report: &'a [u8]) -> Result<(u8, &'a [u8]), HidReportError> {
@@ -608,6 +595,63 @@ fn decode_consumer<const FIELDS: usize, const EVENTS: usize>(
 mod tests {
     use super::*;
     use crate::usb_hid::test_fixtures;
+
+    #[test]
+    fn normalizes_only_matching_keyboard_array_fields() {
+        let bitmap = ReportField {
+            report_id: 3,
+            usage_page: USAGE_PAGE_KEYBOARD,
+            usage_min: 0x04,
+            usage_max: 0x0b,
+            bit_offset: 0,
+            bit_size: 1,
+            count: 8,
+            flags: 0x40,
+            logical_min: 0,
+            logical_max: 1,
+        };
+        let mut descriptor = HidReportDescriptor::<1>::new(true);
+        descriptor.push(bitmap).unwrap();
+        assert_eq!(
+            descriptor.fields().next().unwrap().flags,
+            bitmap.flags | FIELD_FLAG_VARIABLE
+        );
+
+        for array in [
+            ReportField {
+                usage_page: USAGE_PAGE_BUTTON,
+                ..bitmap
+            },
+            ReportField {
+                bit_size: 8,
+                ..bitmap
+            },
+            ReportField {
+                logical_min: -1,
+                ..bitmap
+            },
+            ReportField {
+                logical_max: 2,
+                ..bitmap
+            },
+            ReportField { count: 7, ..bitmap },
+            ReportField {
+                usage_min: 0x0c,
+                count: 0,
+                ..bitmap
+            },
+            ReportField {
+                usage_min: 0,
+                usage_max: u16::MAX,
+                count: u16::MAX,
+                ..bitmap
+            },
+        ] {
+            let mut descriptor = HidReportDescriptor::<1>::new(true);
+            descriptor.push(array).unwrap();
+            assert_eq!(descriptor.fields().next(), Some(array));
+        }
+    }
 
     #[test]
     fn decodes_boot_keyboard_array_report() {
