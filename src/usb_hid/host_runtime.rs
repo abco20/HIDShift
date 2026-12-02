@@ -64,6 +64,7 @@ impl<const FIELDS: usize, const EVENTS: usize> UsbHidInterfaceRuntimeSession<FIE
                 Err(KeyboardLedOutputError::MissingLedUsages) => {
                     boot_keyboard_led_fallback.then_some(KeyboardLedOutputReport::boot_keyboard())
                 }
+                Err(KeyboardLedOutputError::ReportTooLong) => None,
                 Err(error) => return Err(error.into()),
             }
         } else {
@@ -180,6 +181,33 @@ mod tests {
                     scroll_lock_bit: Some(crate::usb_hid::output::BitPos::new(0, 2)),
                 }),
             })
+        );
+    }
+
+    #[test]
+    fn oversized_led_output_does_not_disable_keyboard_input() {
+        let report_descriptor = [
+            0x05, 1, 0x09, 6, 0xa1, 1, 0x05, 8, 0x09, 2, 0x75, 1, 0x95, 1, 0x91, 2, 0x75, 8, 0x95,
+            8, 0x91, 1, 0xc0,
+        ];
+        let session = UsbHidInterfaceRuntimeSession::<2, 8>::from_source_snapshot(
+            source_snapshot(DeviceId(7), InterfaceId(1), &report_descriptor),
+            descriptor_with_keyboard_only(),
+            true,
+        )
+        .unwrap();
+        assert!(session.led_output().is_none());
+        let report = session
+            .capture_input_report(&[0, 0, 4, 0, 0, 0, 0, 0])
+            .unwrap();
+        assert_eq!(
+            session
+                .input_frame(report)
+                .unwrap()
+                .keyboard
+                .unwrap()
+                .keys_down(),
+            &[crate::input::KeyUsage(4)]
         );
     }
 

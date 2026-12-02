@@ -10,6 +10,11 @@ pub const STORAGE_FLASH_RECORDS_PER_SLOT: usize = STORAGE_FLASH_SLOT_SIZE / STOR
 pub trait StorageSlotBackend {
     fn slot(&self, index: StorageSlotIndex) -> &[u8; STORAGE_IMAGE_LEN];
 
+    /// Reconcile cached records after a flash operation with an uncertain outcome.
+    fn refresh(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Whether the sector has a fresh record available without an erase.
     fn can_append(&self, _index: StorageSlotIndex) -> bool {
         false
@@ -78,10 +83,28 @@ pub fn persist_storage_state<B: StorageSlotBackend>(
     backend: &mut B,
     state: &StorageState,
 ) -> Result<StorageWriteResult, StorageError> {
-    let target = match select_newest_valid_storage_image(
+    let image = encode_storage_image(state)?;
+    backend.refresh()?;
+    let latest = select_newest_valid_storage_image(
         backend.slot(StorageSlotIndex::A),
         backend.slot(StorageSlotIndex::B),
-    ) {
+    );
+    if let Some(slot) = &latest {
+        if slot.image == image {
+            return Ok(StorageWriteResult {
+                index: slot.index,
+                state: state.clone(),
+                image,
+            });
+        }
+        if state.generation == slot.state.generation
+            || !generation_is_newer_or_equal(state.generation, slot.state.generation)
+        {
+            return Err(StorageError::StaleGeneration);
+        }
+    }
+
+    let target = match latest {
         Some(slot) if backend.can_append(slot.index) => slot.index,
         Some(slot) => slot.index.other(),
         None if !backend.can_append(StorageSlotIndex::A)
@@ -92,7 +115,6 @@ pub fn persist_storage_state<B: StorageSlotBackend>(
         None => StorageSlotIndex::A,
     };
 
-    let image = encode_storage_image(state)?;
     backend.write_slot(target, image)?;
     let verified = backend.slot(target);
     // Runtime-only profile state (for example connection and transform state)
@@ -147,7 +169,8 @@ impl StorageFlashLayout {
     }
 
     pub const fn len(&self) -> u32 {
-        self.slot_size * STORAGE_FLASH_SLOT_COUNT as u32
+        self.slot_size
+            .saturating_mul(STORAGE_FLASH_SLOT_COUNT as u32)
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -159,25 +182,28 @@ impl StorageFlashLayout {
     }
 
     pub const fn slot_offset(&self, index: StorageSlotIndex) -> u32 {
-        self.base_offset
-            + match index {
-                StorageSlotIndex::A => 0,
-                StorageSlotIndex::B => self.slot_size,
-            }
+        self.base_offset.saturating_add(match index {
+            StorageSlotIndex::A => 0,
+            StorageSlotIndex::B => self.slot_size,
+        })
     }
 
     pub const fn record_offset(&self, index: StorageSlotIndex, record_index: u32) -> u32 {
-        self.slot_offset(index) + record_index * STORAGE_IMAGE_LEN as u32
+        self.slot_offset(index)
+            .saturating_add(record_index.saturating_mul(STORAGE_IMAGE_LEN as u32))
     }
 
     pub fn validate_for_flash<F>(&self, flash: &F) -> Result<(), StorageError>
     where
         F: embedded_storage::nor_flash::NorFlash,
     {
-        let capacity = flash.capacity() as u32;
+        let end = self
+            .slot_size
+            .checked_mul(STORAGE_FLASH_SLOT_COUNT as u32)
+            .and_then(|len| self.base_offset.checked_add(len))
+            .ok_or(StorageError::FlashLayout)?;
         if self.slot_size < STORAGE_IMAGE_LEN as u32
-            || self.base_offset.checked_add(self.len()).is_none()
-            || self.base_offset + self.len() > capacity
+            || usize::try_from(end).map_or(true, |end| end > flash.capacity())
             || !is_aligned(self.base_offset as usize, F::ERASE_SIZE)
             || !is_aligned(self.slot_size as usize, F::ERASE_SIZE)
             || !self.slot_size.is_multiple_of(STORAGE_IMAGE_LEN as u32)
@@ -198,6 +224,7 @@ pub struct NorFlashStorageBackend<F> {
     layout: StorageFlashLayout,
     slots: [[u8; STORAGE_IMAGE_LEN]; STORAGE_FLASH_SLOT_COUNT],
     next_record: [u32; STORAGE_FLASH_SLOT_COUNT],
+    uncertain_slot: Option<StorageSlotIndex>,
 }
 
 impl<F> NorFlashStorageBackend<F>
@@ -229,6 +256,7 @@ where
             layout,
             slots,
             next_record,
+            uncertain_slot: None,
         })
     }
 
@@ -236,7 +264,12 @@ where
         self.flash
     }
 
+    pub fn needs_recovery(&self) -> bool {
+        self.uncertain_slot.is_some()
+    }
+
     pub fn erase_all(&mut self) -> Result<(), StorageError> {
+        self.refresh()?;
         let newest = select_newest_valid_storage_image(&self.slots[0], &self.slots[1])
             .map_or(StorageSlotIndex::B, |slot| slot.index);
         // If reset is interrupted, leave the newest settings intact until the
@@ -248,12 +281,40 @@ where
     fn erase_slot(&mut self, index: StorageSlotIndex) -> Result<(), StorageError> {
         let slot_number = storage_slot_number(index);
         let offset = self.layout.slot_offset(index);
-        self.slots[slot_number] = [0xff; STORAGE_IMAGE_LEN];
         self.next_record[slot_number] = self.layout.records_per_slot();
-        self.flash
+        if self
+            .flash
             .erase(offset, offset + self.layout.slot_size)
-            .map_err(|_| StorageError::FlashErase)?;
+            .is_err()
+        {
+            self.recover_after_error(index);
+            return Err(StorageError::FlashErase);
+        }
+        self.slots[slot_number] = [0xff; STORAGE_IMAGE_LEN];
         self.next_record[slot_number] = 0;
+        Ok(())
+    }
+
+    fn recover_after_error(&mut self, index: StorageSlotIndex) {
+        self.uncertain_slot = Some(index);
+        let _ = self.refresh();
+    }
+
+    fn program_record(
+        &mut self,
+        offset: u32,
+        image: &[u8; STORAGE_IMAGE_LEN],
+    ) -> Result<(), StorageError> {
+        self.flash
+            .write(offset, image)
+            .map_err(|_| StorageError::FlashWrite)?;
+        let mut verified = [0; STORAGE_IMAGE_LEN];
+        self.flash
+            .read(offset, &mut verified)
+            .map_err(|_| StorageError::FlashRead)?;
+        if &verified != image {
+            return Err(StorageError::FlashVerify);
+        }
         Ok(())
     }
 }
@@ -266,8 +327,30 @@ where
         &self.slots[storage_slot_number(index)]
     }
 
+    fn refresh(&mut self) -> Result<(), StorageError> {
+        let Some(index) = self.uncertain_slot else {
+            return Ok(());
+        };
+        let mut image = [0xff; STORAGE_IMAGE_LEN];
+        let mut next_record = 0;
+        scan_flash_slot(
+            &mut self.flash,
+            &self.layout,
+            index,
+            &mut image,
+            &mut next_record,
+        )?;
+        let slot_number = storage_slot_number(index);
+        self.slots[slot_number] = image;
+        // Keep records consumed by failed writes and keep failed erases non-appendable.
+        self.next_record[slot_number] = self.next_record[slot_number].max(next_record);
+        self.uncertain_slot = None;
+        Ok(())
+    }
+
     fn can_append(&self, index: StorageSlotIndex) -> bool {
-        self.next_record[storage_slot_number(index)] < self.layout.records_per_slot()
+        self.uncertain_slot != Some(index)
+            && self.next_record[storage_slot_number(index)] < self.layout.records_per_slot()
     }
 
     fn write_slot(
@@ -275,6 +358,7 @@ where
         index: StorageSlotIndex,
         image: [u8; STORAGE_IMAGE_LEN],
     ) -> Result<(), StorageError> {
+        self.refresh()?;
         let slot_number = storage_slot_number(index);
         if !self.can_append(index) {
             self.erase_slot(index)?;
@@ -284,15 +368,9 @@ where
             .record_offset(index, self.next_record[slot_number]);
         // A partially programmed record must never be programmed again.
         self.next_record[slot_number] += 1;
-        self.flash
-            .write(offset, &image)
-            .map_err(|_| StorageError::FlashWrite)?;
-        let mut verified = [0u8; STORAGE_IMAGE_LEN];
-        self.flash
-            .read(offset, &mut verified)
-            .map_err(|_| StorageError::FlashRead)?;
-        if verified != image {
-            return Err(StorageError::FlashVerify);
+        if let Err(error) = self.program_record(offset, &image) {
+            self.recover_after_error(index);
+            return Err(error);
         }
         self.slots[slot_number] = image;
         Ok(())
@@ -358,7 +436,7 @@ const fn is_aligned(value: usize, align: usize) -> bool {
     align != 0 && value.is_multiple_of(align)
 }
 
-fn generation_is_newer_or_equal(left: u32, right: u32) -> bool {
+pub(super) fn generation_is_newer_or_equal(left: u32, right: u32) -> bool {
     left.wrapping_sub(right) < 0x8000_0000
 }
 
@@ -367,10 +445,268 @@ pub(super) mod tests {
     use super::*;
     use crate::input_profile::InputIdentity;
     use crate::storage::STORAGE_HEADER_LEN;
-    use core::convert::Infallible;
     use embedded_storage::nor_flash::{
         ErrorType, NorFlash, NorFlashErrorKind, ReadNorFlash, check_erase, check_read, check_write,
     };
+
+    #[test]
+    fn flash_layout_rejects_length_overflow() {
+        let layout = StorageFlashLayout {
+            base_offset: 0,
+            slot_size: u32::MAX,
+        };
+        let flash = TestNorFlash::<{ STORAGE_FLASH_LEN }>::new();
+        assert_eq!(
+            layout.validate_for_flash(&flash),
+            Err(StorageError::FlashLayout)
+        );
+    }
+
+    #[test]
+    fn stale_write_does_not_replace_the_cached_sector_head() {
+        let layout = StorageFlashLayout::new(0);
+        let flash = TestNorFlash::<{ STORAGE_FLASH_LEN }>::new();
+        let mut backend = NorFlashStorageBackend::new(flash, layout).unwrap();
+        let committed = StorageState::new(100);
+        persist_storage_state(&mut backend, &committed).unwrap();
+        assert_eq!(
+            persist_storage_state(&mut backend, &StorageState::new(99)),
+            Err(StorageError::StaleGeneration)
+        );
+        let mut conflict = committed.clone();
+        conflict.global_settings.auto_reconnect = false;
+        assert_eq!(
+            persist_storage_state(&mut backend, &conflict),
+            Err(StorageError::StaleGeneration)
+        );
+        assert_eq!(restore_latest_storage_state(&backend), Some(committed));
+        assert_eq!(backend.flash.write_calls, 1);
+    }
+
+    #[test]
+    fn failing_erase_preserves_the_readable_sector_head() {
+        let layout = StorageFlashLayout::new(0);
+        let flash = TestNorFlash::<{ STORAGE_FLASH_LEN }>::new();
+        let mut backend = NorFlashStorageBackend::new(flash, layout).unwrap();
+        let committed = StorageState::new(100);
+        persist_storage_state(&mut backend, &committed).unwrap();
+        backend.flash.interrupted_erase = Some((1, 0));
+        assert_eq!(backend.erase_all(), Err(StorageError::FlashErase));
+        assert_eq!(restore_latest_storage_state(&backend), Some(committed));
+    }
+
+    #[test]
+    fn verification_read_failure_does_not_hide_a_committed_write() {
+        let layout = StorageFlashLayout::new(0);
+        let flash = TestNorFlash::<{ STORAGE_FLASH_LEN }>::new();
+        let mut backend = NorFlashStorageBackend::new(flash, layout).unwrap();
+        persist_storage_state(&mut backend, &StorageState::new(1)).unwrap();
+        let committed = StorageState::new(2);
+        backend.flash.failed_reads = 1;
+        assert_eq!(
+            persist_storage_state(&mut backend, &committed),
+            Err(StorageError::FlashRead)
+        );
+        assert_eq!(
+            restore_latest_storage_state(&backend),
+            Some(committed.clone())
+        );
+        persist_storage_state(&mut backend, &committed).unwrap();
+        assert_eq!(backend.flash.write_calls, 2);
+    }
+
+    #[test]
+    fn every_torn_write_boundary_recovers_the_last_complete_record() {
+        let layout = StorageFlashLayout::new(0);
+        for writes in [1, 2 * STORAGE_FLASH_RECORDS_PER_SLOT] {
+            let mut initial =
+                NorFlashStorageBackend::new(TestNorFlash::<STORAGE_FLASH_LEN>::new(), layout)
+                    .unwrap();
+            for generation in 1..=writes as u32 {
+                persist_storage_state(&mut initial, &StorageState::new(generation)).unwrap();
+            }
+            let previous = StorageState::new(writes as u32);
+            let next = StorageState::new(previous.generation + 1);
+            let initial = initial.release();
+            for boundary in 0..=STORAGE_IMAGE_LEN {
+                let mut backend = NorFlashStorageBackend::new(initial.clone(), layout).unwrap();
+                backend.flash.interrupted_write = Some(boundary);
+                assert_eq!(
+                    persist_storage_state(&mut backend, &next),
+                    Err(StorageError::FlashWrite)
+                );
+                let expected = if boundary == STORAGE_IMAGE_LEN {
+                    &next
+                } else {
+                    &previous
+                };
+                assert_eq!(
+                    restore_latest_storage_state(&backend).as_ref(),
+                    Some(expected),
+                    "live, boundary {boundary}"
+                );
+                let mut reloaded = NorFlashStorageBackend::new(backend.release(), layout).unwrap();
+                assert_eq!(
+                    restore_latest_storage_state(&reloaded).as_ref(),
+                    Some(expected),
+                    "reboot, boundary {boundary}"
+                );
+                persist_storage_state(&mut reloaded, &next).unwrap();
+                assert_eq!(
+                    restore_latest_storage_state(&reloaded).as_ref(),
+                    Some(&next)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn any_single_bit_flip_in_the_newest_record_falls_back_to_older_records() {
+        let layout = StorageFlashLayout::new(0);
+        let fallback = StorageState::new(u32::MAX);
+        let latest = encode_storage_image(&StorageState::new(0)).unwrap();
+        for older_slot in [StorageSlotIndex::A, StorageSlotIndex::B] {
+            let mut baseline = TestNorFlash::<STORAGE_FLASH_LEN>::new();
+            baseline.seed(
+                layout.record_offset(older_slot, 0),
+                &encode_storage_image(&fallback).unwrap(),
+            );
+            let latest_offset = layout.record_offset(StorageSlotIndex::A, 1);
+            baseline.seed(latest_offset, &latest);
+            for bit in 0..STORAGE_IMAGE_LEN * 8 {
+                let mut flash = baseline.clone();
+                flash.bytes[latest_offset as usize + bit / 8] ^= 1 << (bit % 8);
+                let backend = NorFlashStorageBackend::new(flash, layout).unwrap();
+                assert_eq!(
+                    restore_latest_storage_state(&backend).as_ref(),
+                    Some(&fallback),
+                    "bit {bit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rollover_recovers_from_interrupted_erase_at_every_flash_word() {
+        let layout = StorageFlashLayout::new(0);
+        let mut baseline =
+            NorFlashStorageBackend::new(TestNorFlash::<STORAGE_FLASH_LEN>::new(), layout).unwrap();
+        let previous = StorageState::new(2 * STORAGE_FLASH_RECORDS_PER_SLOT as u32);
+        let next = StorageState::new(previous.generation + 1);
+        for generation in 1..=previous.generation {
+            persist_storage_state(&mut baseline, &StorageState::new(generation)).unwrap();
+        }
+        let baseline = baseline.release();
+        for boundary in
+            (0..=STORAGE_FLASH_SLOT_SIZE).step_by(TestNorFlash::<STORAGE_FLASH_LEN>::WRITE_SIZE)
+        {
+            let mut backend = NorFlashStorageBackend::new(baseline.clone(), layout).unwrap();
+            backend.flash.interrupted_erase = Some((0, boundary));
+            assert_eq!(
+                persist_storage_state(&mut backend, &next),
+                Err(StorageError::FlashErase)
+            );
+            assert_eq!(
+                restore_latest_storage_state(&backend).as_ref(),
+                Some(&previous)
+            );
+            let mut reloaded = NorFlashStorageBackend::new(backend.release(), layout).unwrap();
+            assert_eq!(
+                restore_latest_storage_state(&reloaded).as_ref(),
+                Some(&previous)
+            );
+            persist_storage_state(&mut reloaded, &next).unwrap();
+            assert_eq!(
+                restore_latest_storage_state(&reloaded).as_ref(),
+                Some(&next)
+            );
+        }
+    }
+
+    #[test]
+    fn successive_sector_reuses_remain_ordered_through_generation_wrap() {
+        let layout = StorageFlashLayout::new(0);
+        let mut backend =
+            NorFlashStorageBackend::new(TestNorFlash::<STORAGE_FLASH_LEN>::new(), layout).unwrap();
+        let initial = u32::MAX - 2;
+        let writes = STORAGE_FLASH_RECORDS_PER_SLOT * 40;
+        for step in 0..writes {
+            let state = StorageState::new(initial.wrapping_add(step as u32));
+            let result = persist_storage_state(&mut backend, &state).unwrap();
+            let expected_slot = if (step / STORAGE_FLASH_RECORDS_PER_SLOT).is_multiple_of(2) {
+                StorageSlotIndex::A
+            } else {
+                StorageSlotIndex::B
+            };
+            assert_eq!(result.index, expected_slot);
+            backend = NorFlashStorageBackend::new(backend.release(), layout).unwrap();
+            assert_eq!(restore_latest_storage_state(&backend), Some(state));
+        }
+        assert_eq!(backend.flash.erase_calls, 38);
+    }
+
+    #[test]
+    fn unknown_schema_uses_an_older_valid_record_and_can_recover_from_dual_corruption() {
+        let layout = StorageFlashLayout::new(0);
+        let mut flash = TestNorFlash::<STORAGE_FLASH_LEN>::new();
+        let older = StorageState::new(6);
+        let mut mismatched = encode_storage_image(&StorageState::new(7)).unwrap();
+        mismatched[4..6].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(
+            decode_storage_image(&mismatched),
+            Err(StorageError::UnsupportedVersion)
+        );
+        flash.seed(
+            layout.record_offset(StorageSlotIndex::A, 0),
+            &encode_storage_image(&older).unwrap(),
+        );
+        flash.seed(layout.record_offset(StorageSlotIndex::B, 0), &mismatched);
+        let backend = NorFlashStorageBackend::new(flash, layout).unwrap();
+        assert_eq!(restore_latest_storage_state(&backend), Some(older));
+        let mut flash = backend.release();
+        flash.bytes[0] ^= 1;
+        let mut backend = NorFlashStorageBackend::new(flash, layout).unwrap();
+        assert_eq!(restore_latest_storage_state(&backend), None);
+        let next = StorageState::new(8);
+        persist_storage_state(&mut backend, &next).unwrap();
+        assert_eq!(restore_latest_storage_state(&backend), Some(next));
+    }
+
+    #[test]
+    fn uncertain_sector_is_rescanned_before_choosing_which_sector_to_erase() {
+        let layout = StorageFlashLayout::new(0);
+        let mut backend =
+            NorFlashStorageBackend::new(TestNorFlash::<STORAGE_FLASH_LEN>::new(), layout).unwrap();
+        for generation in 1..=(2 * STORAGE_FLASH_RECORDS_PER_SLOT - 1) as u32 {
+            persist_storage_state(&mut backend, &StorageState::new(generation)).unwrap();
+        }
+
+        let committed = StorageState::new((2 * STORAGE_FLASH_RECORDS_PER_SLOT) as u32);
+        backend.flash.failed_reads = 3;
+        assert_eq!(
+            persist_storage_state(&mut backend, &committed),
+            Err(StorageError::FlashRead)
+        );
+        assert!(backend.needs_recovery());
+        let next = StorageState::new(committed.generation + 1);
+        assert_eq!(
+            persist_storage_state(&mut backend, &next),
+            Err(StorageError::FlashRead)
+        );
+        assert_eq!(backend.flash.erase_calls, 0);
+
+        // The unverified last record filled B. Protect it while reusing A.
+        backend.flash.interrupted_write = Some(1);
+        assert_eq!(
+            persist_storage_state(&mut backend, &next),
+            Err(StorageError::FlashWrite)
+        );
+        assert_eq!(
+            backend.flash.last_erased,
+            Some((0, STORAGE_FLASH_SLOT_SIZE as u32))
+        );
+        assert_eq!(restore_latest_storage_state(&backend), Some(committed));
+    }
 
     #[test]
     fn persistence_verifies_durable_profile_projection_not_live_connection_state() {
@@ -755,6 +1091,9 @@ pub(super) mod tests {
         last_erased: Option<(u32, u32)>,
         last_written: Option<(u32, usize)>,
         corrupt_next_write: bool,
+        interrupted_erase: Option<(usize, usize)>,
+        interrupted_write: Option<usize>,
+        failed_reads: usize,
     }
 
     impl<const SIZE: usize> TestNorFlash<SIZE> {
@@ -766,6 +1105,9 @@ pub(super) mod tests {
                 last_erased: None,
                 last_written: None,
                 corrupt_next_write: false,
+                interrupted_erase: None,
+                interrupted_write: None,
+                failed_reads: 0,
             }
         }
 
@@ -776,14 +1118,18 @@ pub(super) mod tests {
     }
 
     impl<const SIZE: usize> ErrorType for TestNorFlash<SIZE> {
-        type Error = Infallible;
+        type Error = NorFlashErrorKind;
     }
 
     impl<const SIZE: usize> ReadNorFlash for TestNorFlash<SIZE> {
         const READ_SIZE: usize = 1;
 
         fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
-            check_read(self, offset, bytes.len()).map_err(infallible_flash_error)?;
+            check_read(self, offset, bytes.len())?;
+            if self.failed_reads != 0 {
+                self.failed_reads -= 1;
+                return Err(NorFlashErrorKind::Other);
+            }
             let offset = offset as usize;
             bytes.copy_from_slice(&self.bytes[offset..offset + bytes.len()]);
             Ok(())
@@ -799,19 +1145,38 @@ pub(super) mod tests {
         const ERASE_SIZE: usize = STORAGE_FLASH_SLOT_SIZE;
 
         fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
-            check_erase(self, from, to).map_err(infallible_flash_error)?;
+            check_erase(self, from, to)?;
             self.erase_calls += 1;
             self.last_erased = Some((from, to));
+            if let Some((skip, len)) = self.interrupted_erase.as_mut() {
+                if *skip == 0 {
+                    self.bytes[from as usize..from as usize + *len].fill(0xff);
+                    self.interrupted_erase = None;
+                    return Err(NorFlashErrorKind::Other);
+                }
+                *skip -= 1;
+            }
             self.bytes[from as usize..to as usize].fill(0xff);
             Ok(())
         }
 
         fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
-            check_write(self, offset, bytes.len()).map_err(infallible_flash_error)?;
+            check_write(self, offset, bytes.len())?;
             self.write_calls += 1;
             self.last_written = Some((offset, bytes.len()));
             let offset = offset as usize;
-            self.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
+            let prefix_len = self.interrupted_write.take();
+            let programmed = prefix_len.unwrap_or(bytes.len());
+            for (cell, &byte) in self.bytes[offset..offset + programmed]
+                .iter_mut()
+                .zip(bytes)
+            {
+                assert_eq!(*cell, 0xff, "an append must program fresh NOR flash");
+                *cell &= byte;
+            }
+            if prefix_len.is_some() {
+                return Err(NorFlashErrorKind::Other);
+            }
             if self.corrupt_next_write {
                 self.corrupt_next_write = false;
                 self.bytes[offset] ^= 0x01;
@@ -819,10 +1184,6 @@ pub(super) mod tests {
 
             Ok(())
         }
-    }
-
-    fn infallible_flash_error(_: NorFlashErrorKind) -> Infallible {
-        unreachable!("test flash layout should be valid")
     }
 
     #[derive(Clone)]

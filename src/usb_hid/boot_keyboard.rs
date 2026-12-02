@@ -2,7 +2,7 @@ use crate::input::{InputEvent, KeyCode, KeyboardEvent, Modifier};
 
 pub const BOOT_KEYBOARD_REPORT_LEN: usize = 8;
 pub const BOOT_KEYBOARD_KEY_SLOTS: usize = 6;
-pub const MAX_BOOT_KEYBOARD_EVENTS: usize = 14;
+pub const MAX_BOOT_KEYBOARD_EVENTS: usize = u8::BITS as usize + 2 * BOOT_KEYBOARD_KEY_SLOTS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BootKeyboardError {
@@ -55,6 +55,11 @@ impl BootKeyboardReport {
         events: &mut BootKeyboardEvents,
     ) -> Result<(), BootKeyboardError> {
         events.clear();
+        if self.keys.iter().all(|key| matches!(key, 1..=3))
+            || previous.keys.iter().all(|key| matches!(key, 1..=3))
+        {
+            return Err(BootKeyboardError::InvalidKeyArray);
+        }
 
         let mut bit = 0;
         while bit < 8 {
@@ -75,16 +80,22 @@ impl BootKeyboardReport {
             bit += 1;
         }
 
-        for key in previous.keys {
-            if is_real_key(key) && !contains_key(&self.keys, key) {
+        for (index, key) in previous.keys.into_iter().enumerate() {
+            if is_real_key(key)
+                && !previous.keys[..index].contains(&key)
+                && !self.keys.contains(&key)
+            {
                 events.push(InputEvent::Keyboard(KeyboardEvent::Release(
                     KeyCode::HidUsage(key),
                 )))?;
             }
         }
 
-        for key in self.keys {
-            if is_real_key(key) && !contains_key(&previous.keys, key) {
+        for (index, key) in self.keys.into_iter().enumerate() {
+            if is_real_key(key)
+                && !self.keys[..index].contains(&key)
+                && !previous.keys.contains(&key)
+            {
                 events.push(InputEvent::Keyboard(KeyboardEvent::Press(
                     KeyCode::HidUsage(key),
                 )))?;
@@ -168,13 +179,63 @@ const fn is_real_key(key: u8) -> bool {
     key >= 4
 }
 
-fn contains_key(keys: &[u8; BOOT_KEYBOARD_KEY_SLOTS], needle: u8) -> bool {
-    keys.contains(&needle)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emits_the_full_change_between_disjoint_six_key_reports() {
+        let previous = BootKeyboardReport {
+            modifiers: 0,
+            keys: [4, 5, 6, 7, 8, 9],
+        };
+        let current = BootKeyboardReport {
+            modifiers: 0xff,
+            keys: [10, 11, 12, 13, 14, 15],
+        };
+        let mut events = BootKeyboardEvents::new();
+        current.diff_into(&previous, &mut events).unwrap();
+        assert_eq!(events.len(), 20);
+    }
+
+    #[test]
+    fn an_all_rollover_report_does_not_release_held_keys() {
+        let previous = BootKeyboardReport {
+            modifiers: 1,
+            keys: [4, 0, 0, 0, 0, 0],
+        };
+        let current = BootKeyboardReport {
+            modifiers: 0,
+            keys: [1; 6],
+        };
+        let mut events = BootKeyboardEvents::new();
+        assert_eq!(
+            current.diff_into(&previous, &mut events),
+            Err(BootKeyboardError::InvalidKeyArray)
+        );
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn duplicate_slots_emit_one_transition_per_key() {
+        let previous = BootKeyboardReport {
+            modifiers: 0,
+            keys: [4, 4, 0, 0, 0, 0],
+        };
+        let current = BootKeyboardReport {
+            modifiers: 0,
+            keys: [5, 5, 0, 0, 0, 0],
+        };
+        let mut events = BootKeyboardEvents::new();
+        current.diff_into(&previous, &mut events).unwrap();
+        assert_eq!(
+            events.iter().collect::<Vec<_>>(),
+            [
+                InputEvent::Keyboard(KeyboardEvent::Release(KeyCode::HidUsage(4))),
+                InputEvent::Keyboard(KeyboardEvent::Press(KeyCode::HidUsage(5))),
+            ]
+        );
+    }
 
     #[test]
     fn converts_boot_report_bytes_to_internal_press_event() {

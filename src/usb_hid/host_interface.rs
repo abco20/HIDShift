@@ -48,61 +48,65 @@ pub fn select_hid_reader_slot(
     raw_only
 }
 
-pub fn config_descriptor_has_interface_class(config_desc: &[u8], interface_class: u8) -> bool {
-    if config_desc.len() < 9 || config_desc[1] != 0x02 {
-        return false;
-    }
-    let total_len = u16::from_le_bytes([config_desc[2], config_desc[3]]) as usize;
-    if total_len > config_desc.len() {
-        return false;
-    }
+fn config_body(config: &[u8]) -> Result<&[u8], HidInterfaceLookupError> {
+    let &[header_len @ 9..=u8::MAX, 0x02, total_low, total_high, ..] = config else {
+        return Err(HidInterfaceLookupError::InvalidDescriptor);
+    };
+    let total_len = usize::from(u16::from_le_bytes([total_low, total_high]));
+    config
+        .get(usize::from(header_len)..total_len)
+        .ok_or(HidInterfaceLookupError::InvalidDescriptor)
+}
 
-    let mut offset = config_desc[0] as usize;
-    while offset + 2 <= total_len {
-        let len = config_desc[offset] as usize;
-        if len < 2 || offset + len > total_len {
+fn next_descriptor<'a>(body: &mut &'a [u8]) -> Result<&'a [u8], HidInterfaceLookupError> {
+    let &[length @ 2..=u8::MAX, ..] = *body else {
+        return Err(HidInterfaceLookupError::InvalidDescriptor);
+    };
+    let (descriptor, rest) = body
+        .split_at_checked(usize::from(length))
+        .ok_or(HidInterfaceLookupError::InvalidDescriptor)?;
+    *body = rest;
+    Ok(descriptor)
+}
+
+pub fn config_descriptor_has_interface_class(config_desc: &[u8], interface_class: u8) -> bool {
+    let Ok(mut body) = config_body(config_desc) else {
+        return false;
+    };
+    let mut found = false;
+    while !body.is_empty() {
+        let Ok(desc) = next_descriptor(&mut body) else {
             return false;
-        }
-        let desc = &config_desc[offset..offset + len];
-        if desc[1] == 0x04 && len >= 9 && desc[5] == interface_class {
-            return true;
-        }
-        offset += len;
+        };
+        found |= desc[1] == 0x04 && desc.len() >= 9 && desc[5] == interface_class;
     }
-    false
+    found
 }
 
 pub fn find_hid_interfaces<const N: usize>(
     config_desc: &[u8],
 ) -> Result<Vec<HidInterfaceInfo, N>, HidInterfaceLookupError> {
     let mut infos = Vec::new();
-    if config_desc.len() < 9 || config_desc[1] != 0x02 {
-        return Err(HidInterfaceLookupError::InvalidDescriptor);
-    }
-    let total_len = u16::from_le_bytes([config_desc[2], config_desc[3]]) as usize;
-    if total_len > config_desc.len() {
-        return Err(HidInterfaceLookupError::InvalidDescriptor);
-    }
-
-    let mut offset = config_desc[0] as usize;
+    let mut body = config_body(config_desc)?;
     let mut current: Option<HidInterfaceInfo> = None;
 
-    while offset + 2 <= total_len {
-        let len = config_desc[offset] as usize;
-        let dtype = config_desc[offset + 1];
-        if len < 2 || offset + len > total_len {
-            return Err(HidInterfaceLookupError::InvalidDescriptor);
-        }
-        let desc = &config_desc[offset..offset + len];
+    while !body.is_empty() {
+        let desc = next_descriptor(&mut body)?;
+        let len = desc.len();
+        let dtype = desc[1];
 
         match dtype {
             0x04 => {
-                if let Some(info) = current.take() {
+                if let Some(info) = current.take().filter(|info| info.interrupt_in_ep != 0) {
                     infos
                         .push(info)
                         .map_err(|_| HidInterfaceLookupError::TooManyInterfaces)?;
                 }
-                if len >= 9 && desc[5] == 0x03 {
+                if len < 9 {
+                    return Err(HidInterfaceLookupError::InvalidDescriptor);
+                }
+                // SET_CONFIGURATION selects alternate setting zero.
+                if desc[3] == 0 && desc[5] == 0x03 {
                     current = Some(HidInterfaceInfo {
                         interface_number: desc[2],
                         interface_subclass: desc[6],
@@ -120,10 +124,17 @@ pub fn find_hid_interfaces<const N: usize>(
                 }
             }
             0x21 => {
-                if let Some(info) = current.as_mut()
-                    && len >= 9
-                {
-                    info.report_descriptor_len = u16::from_le_bytes([desc[7], desc[8]]);
+                if let Some(info) = current.as_mut() {
+                    let count = *desc
+                        .get(5)
+                        .ok_or(HidInterfaceLookupError::InvalidDescriptor)?;
+                    let entries = desc
+                        .get(6..6 + usize::from(count) * 3)
+                        .ok_or(HidInterfaceLookupError::InvalidDescriptor)?;
+                    info.report_descriptor_len = entries
+                        .chunks_exact(3)
+                        .find(|entry| entry[0] == 0x22)
+                        .map_or(0, |entry| u16::from_le_bytes([entry[1], entry[2]]));
                 }
             }
             0x05 => {
@@ -147,17 +158,13 @@ pub fn find_hid_interfaces<const N: usize>(
             }
             _ => {}
         }
-
-        offset += len;
     }
 
-    if let Some(info) = current.take() {
+    if let Some(info) = current.filter(|info| info.interrupt_in_ep != 0) {
         infos
             .push(info)
             .map_err(|_| HidInterfaceLookupError::TooManyInterfaces)?;
     }
-
-    infos.retain(|info| info.interrupt_in_ep != 0);
 
     Ok(infos)
 }
@@ -165,6 +172,47 @@ pub fn find_hid_interfaces<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_report_descriptor_after_a_physical_descriptor_entry() {
+        let config = [
+            9, 2, 37, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 1, 2, 0, 12, 0x21, 0x11, 1, 0, 2,
+            0x23, 13, 0, 0x22, 91, 0, 7, 5, 0x81, 3, 8, 0, 1,
+        ];
+        let interfaces = find_hid_interfaces::<1>(&config).unwrap();
+        assert_eq!(interfaces[0].report_descriptor_len, 91);
+    }
+
+    #[test]
+    fn inactive_alternates_and_output_only_interfaces_do_not_consume_reader_capacity() {
+        let config = [
+            9, 2, 57, 0, 2, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 0, 0, 0, 7, 5, 0x01, 3, 8, 0, 1, 9,
+            4, 1, 0, 1, 3, 1, 1, 0, 7, 5, 0x81, 3, 8, 0, 1, 9, 4, 1, 1, 1, 3, 1, 1, 0, 7, 5, 0x82,
+            3, 16, 0, 1,
+        ];
+        let interfaces = find_hid_interfaces::<1>(&config).unwrap();
+        assert_eq!(interfaces.len(), 1);
+        assert_eq!(interfaces[0].interrupt_in_ep, 0x81);
+    }
+
+    #[test]
+    fn malformed_configuration_headers_and_partial_descriptors_are_rejected() {
+        for config in [
+            &[0, 2, 9, 0, 0, 1, 0, 0x80, 50][..],
+            &[9, 2, 8, 0, 0, 1, 0, 0x80, 50],
+            &[9, 2, 10, 0, 0, 1, 0, 0x80, 50, 7],
+            &[
+                9, 2, 25, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 0, 3, 1, 1, 0, 7, 0x21, 0x11, 1, 0, 1,
+                0x22,
+            ],
+        ] {
+            assert_eq!(
+                find_hid_interfaces::<1>(config),
+                Err(HidInterfaceLookupError::InvalidDescriptor)
+            );
+            assert!(!config_descriptor_has_interface_class(config, 0x09));
+        }
+    }
 
     #[test]
     fn hid_readers_prefer_a_free_slot_and_reclaim_raw_only_slots_for_standard_input() {

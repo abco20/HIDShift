@@ -48,6 +48,15 @@ impl StorageSlotBackend for FirmwareStorageBackend {
         }
     }
 
+    fn refresh(&mut self) -> Result<(), StorageError> {
+        match self {
+            Self::Flash(backend) if backend.needs_recovery() => {
+                with_flash_access(|| backend.refresh())
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn can_append(&self, index: StorageSlotIndex) -> bool {
         match self {
             Self::Flash(backend) => backend.can_append(index),
