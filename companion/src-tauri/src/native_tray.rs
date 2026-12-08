@@ -1,6 +1,7 @@
 use hidshift::{
     HOST_SLOT_MIN, HostId, ManagementCommand, ManagementOutputTargetStatus, ManagementStatus,
 };
+use hidshift_client::host_index;
 use hidshift_manager_ui::{DestinationId, DestinationRoute, LocalComputer, ready_destinations};
 use tauri::menu::{Menu, MenuItem, Submenu};
 
@@ -27,41 +28,10 @@ pub fn update(app: &tauri::AppHandle, state: TraySnapshot<'_>) {
     append_item(app, &menu, "connection-status", status_text, false);
 
     if let Some((status, output)) = state.status.zip(state.output) {
-        let names =
-            core::array::from_fn(|index| state.host_names[index].clone().unwrap_or_default());
-        let output = exclude_paused_ble_routes(output, status);
-        for destination in ready_destinations(status, output, &names, Some(state.computer)) {
-            let (id, route) = match destination.id {
-                DestinationId::ThisComputer => {
-                    ("target-this-computer".into(), destination.preferred_route())
-                }
-                DestinationId::Wired => ("target-wired".into(), Some(DestinationRoute::Wired)),
-                DestinationId::Ble(host) => (
-                    format!("target-ble-{}", host.0),
-                    Some(DestinationRoute::Ble(host)),
-                ),
-            };
-            let Some(route) = route else { continue };
-            let route_text = match destination.active_route {
-                Some(DestinationRoute::Wired) => "USB",
-                Some(DestinationRoute::Ble(_)) => "Bluetooth",
-                None if destination.wired => "USB",
-                None => "Bluetooth",
-            };
-            let selected = if destination.selected { "✓ " } else { "" };
-            let text = if destination.this_computer {
-                format!("{selected}このPC · {} ({route_text})", destination.name)
-            } else if matches!(route, DestinationRoute::Wired) {
-                format!("{selected}有線USB")
-            } else {
-                let label = if destination.name.is_empty() {
-                    "接続先"
-                } else {
-                    &destination.name
-                };
-                format!("{selected}{label} ({route_text})")
-            };
-            append_item(app, &menu, id, text, !destination.selected);
+        for (id, label, enabled) in
+            ready_destination_items(status, output, state.host_names, state.computer)
+        {
+            append_item(app, &menu, id, label, enabled);
         }
     }
     if let Some(status) = state.status {
@@ -82,7 +52,57 @@ pub fn update(app: &tauri::AppHandle, state: TraySnapshot<'_>) {
     let _ = tray.set_menu(Some(menu));
 }
 
-fn host_connection_items(
+pub(crate) fn ready_destination_items(
+    status: ManagementStatus,
+    output: ManagementOutputTargetStatus,
+    host_names: &[Option<String>; 4],
+    computer: &LocalComputer,
+) -> impl Iterator<Item = (String, String, bool)> {
+    let names = core::array::from_fn(|index| host_names[index].clone().unwrap_or_default());
+    let output = exclude_paused_ble_routes(output, status);
+    ready_destinations(status, output, &names, Some(computer))
+        .into_iter()
+        .filter_map(move |destination| {
+            let route = destination
+                .active_route
+                .or_else(|| destination.preferred_route())?;
+            let route_text = match route {
+                DestinationRoute::Wired => "USB",
+                DestinationRoute::Ble(_) => "Bluetooth",
+            };
+            let selected = if destination.selected { "✓ " } else { "" };
+            let (id, label) = match destination.id {
+                DestinationId::ThisComputer => {
+                    let name = match route {
+                        DestinationRoute::Ble(host) => host_index(host)
+                            .map(|index| names[index].as_str())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or(&destination.name),
+                        DestinationRoute::Wired => &destination.name,
+                    };
+                    (
+                        "target-this-computer".into(),
+                        format!("{selected}このPC · {name} ({route_text})"),
+                    )
+                }
+                DestinationId::Wired => ("target-wired".into(), format!("{selected}有線USB")),
+                DestinationId::Ble(host) => {
+                    let name = if destination.name.is_empty() {
+                        "接続先"
+                    } else {
+                        &destination.name
+                    };
+                    (
+                        format!("target-ble-{}", host.0),
+                        format!("{selected}{name} ({route_text})"),
+                    )
+                }
+            };
+            Some((id, label, !destination.selected))
+        })
+}
+
+pub(crate) fn host_connection_items(
     status: ManagementStatus,
     names: &[Option<String>; 4],
     connection_revision: u64,

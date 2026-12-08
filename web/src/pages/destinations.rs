@@ -1,12 +1,14 @@
 use hidshift::{
-    HostId, ManagementCommand, ManagementHostName, ManagementHostStatus, ManagementOutputTarget,
-    ManagementStatus, OutputTarget, OutputTargetAvailability, SettingTarget,
+    HostId, MANAGEMENT_HOST_NAME_LEN, ManagementCommand, ManagementHostName, ManagementHostStatus,
+    ManagementOutputTarget, ManagementProtocolError, ManagementStatus, OutputTarget,
+    OutputTargetAvailability, SettingTarget,
 };
 use hidshift_client::host_index;
 use hidshift_manager_ui::{
     DestinationRoute, ready_routes, select_destination_command as select_route_command,
 };
 use leptos::prelude::*;
+use leptos::{ev, html};
 
 use super::host_connection::{ConnectionState, connection_button, ready_output, unready_hosts};
 use crate::app::{
@@ -18,6 +20,24 @@ use crate::state::{AppState, Locale};
 
 pub(crate) fn destinations_page(state: AppState, send: CommandSender) -> impl IntoView {
     let locale = state.locale.get();
+    let rename = HostRename {
+        draft: RwSignal::new(None),
+        names: state.names,
+        busy: state.busy,
+        locale,
+    };
+    let status = state.status;
+    Effect::new(move |_| {
+        let status = status.get();
+        let slot = rename
+            .draft
+            .with_untracked(|draft| draft.as_ref().and_then(|draft| host_index(draft.host)));
+        if let Some(index) = slot
+            && !status.is_some_and(|status| status.hosts[index].known)
+        {
+            rename.draft.set(None);
+        }
+    });
     let cancel_send = send.clone();
     let wired_state = state.clone();
     let route_state = state.clone();
@@ -41,17 +61,22 @@ pub(crate) fn destinations_page(state: AppState, send: CommandSender) -> impl In
         {move || wired_destination_section(wired_state.clone(), locale)}
         <section class="section">
             <div class="section-heading"><h2>{text(locale, "送信可能な経路", "Ready routes")}</h2></div>
-            <div class="row-list">{move || destination_route_rows(route_state.clone(), route_send.clone(), locale)}</div>
+            <div class="row-list">{move || destination_route_rows(route_state.clone(), route_send.clone(), rename, locale)}</div>
         </section>
         <section class="section">
             <div class="section-heading"><h2>{text(locale, "登録済み", "Registered")}</h2></div>
-            <div class="row-list">{move || registered_destination_rows(registered_state.clone(), registered_send.clone(), locale)}</div>
+            <div class="row-list">{move || registered_destination_rows(registered_state.clone(), registered_send.clone(), rename, locale)}</div>
         </section>
         {destination_settings(state, locale)}
     }
 }
 
-fn destination_route_rows(state: AppState, send: CommandSender, locale: Locale) -> impl IntoView {
+fn destination_route_rows(
+    state: AppState,
+    send: CommandSender,
+    rename: HostRename,
+    locale: Locale,
+) -> impl IntoView {
     let Some(status) = state.status.get() else {
         return view! { <div class="empty-row">{text(locale, "HIDShiftへ接続してください", "Connect to HIDShift")}</div> }.into_any();
     };
@@ -59,12 +84,8 @@ fn destination_route_rows(state: AppState, send: CommandSender, locale: Locale) 
         return view! { <div class="empty-row">{text(locale, "出力状態を確認中", "Waiting for output status")}</div> }.into_any();
     };
     let local = local_computer(&state);
-    let routes = ready_routes(
-        status,
-        ready_output(status, output),
-        &state.names.get(),
-        local.as_ref(),
-    );
+    let names = state.names.get();
+    let routes = ready_routes(status, ready_output(status, output), &names, local.as_ref());
     if routes.is_empty() {
         return view! { <div class="empty-row">{text(locale, "送信可能な経路はありません", "No ready routes")}</div> }.into_any();
     }
@@ -74,15 +95,20 @@ fn destination_route_rows(state: AppState, send: CommandSender, locale: Locale) 
         .map(|route_view| {
             let route = route_view.route;
             let command = select_route_command(route);
+            let ble_slot = match route {
+                DestinationRoute::Ble(host) => host_index(host).map(|index| (host, index)),
+                DestinationRoute::Wired => None,
+            };
             let title = if route_view.this_computer {
-                this_computer_title(&route_view.name, locale)
+                let name = ble_slot
+                    .map(|(_, index)| names[index].as_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(&route_view.name);
+                this_computer_title(name, locale)
             } else {
                 match route {
                     DestinationRoute::Wired => text(locale, "有線USB", "Wired USB").into(),
-                    DestinationRoute::Ble(host) if route_view.name.is_empty() => {
-                        format!("{} {}", text(locale, "接続先", "Destination"), host.0)
-                    }
-                    DestinationRoute::Ble(_) => route_view.name,
+                    DestinationRoute::Ble(host) => host_name(host, &names, locale),
                 }
             };
             let route_label = match route {
@@ -93,13 +119,15 @@ fn destination_route_rows(state: AppState, send: CommandSender, locale: Locale) 
             let selected = route_view.selected;
             let busy = state.busy;
             let send = send.clone();
-            let connection = match route {
-                DestinationRoute::Ble(host) => host_index(host)
-                    .map(|index| connection_button(host, status.hosts[index], busy, send.clone(), locale)),
-                DestinationRoute::Wired => None,
-            };
+            let connection = ble_slot.map(|(host, index)| {
+                connection_button(host, status.hosts[index], busy, send.clone(), locale)
+            });
+            let rename_host = ble_slot
+                .filter(|&(_, index)| status.hosts[index].known)
+                .map(|(host, _)| host);
+            let editor = rename_host.map(|host| rename.editor(host, send.clone()));
             view! {
-                <div class="row has-actions">
+                <div class="row has-actions" class:editing-name=move || rename_host.is_some_and(|host| rename.is_editing(host))>
                     <span class:active=active class="row-icon"><DestinationIcon/></span>
                     <div class="row-copy">
                         <strong>{title}</strong>
@@ -120,7 +148,9 @@ fn destination_route_rows(state: AppState, send: CommandSender, locale: Locale) 
                     <div class="row-actions">
                         <button class="secondary compact" disabled=move || busy.get() || selected on:click=move |_| send(command)>{if selected { text(locale, "選択中", "Selected") } else { text(locale, "選択", "Select") }}</button>
                         {connection}
+                        {rename_host.map(|host| rename.button(host))}
                     </div>
+                    {editor}
                 </div>
             }
         })
@@ -174,6 +204,7 @@ fn destination_settings(state: AppState, locale: Locale) -> impl IntoView {
 fn registered_destination_rows(
     state: AppState,
     send: CommandSender,
+    rename: HostRename,
     locale: Locale,
 ) -> impl IntoView {
     let Some(status) = state.status.get() else {
@@ -186,17 +217,16 @@ fn registered_destination_rows(
         .get()
         .map(|output| ready_output(status, output));
     let rows = unready_hosts(status, output.map_or(0, |value| value.ready_ble_mask))
-        .map(|(index, host)| {
+        .map(|(index, flags)| {
+            let host = HostId((index + 1) as u8);
             destination_row(
-                index,
                 host,
-                output.is_some_and(|value| {
-                    value.selected == ManagementOutputTarget::Ble(HostId((index + 1) as u8))
-                }),
-                names[index].clone(),
+                flags,
+                output.is_some_and(|value| value.selected == ManagementOutputTarget::Ble(host)),
+                host_name(host, &names, locale),
                 timings[index],
-                state.busy,
                 send.clone(),
+                rename,
                 locale,
             )
         })
@@ -210,45 +240,143 @@ fn registered_destination_rows(
 
 #[allow(clippy::too_many_arguments)]
 fn destination_row(
-    index: usize,
+    host: HostId,
     flags: ManagementHostStatus,
     selected: bool,
-    name: String,
+    title: String,
     timing: Option<hidshift::ManagementHostTiming>,
-    busy: RwSignal<bool>,
     send: CommandSender,
+    rename: HostRename,
     locale: Locale,
 ) -> impl IntoView {
-    let host = HostId((index + 1) as u8);
-    let title = if name.is_empty() {
-        format!("{} {}", text(locale, "接続先", "Destination"), host.0)
-    } else {
-        name
-    };
-    let rename_send = send.clone();
     let forget_send = send.clone();
+    let editor = rename.editor(host, send.clone());
+    let busy = rename.busy;
     view! {
-        <div class="row has-actions">
+        <div class="row has-actions" class:editing-name=move || rename.is_editing(host)>
             <span class="row-icon"><DestinationIcon/></span>
-            <div class="row-copy"><strong>{title.clone()}</strong><small>{timing.map(|value| format!("{}s · 0x{:02x}", value.last_connected_seconds, value.last_disconnect_reason)).unwrap_or_else(|| format!("ID {}", host.0))}</small></div>
+            <div class="row-copy"><strong>{title}</strong><small>{timing.map(|value| format!("{}s · 0x{:02x}", value.last_connected_seconds, value.last_disconnect_reason)).unwrap_or_else(|| format!("ID {}", host.0))}</small></div>
             <div class="row-meta">{ConnectionState::for_unready_host(flags).badge(locale)}{selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}</div>
             <div class="row-actions">
                 {connection_button(host, flags, busy, send, locale)}
-                <button class="quiet compact" disabled=move || busy.get() on:click=move |_| {
-                    let Some(window) = web_sys::window() else { return; };
-                    if let Ok(Some(value)) = window.prompt_with_message_and_default(text(locale, "表示名", "Display name"), &title)
-                        && let Ok(name) = ManagementHostName::from_ascii(value.trim())
-                    {
-                        rename_send(ManagementCommand::SetHostName { host_id: host, name });
-                    }
-                }>{text(locale, "名前", "Rename")}</button>
+                {rename.button(host)}
                 <button class="danger compact" disabled=move || busy.get() on:click=move |_| {
                     let confirmed = web_sys::window().and_then(|window| window.confirm_with_message(text(locale, "この接続先の登録を解除しますか？", "Forget this destination?")).ok()).unwrap_or(false);
                     if confirmed { forget_send(ManagementCommand::ForgetHost(host)); }
                 }>{text(locale, "登録解除", "Forget")}</button>
             </div>
+            {editor}
         </div>
     }
+}
+
+#[derive(Clone, Copy)]
+struct HostRename {
+    draft: RwSignal<Option<RenameDraft>>,
+    names: RwSignal<[String; 4]>,
+    busy: RwSignal<bool>,
+    locale: Locale,
+}
+
+struct RenameDraft {
+    host: HostId,
+    value: String,
+    invalid: bool,
+}
+
+impl HostRename {
+    fn is_editing(self, host: HostId) -> bool {
+        self.draft
+            .with(|draft| draft.as_ref().is_some_and(|draft| draft.host == host))
+    }
+
+    fn button(self, host: HostId) -> impl IntoView {
+        let input_id = rename_input_id(host);
+        view! {
+            <button type="button" class="quiet compact"
+                aria-expanded=move || self.is_editing(host).to_string()
+                aria-controls=input_id
+                disabled=move || self.busy.get() || self.is_editing(host)
+                on:click=move |_| {
+                    let Some(index) = host_index(host) else { return; };
+                    let value = self.names.with_untracked(|names| names[index].clone());
+                    self.draft.set(Some(RenameDraft { host, value, invalid: false }));
+                }>{text(self.locale, "名前", "Rename")}</button>
+        }
+    }
+
+    fn editor(self, host: HostId, send: CommandSender) -> impl IntoView {
+        view! {
+            <Show when=move || self.is_editing(host)>
+                {
+                    let send = send.clone();
+                    let input = NodeRef::<html::Input>::new();
+                    input.on_load(|input| { let _ = input.focus(); });
+                    let input_id = rename_input_id(host);
+                    let error_id = format!("{input_id}-error");
+                    let invalid = move || self.draft.with(|draft| draft.as_ref().is_some_and(|draft| draft.invalid));
+                    let error_description = error_id.clone();
+                    view! {
+                        <form class="rename-form" on:submit=move |event: ev::SubmitEvent| {
+                            event.prevent_default();
+                            if self.busy.get_untracked() { return; }
+                            let Some(input) = input.get_untracked() else { return; };
+                            match rename_command(host, &input.value()) {
+                                Ok(command) => {
+                                    self.draft.set(None);
+                                    send(command);
+                                }
+                                Err(_) => {
+                                    self.draft.update(|draft| {
+                                        if let Some(draft) = draft { draft.invalid = true; }
+                                    });
+                                    let _ = input.focus();
+                                }
+                            }
+                        } on:keydown=move |event: ev::KeyboardEvent| {
+                            if event.key() == "Escape" && !event.is_composing() {
+                                event.prevent_default();
+                                self.draft.set(None);
+                            }
+                        }>
+                            <input type="text" id=input_id node_ref=input maxlength=MANAGEMENT_HOST_NAME_LEN
+                                aria-label=text(self.locale, "表示名", "Display name")
+                                aria-invalid=move || invalid().to_string()
+                                aria-describedby=move || invalid().then(|| error_description.clone())
+                                prop:value=self.draft.with_untracked(|draft| draft.as_ref().map(|draft| draft.value.clone()).unwrap_or_default())
+                                on:input=move |event| self.draft.update(|draft| {
+                                    if let Some(draft) = draft {
+                                        draft.value = event_target_value(&event);
+                                        draft.invalid = false;
+                                    }
+                                })/>
+                            <button type="submit" class="compact" disabled=move || self.busy.get()>{text(self.locale, "保存", "Save")}</button>
+                            <button type="button" class="secondary compact" on:click=move |_| self.draft.set(None)>{text(self.locale, "キャンセル", "Cancel")}</button>
+                            {move || invalid().then(|| view! {
+                                <p class="rename-error" id=error_id.clone() role="alert">{text(self.locale, "半角英数字・記号12文字以内で入力してください", "Use up to 12 printable ASCII characters")}</p>
+                            })}
+                        </form>
+                    }
+                }
+            </Show>
+        }
+    }
+}
+
+fn rename_input_id(host: HostId) -> String {
+    format!("destination-name-{}", host.0)
+}
+
+fn rename_command(
+    host_id: HostId,
+    value: &str,
+) -> Result<ManagementCommand, ManagementProtocolError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(ManagementProtocolError::InvalidArgument);
+    }
+    let name = ManagementHostName::from_ascii(value)?;
+    Ok(ManagementCommand::SetHostName { host_id, name })
 }
 
 fn wired_destination_section(state: AppState, locale: Locale) -> impl IntoView {
@@ -282,6 +410,30 @@ fn first_empty_host(status: ManagementStatus) -> Option<HostId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_command_preserves_printable_ascii_and_trims_edges() {
+        for (input, expected) in [
+            ("Desk PC #12!", "Desk PC #12!"),
+            (" \tDesk PC\n", "Desk PC"),
+        ] {
+            assert_eq!(
+                rename_command(HostId(2), input),
+                Ok(ManagementCommand::SetHostName {
+                    host_id: HostId(2),
+                    name: ManagementHostName::from_ascii(expected).unwrap(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn rename_command_rejects_invalid_names() {
+        for input in ["1234567890123", "作業PC", "Desk\tPC", "", " \t "] {
+            assert!(rename_command(HostId(1), input).is_err(), "{input:?}");
+        }
+    }
+
     #[test]
     fn empty_slot_selection_uses_first_available_slot() {
         let mut status = ManagementStatus::empty(4);

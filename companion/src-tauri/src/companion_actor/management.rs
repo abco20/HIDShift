@@ -1,8 +1,55 @@
 use btleplug::api::{Peripheral as _, WriteType};
-use hidshift::{MANAGEMENT_EVENT_UUID, MANAGEMENT_RESPONSE_UUID, ManagementClientSession};
+use hidshift::{
+    MANAGEMENT_EVENT_UUID, MANAGEMENT_RESPONSE_UUID, ManagementClientSession, ManagementHostInfo,
+};
 use uuid::Uuid;
 
 use super::*;
+
+impl HostNames {
+    fn clear(&mut self, index: usize) {
+        self.values[index] = None;
+        self.manually_named[index] = false;
+        self.loaded[index] = false;
+    }
+
+    pub(super) fn initial_name_command(
+        &self,
+        host_id: HostId,
+        hostname: &str,
+    ) -> Option<ManagementCommand> {
+        let index = host_index(host_id)?;
+        if !self.loaded[index] || self.manually_named[index] {
+            return None;
+        }
+        let name = firmware_host_name(hostname)?;
+        Some(ManagementCommand::SetHostName { host_id, name })
+    }
+
+    fn observe(&mut self, info: ManagementHostInfo, queued: &mut VecDeque<QueuedRequest>) -> bool {
+        let Some(index) = host_index(info.host_id) else {
+            return false;
+        };
+        let name = core::str::from_utf8(info.name.as_bytes())
+            .ok()
+            .map(str::to_owned);
+        // HostInfo shares the low name-source bit with reconnect_paused.
+        let manually_named = info.name_source & 0b10 != 0;
+        let changed = self.values[index] != name || self.manually_named[index] != manually_named;
+        self.values[index] = name;
+        self.manually_named[index] = manually_named;
+        self.loaded[index] = true;
+        if manually_named {
+            // A hostname initialization queued before this acknowledgement would overwrite the rename.
+            queued.retain(|request| {
+                !(request.internal
+                    && matches!(request.command,
+                    ManagementCommand::SetHostName { host_id, .. } if host_id == info.host_id))
+            });
+        }
+        changed
+    }
+}
 
 impl QueuedRequest {
     fn internal(command: ManagementCommand, automatic_route: Option<AutomaticRouteSwitch>) -> Self {
@@ -163,7 +210,7 @@ impl CompanionActor {
         }
         self.management_revision = self.management_revision.wrapping_add(1);
         self.cache.invalidate_inventory();
-        self.host_info_loaded = [false; 4];
+        self.host_names.loaded = [false; 4];
         self.publish_snapshot();
         self.queue_summary().await;
     }
@@ -276,10 +323,8 @@ impl CompanionActor {
                 let changed = self.status != Some(status);
                 for (index, host) in status.hosts.iter().enumerate() {
                     if !host.known {
-                        self.host_names[index] = None;
-                        self.host_info_loaded[index] = false;
-                        self.host_name_sources[index] = 0;
-                    } else if !self.host_info_loaded[index] {
+                        self.host_names.clear(index);
+                    } else if !self.host_names.loaded[index] {
                         let command = ManagementCommand::GetHostInfo(HostId(index as u8 + 1));
                         // A WebView request already queued for this slot can supply the name.
                         if !self.queued.iter().any(|request| request.command == command) {
@@ -313,18 +358,11 @@ impl CompanionActor {
                 self.maybe_sync_local_computer_metadata();
             }
             ManagementResponsePayload::HostInfo(info) => {
-                if let Some(index) = host_index(info.host_id) {
-                    let name = core::str::from_utf8(info.name.as_bytes())
-                        .ok()
-                        .map(str::to_owned);
-                    let changed = self.host_names[index] != name;
-                    self.host_names[index] = name;
-                    self.host_name_sources[index] = info.name_source;
-                    self.host_info_loaded[index] = true;
-                    self.maybe_write_local_host_name();
-                    if changed {
-                        self.publish_snapshot();
-                    }
+                // SetHostName returns the saved HostInfo before the command reply goes to the caller.
+                let changed = self.host_names.observe(info, &mut self.queued);
+                self.maybe_write_local_host_name();
+                if changed {
+                    self.publish_snapshot();
                 }
             }
             _ => {}
@@ -373,7 +411,97 @@ pub(super) fn parse_uuid(value: &str) -> Result<Uuid, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hidshift::{ManagementUsbPresentationKind, OutputTargetAvailability};
+    use hidshift::{ManagementHostName, ManagementUsbPresentationKind, OutputTargetAvailability};
+
+    #[test]
+    fn rename_acknowledgement_updates_tray_names_and_prevents_local_overwrite() {
+        let host = HostId(2);
+        let mut status = ManagementStatus::empty(4);
+        status.hosts[1].known = true;
+        status.hosts[1].bonded = true;
+        status.hosts[1].connected = true;
+        let mut names = HostNames::default();
+        let mut queued = VecDeque::new();
+        names.observe(
+            ManagementHostInfo {
+                host_id: host,
+                status: status.hosts[1],
+                name: ManagementHostName::from_ascii("Previous").unwrap(),
+                name_source: 1,
+            },
+            &mut queued,
+        );
+        let auto_name = names.initial_name_command(host, "OS hostname").unwrap();
+        queued.push_back(QueuedRequest::internal(auto_name, None));
+        queued.push_back(QueuedRequest::internal(ManagementCommand::GetStatus, None));
+
+        let name = ManagementHostName::from_ascii("Work PC").unwrap();
+        let mut paused = status.hosts[1];
+        paused.connected = false;
+        paused.reconnect_paused = true;
+        let response = ManagementResponse {
+            request_id: 1,
+            result: ManagementResult::Ok,
+            payload: ManagementResponsePayload::HostInfo(ManagementHostInfo {
+                host_id: host,
+                status: paused,
+                name,
+                name_source: 2,
+            }),
+        };
+        let decoded = ManagementResponse::decode(&response.encode()).unwrap();
+        let ManagementResponsePayload::HostInfo(info) = decoded.payload else {
+            unreachable!();
+        };
+        assert!(names.observe(info, &mut queued));
+
+        assert_eq!(names.values, [None, Some("Work PC".into()), None, None]);
+        assert_eq!(names.initial_name_command(host, "OS hostname"), None);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].command, ManagementCommand::GetStatus);
+        let mut computer = LocalComputer {
+            identity: LocalComputerIdentity {
+                ble_host: Some(host),
+                wired: false,
+            },
+            metadata: local_computer_metadata(),
+        };
+        computer.metadata.name = "OS hostname".into();
+        let output = ManagementOutputTargetStatus {
+            selected: ManagementOutputTarget::Ble(host),
+            active: Some(ManagementOutputTarget::Ble(host)),
+            availability: OutputTargetAvailability::Ready,
+            wired_ready: false,
+            ready_ble_mask: 0b10,
+            effective_presentation: ManagementUsbPresentationKind::Fallback,
+            mirror_configured: false,
+            operation_id: 0,
+        };
+        assert_eq!(
+            crate::native_tray::ready_destination_items(status, output, &names.values, &computer)
+                .collect::<Vec<_>>(),
+            [(
+                "target-this-computer".into(),
+                "✓ このPC · Work PC (Bluetooth)".into(),
+                false
+            )]
+        );
+        assert_eq!(
+            crate::native_tray::host_connection_items(status, &names.values, 5),
+            [(
+                "host-disconnect-2-5".into(),
+                "Work PC (接続済み) · 切断".into()
+            )]
+        );
+        status.hosts[1] = paused;
+        assert_eq!(
+            crate::native_tray::host_connection_items(status, &names.values, 5),
+            [(
+                "host-connect-2-5".into(),
+                "Work PC (再接続停止中) · 接続".into()
+            )]
+        );
+    }
 
     #[test]
     fn host_connection_writes_prioritize_output_readback() {

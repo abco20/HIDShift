@@ -78,6 +78,13 @@ struct QueuedRequest {
     automatic_route: Option<AutomaticRouteSwitch>,
 }
 
+#[derive(Default)]
+struct HostNames {
+    values: [Option<String>; 4],
+    manually_named: [bool; 4],
+    loaded: [bool; 4],
+}
+
 /// Fails every queued request; callers hold their replies until answered.
 fn reject_requests(queued: &mut VecDeque<QueuedRequest>, error: &str) {
     for QueuedRequest { reply, .. } in queued.drain(..) {
@@ -98,7 +105,7 @@ pub struct CompanionActor {
     current_request: Option<QueuedRequest>,
     queued: VecDeque<QueuedRequest>,
     cache: ManagementCache,
-    host_names: [Option<String>; 4],
+    host_names: HostNames,
     computer_target_links: bool,
     reconnect_deadline: Option<tokio::time::Instant>,
     reconnect_backoff: ReconnectBackoff,
@@ -108,8 +115,6 @@ pub struct CompanionActor {
     response_read: Option<tokio::task::JoinHandle<Result<Vec<u8>, String>>>,
     status: Option<ManagementStatus>,
     output_status: Option<ManagementOutputTargetStatus>,
-    host_name_sources: [u8; 4],
-    host_info_loaded: [bool; 4],
     computer_metadata: LocalComputerMetadata,
     local_ble_host: Option<HostId>,
     local_wired_present: bool,
@@ -180,7 +185,7 @@ impl CompanionActor {
             current_request: None,
             queued: VecDeque::new(),
             cache: ManagementCache::default(),
-            host_names: core::array::from_fn(|_| None),
+            host_names: HostNames::default(),
             computer_target_links: false,
             reconnect_deadline: None,
             reconnect_backoff: ReconnectBackoff::new(),
@@ -190,8 +195,6 @@ impl CompanionActor {
             response_read: None,
             status: None,
             output_status: None,
-            host_name_sources: [0; 4],
-            host_info_loaded: [false; 4],
             computer_metadata: local_computer_metadata(),
             local_ble_host: None,
             local_wired_present: false,
@@ -409,8 +412,6 @@ impl CompanionActor {
         self.output_status = None;
         self.auto_notification = None;
         self.host_names = Default::default();
-        self.host_name_sources = [0; 4];
-        self.host_info_loaded = [false; 4];
         self.host_name_write_attempted = None;
         self.push_internal(ManagementCommand::GetClientSession);
         self.push_internal(ManagementCommand::GetSchema);
@@ -442,7 +443,7 @@ impl CompanionActor {
             output_status: self.output_status.map(|value| {
                 snapshot_response(ManagementResponsePayload::OutputTargetStatus(value))
             }),
-            host_names: self.host_names.clone(),
+            host_names: self.host_names.values.clone(),
             connection_kind,
             connection_label,
             computer: (&self.local_computer()).into(),
@@ -463,7 +464,7 @@ impl CompanionActor {
                 connection_revision: self.connection_revision,
                 status: self.status,
                 output: self.output_status,
-                host_names: &self.host_names,
+                host_names: &self.host_names.values,
                 computer: &self.local_computer(),
             },
         );
@@ -541,17 +542,12 @@ impl CompanionActor {
     fn observe_local_host_registration(&mut self, status: ManagementStatus) {
         let previous = self.local_ble_host;
         self.local_ble_host = retain_registered_local_host(status, self.local_ble_host);
-        let Some(forgotten) = previous.filter(|_| self.local_ble_host.is_none()) else {
+        if previous.is_none() || self.local_ble_host.is_some() {
             return;
-        };
+        }
         self.host_name_write_attempted = None;
         self.wired_host_link.reset();
         self.computer_metadata_registration.reset();
-        if let Some(index) = host_index(forgotten) {
-            self.host_names[index] = None;
-            self.host_name_sources[index] = 0;
-            self.host_info_loaded[index] = false;
-        }
         self.identity_probe_due = tokio::time::Instant::now();
     }
 
@@ -594,21 +590,15 @@ impl CompanionActor {
         let Some(host) = self.local_ble_host else {
             return;
         };
-        let Some(index) = host_index(host) else {
-            return;
-        };
-        if !self.host_info_loaded[index]
-            || self.host_name_sources[index] == 2
-            || self.host_name_write_attempted == Some(host)
-        {
+        if self.host_name_write_attempted == Some(host) {
             return;
         }
-        self.host_name_write_attempted = Some(host);
-        if let Some(name) = firmware_host_name(&self.computer_metadata.name) {
-            self.push_internal(ManagementCommand::SetHostName {
-                host_id: host,
-                name,
-            });
+        if let Some(command) = self
+            .host_names
+            .initial_name_command(host, &self.computer_metadata.name)
+        {
+            self.host_name_write_attempted = Some(host);
+            self.push_internal(command);
         }
     }
 
@@ -701,7 +691,7 @@ impl CompanionActor {
 
     fn host_label(&self, host: HostId) -> String {
         host_index(host)
-            .and_then(|index| self.host_names[index].clone())
+            .and_then(|index| self.host_names.values[index].clone())
             .unwrap_or_else(|| format!("スロット {}", host.0))
     }
 
