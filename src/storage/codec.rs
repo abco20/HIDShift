@@ -700,6 +700,14 @@ mod tests {
         let settings = &mut state.input_profiles.get_mut(id).unwrap().settings;
         settings.physical_layout = PhysicalKeyboardLayout::JapaneseJis;
         settings.mouse_sensitivity_percent = 175;
+        settings.key_corrections[0] = KeyRemap {
+            from: crate::input::KeyUsage(0x39),
+            to: crate::input::KeyUsage(0xe0),
+        };
+        settings.key_corrections[1] = KeyRemap {
+            from: crate::input::KeyUsage(0xe7),
+            to: crate::input::KeyUsage(0x39),
+        };
         settings.consumer_corrections[0] = ConsumerRemap {
             from: crate::input::ConsumerUsage(0x0e9),
             to: crate::input::ConsumerUsage(0x0ea),
@@ -766,10 +774,13 @@ mod tests {
                     modifier_preset: ModifierPreset::MacPhysicalPositions,
                     key_remaps: [
                         KeyRemap {
-                            from: crate::input::KeyUsage(4),
-                            to: crate::input::KeyUsage(5),
+                            from: crate::input::KeyUsage(0xe0),
+                            to: crate::input::KeyUsage(0x39),
                         },
-                        KeyRemap::DISABLED,
+                        KeyRemap {
+                            from: crate::input::KeyUsage(0x39),
+                            to: crate::input::KeyUsage(0xe7),
+                        },
                         KeyRemap::DISABLED,
                         KeyRemap::DISABLED,
                     ],

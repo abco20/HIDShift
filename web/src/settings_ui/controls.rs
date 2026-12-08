@@ -85,6 +85,7 @@ fn usage_choices(descriptor: &SettingDescriptor, locale: Locale) -> Vec<(i32, &'
             (42, "Backspace"),
             (43, "Tab"),
             (44, "Space"),
+            (0x39, "Caps Lock"),
             (58, "F1"),
             (59, "F2"),
             (60, "F3"),
@@ -103,6 +104,16 @@ fn usage_choices(descriptor: &SettingDescriptor, locale: Locale) -> Vec<(i32, &'
                 .iter()
                 .map(|(usage, label)| (i32::from(*usage), *label)),
         );
+        choices.extend([
+            (0xe0, text(locale, "左 Ctrl", "Left Ctrl")),
+            (0xe1, text(locale, "左 Shift", "Left Shift")),
+            (0xe2, text(locale, "左 Alt", "Left Alt")),
+            (0xe3, text(locale, "左 GUI", "Left GUI")),
+            (0xe4, text(locale, "右 Ctrl", "Right Ctrl")),
+            (0xe5, text(locale, "右 Shift", "Right Shift")),
+            (0xe6, text(locale, "右 Alt", "Right Alt")),
+            (0xe7, text(locale, "右 GUI", "Right GUI")),
+        ]);
         choices
     } else {
         vec![
@@ -155,6 +166,28 @@ mod tests {
         assert!(choices.contains(&(104, "F13")));
         assert!(choices.contains(&(105, "F14")));
         assert!(choices.contains(&(115, "F24")));
+    }
+
+    #[test]
+    fn keyboard_usage_choices_include_caps_lock_and_modifiers_in_both_locales() {
+        let descriptor = hidshift::setting_descriptor(SettingId::RemapFromUsage);
+        let japanese = usage_choices(descriptor, Locale::Ja);
+        let english = usage_choices(descriptor, Locale::En);
+
+        for (usage, ja, en) in [
+            (0x39, "Caps Lock", "Caps Lock"),
+            (0xe0, "左 Ctrl", "Left Ctrl"),
+            (0xe1, "左 Shift", "Left Shift"),
+            (0xe2, "左 Alt", "Left Alt"),
+            (0xe3, "左 GUI", "Left GUI"),
+            (0xe4, "右 Ctrl", "Right Ctrl"),
+            (0xe5, "右 Shift", "Right Shift"),
+            (0xe6, "右 Alt", "Right Alt"),
+            (0xe7, "右 GUI", "Right GUI"),
+        ] {
+            assert!(japanese.contains(&(usage, ja)));
+            assert!(english.contains(&(usage, en)));
+        }
     }
 }
 
