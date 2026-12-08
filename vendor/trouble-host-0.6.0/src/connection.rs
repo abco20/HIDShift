@@ -471,8 +471,8 @@ impl<'stack, P: PacketPool> Connection<'stack, P> {
     }
 
     #[cfg(feature = "gatt")]
-    pub(crate) async fn next_gatt_client(&self) -> Pdu<P::Packet> {
-        self.manager.next_gatt_client(self.index).await
+    pub(crate) fn gatt_client_inbox(&self) -> Result<crate::connection_manager::GattClientInbox<'_, 'stack, P>, Error> {
+        self.manager.gatt_client_inbox(self.index)
     }
 
     /// Check if still connected

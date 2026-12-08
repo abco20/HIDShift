@@ -24,11 +24,22 @@ struct State<'d, P> {
     central_waker: WakerRegistration,
     peripheral_waker: WakerRegistration,
     disconnect_waker: WakerRegistration,
-    default_link_credits: usize,
+    // Capacity is split between free credits, live grants and outstanding packets.
+    free_acl_credits: usize,
+    acl_epoch: u32,
     default_att_mtu: u16,
 }
 
 impl<P> State<'_, P> {
+    fn reclaim_acl_credits(&mut self, packets: usize) {
+        if packets != 0 {
+            self.free_acl_credits += packets;
+            for connection in self.connections.iter_mut() {
+                connection.acl_credit_waker.wake();
+            }
+        }
+    }
+
     fn print(&self, verbose: bool) {
         for (idx, storage) in self.connections.iter().enumerate() {
             if verbose || storage.state != ConnectionState::Disconnected {
@@ -64,7 +75,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 central_waker: WakerRegistration::new(),
                 peripheral_waker: WakerRegistration::new(),
                 disconnect_waker: WakerRegistration::new(),
-                default_link_credits: 0,
+                free_acl_credits: 0,
+                acl_epoch: 0,
                 default_att_mtu,
             }),
             outbound: Channel::new(),
@@ -147,21 +159,36 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     }
 
     #[cfg(feature = "gatt")]
-    pub(crate) fn post_gatt_client(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) -> Result<(), Error> {
+    pub(crate) fn post_gatt_client(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) {
         self.with_mut(|state| {
-            for entry in state.connections.iter() {
-                if entry.state == ConnectionState::Connected && Some(handle) == entry.handle {
-                    entry.gatt_client.try_send(pdu).map_err(|_| Error::OutOfMemory)?;
-                    return Ok(());
+            if let Some(storage) = state.connections.iter_mut().find(|storage| {
+                storage.state == ConnectionState::Connected
+                    && storage.handle == Some(handle)
+                    && storage.gatt_client_listening
+            }) {
+                // Keep queued PDUs in order. A full inbox drops the new packet.
+                if storage.gatt_client.push_back(pdu).is_ok() {
+                    storage.gatt_client_waker.wake();
+                } else {
+                    warn!("[gatt] client inbox full on {:?}, dropping PDU", handle);
                 }
             }
-            Err(Error::NotFound)
         })
     }
 
     #[cfg(feature = "gatt")]
-    pub(crate) async fn next_gatt_client(&self, index: u8) -> Pdu<P::Packet> {
-        poll_fn(|cx| self.with_mut(|state| state.connections[index as usize].gatt_client.poll_receive(cx))).await
+    pub(crate) fn gatt_client_inbox(&self, index: u8) -> Result<GattClientInbox<'_, 'd, P>, Error> {
+        self.with_mut(|state| {
+            let storage = &mut state.connections[index as usize];
+            if storage.state != ConnectionState::Connected {
+                return Err(Error::Disconnected);
+            }
+            if storage.gatt_client_listening {
+                return Err(Error::Busy);
+            }
+            storage.gatt_client_listening = true;
+            Ok(GattClientInbox { manager: self, index })
+        })
     }
 
     pub(crate) fn peer_addr_kind(&self, index: u8) -> AddrKind {
@@ -236,6 +263,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 return Poll::Ready(DisconnectRequest {
                     index: idx,
                     handle: storage.handle.unwrap(),
+                    generation: storage.generation,
                     reason,
                     state: &self.state,
                 });
@@ -315,14 +343,14 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
 
     pub(crate) fn disconnected(&self, h: ConnHandle, reason: Status) -> Result<(), Error> {
         let mut state = self.state.borrow_mut();
-        for (idx, storage) in state.connections.iter_mut().enumerate() {
+        for storage in state.connections.iter_mut() {
             if Some(h) == storage.handle && storage.state != ConnectionState::Disconnected {
                 storage.state = ConnectionState::Disconnected;
-                storage.link_credit_waker.wake();
-                storage.reassembly.clear();
+                let outstanding = core::mem::take(&mut storage.outstanding_acl_packets);
+                storage.acl_credit_waker.wake();
+                storage.acl_transmitted_waker.wake();
+                storage.clear_inboxes();
                 let _ = storage.events.try_send(ConnectionEvent::Disconnected { reason });
-                #[cfg(feature = "gatt")]
-                storage.gatt.clear();
                 #[cfg(feature = "connection-metrics")]
                 storage.metrics.reset();
                 #[cfg(feature = "security")]
@@ -331,6 +359,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                     storage.bondable = false;
                     let _ = self.security_manager.disconnect(h, storage.peer_identity);
                 }
+                state.reclaim_acl_credits(outstanding);
                 return Ok(());
             }
         }
@@ -347,14 +376,12 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         params: ConnParams,
     ) -> Result<(), Error> {
         let mut state = self.state.borrow_mut();
-        let default_credits = state.default_link_credits;
-        let default_att_mtu = state.default_att_mtu;
-        for (idx, storage) in state.connections.iter_mut().enumerate() {
+        for storage in state.connections.iter_mut() {
             if ConnectionState::Disconnected == storage.state && storage.refcount == 0 {
                 storage.events.clear();
-                storage.reassembly.clear();
+                storage.clear_inboxes();
                 storage.state = ConnectionState::Connecting;
-                storage.link_credits = default_credits;
+                storage.generation = storage.generation.wrapping_add(1);
                 // Default ATT MTU is 23
                 storage.att_mtu = 23;
                 storage.handle.replace(handle);
@@ -466,12 +493,31 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         poll_fn(|cx| self.poll_accept(role, peers, Some(cx))).await
     }
 
-    pub(crate) fn set_link_credits(&self, credits: usize) {
-        let mut state = self.state.borrow_mut();
-        state.default_link_credits = credits;
-        for storage in state.connections.iter_mut() {
-            storage.link_credits = credits;
+    pub(crate) fn initialize_acl_credits(&self, credits: usize) {
+        self.state.borrow_mut().reclaim_acl_credits(credits);
+    }
+
+    // HCI Reset flushes every link and does not return their credits in events.
+    pub(crate) fn controller_reset(&self, mut close_channels: impl FnMut(ConnHandle)) {
+        loop {
+            let handle = self.with_mut(|state| {
+                state.connections.iter().find_map(|storage| {
+                    if storage.state != ConnectionState::Disconnected {
+                        storage.handle
+                    } else {
+                        None
+                    }
+                })
+            });
+            let Some(handle) = handle else { break };
+            let _ = self.disconnected(handle, Status::UNSPECIFIED);
+            close_channels(handle);
         }
+        self.outbound.clear();
+        self.with_mut(|state| {
+            state.free_acl_credits = 0;
+            state.acl_epoch = state.acl_epoch.wrapping_add(1);
+        });
     }
 
     pub(crate) fn set_default_att_mtu(&self, att_mtu: u16) {
@@ -479,16 +525,17 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         state.default_att_mtu = att_mtu;
     }
 
-    pub(crate) fn confirm_sent(&self, handle: ConnHandle, packets: usize) -> Result<(), Error> {
+    pub(crate) fn complete_acl_packets(&self, handle: ConnHandle, packets: usize) -> Result<(), Error> {
         let mut state = self.state.borrow_mut();
         for storage in state.connections.iter_mut() {
-            match storage.state {
-                ConnectionState::Connected if handle == storage.handle.unwrap() => {
-                    storage.link_credits += packets;
-                    storage.link_credit_waker.wake();
-                    return Ok(());
+            if storage.handle == Some(handle) && storage.state != ConnectionState::Disconnected {
+                let completed = packets.min(storage.outstanding_acl_packets);
+                storage.outstanding_acl_packets -= completed;
+                if storage.outstanding_acl_packets == 0 {
+                    storage.acl_transmitted_waker.wake();
                 }
-                _ => {}
+                state.reclaim_acl_credits(completed);
+                return Ok(());
             }
         }
         Err(Error::NotFound)
@@ -497,15 +544,14 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     pub(crate) async fn wait_for_transmitted_packets(&self, index: u8) -> Result<(), Error> {
         poll_fn(|cx| {
             let mut state = self.state.borrow_mut();
-            let all_credits = state.default_link_credits;
             let storage = &mut state.connections[index as usize];
-            if storage.state != ConnectionState::Connected {
+            if storage.state == ConnectionState::Disconnected {
                 return Poll::Ready(Err(Error::Disconnected));
             }
-            if storage.link_credits >= all_credits {
+            if storage.outstanding_acl_packets == 0 {
                 return Poll::Ready(Ok(()));
             }
-            storage.link_credit_waker.register(cx.waker());
+            storage.acl_transmitted_waker.register(cx.waker());
             Poll::Pending
         })
         .await
@@ -518,24 +564,27 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         cx: Option<&mut Context<'_>>,
     ) -> Poll<Result<PacketGrant<'_, 'd, P::Packet>, Error>> {
         let mut state = self.state.borrow_mut();
-        for storage in state.connections.iter_mut() {
-            match storage.state {
-                ConnectionState::Connected if storage.handle.unwrap() == handle => {
-                    if packets <= storage.link_credits {
-                        storage.link_credits -= packets;
-
-                        return Poll::Ready(Ok(PacketGrant::new(&self.state, handle, packets)));
-                    } else {
-                        if let Some(cx) = cx {
-                            storage.link_credit_waker.register(cx.waker());
-                        }
-                        #[cfg(feature = "connection-metrics")]
-                        storage.metrics.blocked_send();
-
-                        return Poll::Pending;
-                    }
+        for (index, storage) in state.connections.iter().enumerate() {
+            if storage.handle == Some(handle) && storage.state == ConnectionState::Connected {
+                if packets <= state.free_acl_credits {
+                    let generation = storage.generation;
+                    state.free_acl_credits -= packets;
+                    return Poll::Ready(Ok(PacketGrant {
+                        state: &self.state,
+                        index,
+                        generation,
+                        acl_epoch: state.acl_epoch,
+                        packets,
+                    }));
                 }
-                _ => {}
+
+                let storage = &mut state.connections[index];
+                if let Some(cx) = cx {
+                    storage.acl_credit_waker.register(cx.waker());
+                }
+                #[cfg(feature = "connection-metrics")]
+                storage.metrics.blocked_send();
+                return Poll::Pending;
             }
         }
         warn!("[link][pool_request_to_send] connection {:?} not found", handle);
@@ -771,7 +820,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                         // Send disconnect event to the controller
                         host.command(Disconnect::new(conn, DisconnectReason::AuthenticationFailure))
                             .await?;
-                        unwrap!(self.disconnected(conn, Status::AUTHENTICATION_FAILURE));
+                        // Keep ACL accounting until DisconnectionComplete flushes the controller.
                     }
                 } else {
                     warn!("[host] Long term key request reply failed, unknown peer")
@@ -837,6 +886,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
 pub struct DisconnectRequest<'a, 'd, P> {
     index: usize,
     handle: ConnHandle,
+    generation: u32,
     reason: DisconnectReason,
     state: &'a RefCell<State<'d, P>>,
 }
@@ -852,7 +902,10 @@ impl<P> DisconnectRequest<'_, '_, P> {
 
     pub fn confirm(self) {
         let mut state = self.state.borrow_mut();
-        state.connections[self.index].state = ConnectionState::Disconnecting(self.reason);
+        let storage = &mut state.connections[self.index];
+        if storage.generation == self.generation && storage.state == ConnectionState::DisconnectRequest(self.reason) {
+            storage.state = ConnectionState::Disconnecting(self.reason);
+        }
     }
 }
 pub struct ConnectionStorage<P> {
@@ -863,8 +916,10 @@ pub struct ConnectionStorage<P> {
     pub peer_identity: Option<Identity>,
     pub params: ConnParams,
     pub att_mtu: u16,
-    pub link_credits: usize,
-    pub link_credit_waker: WakerRegistration,
+    generation: u32,
+    outstanding_acl_packets: usize,
+    acl_credit_waker: WakerRegistration,
+    acl_transmitted_waker: WakerRegistration,
     pub refcount: u8,
     #[cfg(feature = "connection-metrics")]
     pub metrics: Metrics,
@@ -877,7 +932,11 @@ pub struct ConnectionStorage<P> {
     #[cfg(feature = "gatt")]
     pub gatt: GattChannel<P>,
     #[cfg(feature = "gatt")]
-    pub(crate) gatt_client: GattChannel<P>,
+    gatt_client: heapless::Deque<Pdu<P>, { config::L2CAP_RX_QUEUE_SIZE }>,
+    #[cfg(feature = "gatt")]
+    gatt_client_listening: bool,
+    #[cfg(feature = "gatt")]
+    gatt_client_waker: WakerRegistration,
 }
 
 /// Connection metrics
@@ -952,8 +1011,10 @@ impl<P> ConnectionStorage<P> {
             peer_identity: None,
             params: ConnParams::new(),
             att_mtu: 23,
-            link_credits: 0,
-            link_credit_waker: WakerRegistration::new(),
+            generation: 0,
+            outstanding_acl_packets: 0,
+            acl_credit_waker: WakerRegistration::new(),
+            acl_transmitted_waker: WakerRegistration::new(),
             refcount: 0,
             #[cfg(feature = "connection-metrics")]
             metrics: Metrics::new(),
@@ -963,11 +1024,31 @@ impl<P> ConnectionStorage<P> {
             #[cfg(feature = "gatt")]
             gatt: GattChannel::new(),
             #[cfg(feature = "gatt")]
-            gatt_client: GattChannel::new(),
+            gatt_client: heapless::Deque::new(),
+            #[cfg(feature = "gatt")]
+            gatt_client_listening: false,
+            #[cfg(feature = "gatt")]
+            gatt_client_waker: WakerRegistration::new(),
             reassembly: PacketReassembly::new(),
             #[cfg(feature = "security")]
             bondable: false,
         }
+    }
+
+    fn clear_inboxes(&mut self) {
+        self.reassembly.clear();
+        #[cfg(feature = "gatt")]
+        {
+            self.gatt.clear();
+            self.clear_gatt_client();
+        }
+    }
+
+    #[cfg(feature = "gatt")]
+    fn clear_gatt_client(&mut self) {
+        self.gatt_client_listening = false;
+        self.gatt_client.clear();
+        self.gatt_client_waker.wake();
     }
 }
 
@@ -991,10 +1072,10 @@ impl<P> defmt::Format for ConnectionStorage<P> {
     fn format(&self, f: defmt::Formatter<'_>) {
         defmt::write!(
             f,
-            "state = {}, conn = {}, flow = {}",
+            "state = {}, conn = {}, acl_outstanding = {}",
             self.state,
             self.handle,
-            self.link_credits,
+            self.outstanding_acl_packets,
         );
 
         defmt::write!(
@@ -1023,30 +1104,36 @@ pub enum ConnectionState {
 
 pub struct PacketGrant<'a, 'd, P> {
     state: &'a RefCell<State<'d, P>>,
-    handle: ConnHandle,
+    index: usize,
+    generation: u32,
+    acl_epoch: u32,
     packets: usize,
 }
 
-impl<'a, 'd, P> PacketGrant<'a, 'd, P> {
-    fn new(state: &'a RefCell<State<'d, P>>, handle: ConnHandle, packets: usize) -> Self {
-        Self { state, handle, packets }
+impl<P> PacketGrant<'_, '_, P> {
+    pub(crate) fn check_connected(&self) -> Result<(), Error> {
+        if self.packets == 0 {
+            return Err(Error::NoPermits);
+        }
+        let state = self.state.borrow();
+        let storage = &state.connections[self.index];
+        if storage.generation != self.generation || storage.state != ConnectionState::Connected {
+            return Err(Error::Disconnected);
+        }
+        Ok(())
     }
 
-    pub(crate) fn confirm(&mut self, sent: usize) {
-        self.packets = self.packets.saturating_sub(sent);
-        #[cfg(feature = "connection-metrics")]
-        {
-            let mut state = self.state.borrow_mut();
-            for storage in state.connections.iter_mut() {
-                match storage.state {
-                    ConnectionState::Connected if self.handle == storage.handle.unwrap() => {
-                        storage.metrics.sent(sent);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
+    pub(crate) fn confirm(&mut self, sent: usize) -> Result<(), Error> {
+        let mut state = self.state.borrow_mut();
+        let storage = &mut state.connections[self.index];
+        if storage.generation != self.generation || storage.state == ConnectionState::Disconnected {
+            return Err(Error::Disconnected);
         }
+        self.packets -= sent;
+        storage.outstanding_acl_packets += sent;
+        #[cfg(feature = "connection-metrics")]
+        storage.metrics.sent(sent);
+        Ok(())
     }
 }
 
@@ -1054,19 +1141,45 @@ impl<P> Drop for PacketGrant<'_, '_, P> {
     fn drop(&mut self) {
         if self.packets > 0 {
             let mut state = self.state.borrow_mut();
-            for storage in state.connections.iter_mut() {
-                match storage.state {
-                    ConnectionState::Connected if self.handle == storage.handle.unwrap() => {
-                        storage.link_credits += self.packets;
-                        storage.link_credit_waker.wake();
-                        return;
-                    }
-                    _ => {}
-                }
+            if self.acl_epoch == state.acl_epoch {
+                state.reclaim_acl_credits(self.packets);
             }
-            // make it an assert?
-            warn!("[link] connection {:?} not found", self.handle);
         }
+    }
+}
+
+// Borrowed from a Connection, which keeps the slot from being reused.
+#[cfg(feature = "gatt")]
+pub(crate) struct GattClientInbox<'a, 'd, P: PacketPool> {
+    manager: &'a ConnectionManager<'d, P>,
+    index: u8,
+}
+
+#[cfg(feature = "gatt")]
+impl<P: PacketPool> GattClientInbox<'_, '_, P> {
+    pub(crate) async fn receive(&mut self) -> Result<Pdu<P::Packet>, Error> {
+        poll_fn(|cx| {
+            self.manager.with_mut(|state| {
+                let storage = &mut state.connections[self.index as usize];
+                if storage.state == ConnectionState::Disconnected {
+                    return Poll::Ready(Err(Error::Disconnected));
+                }
+                if let Some(pdu) = storage.gatt_client.pop_front() {
+                    return Poll::Ready(Ok(pdu));
+                }
+                storage.gatt_client_waker.register(cx.waker());
+                Poll::Pending
+            })
+        })
+        .await
+    }
+}
+
+#[cfg(feature = "gatt")]
+impl<P: PacketPool> Drop for GattClientInbox<'_, '_, P> {
+    fn drop(&mut self) {
+        self.manager
+            .with_mut(|state| state.connections[self.index as usize].clear_gatt_client());
     }
 }
 
@@ -1076,6 +1189,9 @@ pub(crate) mod tests {
     extern crate std;
 
     use std::boxed::Box;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
 
     use embassy_futures::block_on;
 
@@ -1112,14 +1228,10 @@ pub(crate) mod tests {
         handle.disconnect();
     }
 
-    #[test]
-    fn transmit_wait_requires_all_acl_credits_or_a_disconnection() {
-        use core::future::Future;
-        use core::task::Waker;
-
-        let mgr = setup();
-        let handle = ConnHandle::new(0);
-        mgr.set_link_credits(2);
+    pub(crate) fn connect_peripheral<'d, P: PacketPool>(
+        mgr: &'d ConnectionManager<'d, P>,
+        handle: ConnHandle,
+    ) -> Connection<'d, P> {
         mgr.connect(
             handle,
             AddrKind::RANDOM,
@@ -1128,21 +1240,228 @@ pub(crate) mod tests {
             ConnParams::new(),
         )
         .unwrap();
-        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
-            panic!("expected connection to be accepted");
+        block_on(mgr.accept(LeConnRole::Peripheral, &[]))
+    }
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn connections_share_acl_credits_and_refund_unused_reservations() {
+        let mgr = setup();
+        mgr.initialize_acl_credits(3);
+        let first = ConnHandle::new(0);
+        let second = ConnHandle::new(1);
+        let first_conn = connect_peripheral(mgr, first);
+        let _second_conn = connect_peripheral(mgr, second);
+
+        let Poll::Ready(Ok(mut grant)) = mgr.poll_request_to_send(first, 2, None) else {
+            panic!("expected ACL credits");
         };
+        assert_eq!(block_on(first_conn.wait_for_transmitted_packets()), Ok(()));
+        assert!(mgr.poll_request_to_send(second, 2, None).is_pending());
+        grant.confirm(1).unwrap();
+        drop(grant);
+
+        assert!(mgr.poll_request_to_send(second, 3, None).is_pending());
+        assert!(matches!(mgr.poll_request_to_send(second, 2, None), Poll::Ready(Ok(_))));
+    }
+
+    #[test]
+    fn completed_acl_packets_wake_another_connection_and_clamp_excess() {
+        let mgr = setup();
+        mgr.initialize_acl_credits(2);
+        let first = ConnHandle::new(0);
+        let second = ConnHandle::new(1);
+        let _first_conn = connect_peripheral(mgr, first);
+        let _second_conn = connect_peripheral(mgr, second);
+
+        let Poll::Ready(Ok(mut grant)) = mgr.poll_request_to_send(first, 2, None) else {
+            panic!("expected ACL credits");
+        };
+        grant.confirm(2).unwrap();
+        drop(grant);
+
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(mgr.poll_request_to_send(second, 2, Some(&mut cx)).is_pending());
+
+        mgr.complete_acl_packets(second, 10).unwrap();
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+        assert!(mgr.poll_request_to_send(second, 2, None).is_pending());
+
+        mgr.complete_acl_packets(first, 10).unwrap();
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert!(mgr.poll_request_to_send(second, 3, None).is_pending());
+        assert!(matches!(mgr.poll_request_to_send(second, 2, None), Poll::Ready(Ok(_))));
+    }
+
+    #[test]
+    fn disconnect_reclaims_outstanding_acl_packets_without_releasing_live_reservations() {
+        let mgr = setup();
+        mgr.initialize_acl_credits(2);
+        let first = ConnHandle::new(0);
+        let second = ConnHandle::new(1);
+        let first_conn = connect_peripheral(mgr, first);
+        let _second_conn = connect_peripheral(mgr, second);
+
+        let Poll::Ready(Ok(mut grant)) = mgr.poll_request_to_send(first, 2, None) else {
+            panic!("expected ACL credits");
+        };
+        grant.confirm(1).unwrap();
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(mgr.poll_request_to_send(second, 1, Some(&mut cx)).is_pending());
+
+        first_conn.disconnect();
+        let Poll::Ready(disconnect_request) = mgr.poll_disconnecting(None) else {
+            panic!("expected disconnect request");
+        };
+        mgr.disconnected(first, Status::UNSPECIFIED).unwrap();
+        drop(first_conn);
+
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert!(mgr.poll_request_to_send(second, 2, None).is_pending());
+        assert!(matches!(mgr.poll_request_to_send(second, 1, None), Poll::Ready(Ok(_))));
+        let reused_conn = connect_peripheral(mgr, first);
+        disconnect_request.confirm();
+        assert!(reused_conn.is_connected());
+        assert_eq!(grant.confirm(1), Err(Error::Disconnected));
+        drop(grant);
+        assert!(matches!(mgr.poll_request_to_send(second, 2, None), Poll::Ready(Ok(_))));
+    }
+
+    #[test]
+    fn controller_reset_discards_outstanding_packets_and_old_grants() {
+        let mgr = setup();
+        mgr.initialize_acl_credits(2);
+        let handle = ConnHandle::new(0);
+        let conn = connect_peripheral(mgr, handle);
         let Poll::Ready(Ok(mut grant)) = mgr.poll_request_to_send(handle, 2, None) else {
             panic!("expected ACL credits");
         };
-        grant.confirm(2);
+        grant.confirm(1).unwrap();
+
+        mgr.controller_reset(|closed| assert_eq!(closed, handle));
+        assert_eq!(block_on(conn.wait_for_transmitted_packets()), Err(Error::Disconnected));
+        drop(conn);
+
+        mgr.initialize_acl_credits(2);
+        let _new_conn = connect_peripheral(mgr, handle);
+        drop(grant);
+        assert!(mgr.poll_request_to_send(handle, 3, None).is_pending());
+        assert!(matches!(mgr.poll_request_to_send(handle, 2, None), Poll::Ready(Ok(_))));
+    }
+
+    #[cfg(feature = "gatt")]
+    #[test]
+    fn gatt_client_inbox_releases_packets_on_overflow_cancel_disconnect_and_reuse() {
+        use core::future::Future;
+
+        struct TrackedPacket {
+            data: [u8; 1],
+            _tracking: Arc<()>,
+        }
+        impl AsRef<[u8]> for TrackedPacket {
+            fn as_ref(&self) -> &[u8] {
+                &self.data
+            }
+        }
+        impl AsMut<[u8]> for TrackedPacket {
+            fn as_mut(&mut self) -> &mut [u8] {
+                &mut self.data
+            }
+        }
+        impl crate::Packet for TrackedPacket {}
+
+        struct TestPool;
+        impl PacketPool for TestPool {
+            type Packet = TrackedPacket;
+            const MTU: usize = 1;
+
+            fn allocate() -> Option<Self::Packet> {
+                None
+            }
+
+            fn capacity() -> usize {
+                0
+            }
+        }
+
+        let storage = Box::leak(Box::new([ConnectionStorage::new()]));
+        let mgr = Box::leak(Box::new(ConnectionManager::<TestPool>::new(storage, 23)));
+        let handle = ConnHandle::new(0);
+        let conn = connect_peripheral(mgr, handle);
+        let tracking = Arc::new(());
+        let packet = || {
+            Pdu::new(
+                TrackedPacket {
+                    data: [0],
+                    _tracking: tracking.clone(),
+                },
+                1,
+            )
+        };
+
+        mgr.post_gatt_client(handle, packet());
+        assert_eq!(Arc::strong_count(&tracking), 1);
+        let inbox = conn.gatt_client_inbox().unwrap();
+        for _ in 0..=config::L2CAP_RX_QUEUE_SIZE {
+            mgr.post_gatt_client(handle, packet());
+        }
+        assert_eq!(Arc::strong_count(&tracking), 1 + config::L2CAP_RX_QUEUE_SIZE);
+        drop(inbox);
+        assert_eq!(Arc::strong_count(&tracking), 1);
+
+        let mut inbox = conn.gatt_client_inbox().unwrap();
+        mgr.post_gatt_client(handle, packet());
+        mgr.disconnected(handle, Status::UNSPECIFIED).unwrap();
+        assert_eq!(Arc::strong_count(&tracking), 1);
+        assert!(matches!(block_on(inbox.receive()), Err(Error::Disconnected)));
+        drop(inbox);
+        drop(conn);
+
+        // Exercise reset on slot reuse independently of disconnect cleanup.
+        assert!(mgr.with_mut(|state| state.connections[0].gatt_client.push_back(packet()).is_ok()));
+        let new_conn = connect_peripheral(mgr, handle);
+        assert_eq!(Arc::strong_count(&tracking), 1);
+        let mut inbox = new_conn.gatt_client_inbox().unwrap();
+        let mut receive = core::pin::pin!(inbox.receive());
+        assert!(receive
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+    }
+
+    #[test]
+    fn transmit_wait_requires_completions_or_a_disconnection() {
+        use core::future::Future;
+        use core::task::Waker;
+
+        let mgr = setup();
+        let handle = ConnHandle::new(0);
+        mgr.initialize_acl_credits(2);
+        let conn = connect_peripheral(mgr, handle);
+        let Poll::Ready(Ok(mut grant)) = mgr.poll_request_to_send(handle, 2, None) else {
+            panic!("expected ACL credits");
+        };
+        grant.confirm(2).unwrap();
         drop(grant);
 
         let mut context = Context::from_waker(Waker::noop());
         let mut wait = core::pin::pin!(conn.wait_for_transmitted_packets());
         assert!(wait.as_mut().poll(&mut context).is_pending());
-        mgr.confirm_sent(handle, 1).unwrap();
+        mgr.complete_acl_packets(handle, 1).unwrap();
         assert!(wait.as_mut().poll(&mut context).is_pending());
-        mgr.confirm_sent(handle, 1).unwrap();
+        mgr.complete_acl_packets(handle, 1).unwrap();
         assert_eq!(wait.as_mut().poll(&mut context), Poll::Ready(Ok(())));
 
         mgr.disconnected(handle, Status::UNSPECIFIED).unwrap();

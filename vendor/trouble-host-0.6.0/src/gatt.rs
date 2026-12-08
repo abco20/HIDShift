@@ -845,6 +845,7 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
         stack: &'reference Stack<'reference, C, P>,
         connection: &Connection<'reference, P>,
     ) -> Result<GattClient<'reference, C, P, MAX_SERVICES>, BleHostError<C::Error>> {
+        let mut inbox = connection.gatt_client_inbox()?;
         let l2cap = L2capHeader { channel: 4, length: 3 };
         let mut buf = P::allocate().ok_or(Error::OutOfMemory)?;
         let mut w = WriteCursor::new(buf.as_mut());
@@ -858,7 +859,7 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
 
         // Await MTU exchange completion (BT Core Spec requires sequential ATT requests)
         loop {
-            let pdu = connection.next_gatt_client().await;
+            let pdu = inbox.receive().await?;
             match pdu.as_ref()[0] {
                 att::ATT_EXCHANGE_MTU_RSP | att::ATT_ERROR_RSP => break,
                 _ => {
@@ -1432,15 +1433,15 @@ impl<'reference, C: Controller, P: PacketPool, const MAX_SERVICES: usize> GattCl
 
     /// Task which handles GATT rx data (needed for notifications to work)
     pub async fn task(&self) -> Result<(), BleHostError<C::Error>> {
+        let mut inbox = self.connection.gatt_client_inbox()?;
+        let handle = self.connection.handle();
         loop {
-            let handle = self.connection.handle();
-            let pdu = self.connection.next_gatt_client().await;
+            let pdu = inbox.receive().await?;
             let data = pdu.as_ref();
-            // handle notifications
-            if matches!(pdu.as_ref()[0], ATT_HANDLE_VALUE_IND | ATT_HANDLE_VALUE_NTF) {
-                self.handle_notification_packet(&pdu.as_ref()[1..]).await?;
-            } else {
-                self.response_channel.send((handle, pdu)).await;
+            if matches!(data[0], ATT_HANDLE_VALUE_IND | ATT_HANDLE_VALUE_NTF) {
+                self.handle_notification_packet(&data[1..]).await?;
+            } else if self.response_channel.try_send((handle, pdu)).is_err() {
+                warn!("[gatt] client response already queued on {:?}, dropping PDU", handle);
             }
         }
     }

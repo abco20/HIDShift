@@ -1001,6 +1001,9 @@ impl<T: AsGatt + ?Sized> Characteristic<T> {
     {
         let cccd_handle = self.cccd_handle.ok_or(Error::NotFound)?;
         let raw = connection.raw();
+        if !raw.is_connected() {
+            return Err(Error::Disconnected.into());
+        }
         if !connection.server.should_notify(raw, cccd_handle) {
             return Ok(());
         }
@@ -1010,7 +1013,9 @@ impl<T: AsGatt + ?Sized> Characteristic<T> {
             data: value.as_gatt(),
         };
         let pdu = gatt::assemble(raw, crate::att::AttServer::Unsolicited(uns))?;
-        stack.submit_immediate_pdu_with_tx_observer(raw, pdu, &mut observer).await
+        stack
+            .submit_immediate_pdu_with_tx_observer(raw, pdu, &mut observer)
+            .await
     }
 
     /// Write a value to a characteristic, and indicate a connection with the new value of the characteristic.

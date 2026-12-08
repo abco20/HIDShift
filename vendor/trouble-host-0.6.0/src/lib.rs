@@ -678,16 +678,13 @@ impl<'stack, C: Controller, P: PacketPool> Stack<'stack, C, P> {
     }
 
     /// Immediately submit every PDU currently waiting in the outbound queue.
-    pub async fn flush_outbound_with_tx_observer<F>(
-        &self,
-        mut observer: F,
-    ) -> Result<usize, BleHostError<C::Error>>
+    pub async fn flush_outbound_with_tx_observer<F>(&self, mut observer: F) -> Result<usize, BleHostError<C::Error>>
     where
         F: FnMut(host::TxObserverStage, &[u8]),
     {
         let mut flushed = 0;
         while let Some((conn, pdu)) = self.host.connections.try_take_outbound() {
-            self.host.submit_outbound_pdu(conn, pdu, &mut observer).await?;
+            self.host.submit_queued_pdu(conn, pdu, &mut observer).await?;
             flushed += 1;
         }
         Ok(flushed)
@@ -703,12 +700,13 @@ impl<'stack, C: Controller, P: PacketPool> Stack<'stack, C, P> {
         F: FnMut(host::TxObserverStage, &[u8]),
     {
         while let Some((conn, queued)) = self.host.connections.try_take_outbound() {
-            self.host.submit_outbound_pdu(conn, queued, observer).await?;
+            self.host.submit_queued_pdu(conn, queued, observer).await?;
+        }
+        if !connection.is_connected() {
+            return Err(Error::Disconnected.into());
         }
         observer(host::TxObserverStage::Prepared, pdu.as_ref());
-        self.host
-            .submit_outbound_pdu(connection.handle(), pdu, observer)
-            .await
+        self.host.submit_outbound_pdu(connection.handle(), pdu, observer).await
     }
 
     /// Log status information of the host

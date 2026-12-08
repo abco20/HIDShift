@@ -10,8 +10,19 @@ Redistributed under the MIT option in [LICENSE-MIT](LICENSE-MIT).
   characteristic value or submit directly after draining older queued PDUs.
   `connection_manager.rs`, `host.rs`, and `lib.rs` add queue flushing, shared
   submission, and transmit observers for PDU preparation, dequeue, ACL credit
-  grant, and transport submission. `Connection::wait_for_transmitted_packets`
-  lets HIDShift wait for ACL credits before ending a manually paused link.
+  grant, and transport submission. Immediate notifications propagate host and
+  controller send errors. Queue draining skips PDUs for disconnected links.
+- ACL transmit credits are controller-wide. Grants reserve credits and refund
+  unused reservations. Each connection tracks submitted fragments until HCI
+  completion or disconnect, which releases credits to senders on all links.
+  Controller reset invalidates old grants and flushes link state.
+  `Connection::wait_for_transmitted_packets` waits for that link's outstanding
+  fragments before HIDShift ends a manually paused link.
+- `host.rs` and `channel_manager.rs` count ACL fragments from encoded L2CAP
+  lengths, rounding each PDU independently and counting its header once.
+- The GATT client inbox accepts packets during MTU exchange or while the receive
+  task runs. Full inboxes drop incoming packets. Disconnect, slot reuse, and
+  receiver cancellation release queued packets to the packet pool.
 - `attribute_server.rs` makes `CccdTable::set_notify` public so HIDShift can
   restore subscription bits for a connected peer.
 - The security manager retains the peer's public or static-random identity

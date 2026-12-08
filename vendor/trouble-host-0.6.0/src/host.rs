@@ -471,7 +471,7 @@ where
                     info!("[host] remote agreed att MTU of {}", mtu);
                     self.connections.exchange_att_mtu(acl.handle(), mtu);
                     #[cfg(feature = "gatt")]
-                    self.connections.post_gatt_client(acl.handle(), pdu)?;
+                    self.connections.post_gatt_client(acl.handle(), pdu);
                 } else {
                     #[cfg(feature = "gatt")]
                     match a {
@@ -479,9 +479,7 @@ where
                             self.connections.post_gatt(acl.handle(), pdu)?;
                         }
                         Ok(att::Att::Server(_)) => {
-                            if let Err(e) = self.connections.post_gatt_client(acl.handle(), pdu) {
-                                return Err(Error::OutOfMemory);
-                            }
+                            self.connections.post_gatt_client(acl.handle(), pdu);
                         }
                         Err(e) => {
                             warn!("Error decoding attribute payload: {:?}", e);
@@ -575,28 +573,22 @@ where
         w.write_hci(&header)?;
         w.write_hci(signal)?;
 
-        let mut sender = self.l2cap(conn, w.len() as u16, 1).await?;
+        let mut sender = self.l2cap(conn, w.len()).await?;
         sender.send(w.finish()).await?;
 
         Ok(())
     }
 
-    // Request to an L2CAP payload of len to the HCI controller for a connection.
-    //
-    // This function will request the appropriate number of ACL packets to be sent and
-    // the returned sender will handle fragmentation.
+    // Reserve ACL fragments for one encoded L2CAP PDU, including its header.
     pub(crate) async fn l2cap(
         &self,
         handle: ConnHandle,
-        len: u16,
-        n_packets: u16,
+        wire_len: usize,
     ) -> Result<L2capSender<'_, 'd, T, P::Packet>, BleHostError<T::Error>> {
-        // Take into account l2cap header.
-        let acl_max = self.initialized.get().await.acl_max as u16;
-        let len = len + (4 * n_packets);
-        let n_acl = len.div_ceil(acl_max);
-        let grant = poll_fn(|cx| self.connections.poll_request_to_send(handle, n_acl as usize, Some(cx))).await?;
-        trace!("[host] granted send packets = {}, len = {}", n_packets, len);
+        let acl_max = self.initialized.get().await.acl_max;
+        let n_acl = wire_len.div_ceil(acl_max);
+        let grant = poll_fn(|cx| self.connections.poll_request_to_send(handle, n_acl, Some(cx))).await?;
+        trace!("[host] granted {} ACL fragments for {} bytes", n_acl, wire_len);
         Ok(L2capSender {
             controller: &self.controller,
             handle,
@@ -615,41 +607,41 @@ where
         F: FnMut(TxObserverStage, &[u8]),
     {
         observer(TxObserverStage::Dequeued, pdu.as_ref());
-        match self.l2cap(conn, pdu.len() as u16, 1).await {
-            Ok(mut sender) => {
-                observer(TxObserverStage::CreditGranted, pdu.as_ref());
-                if let Err(error) = sender.send(pdu.as_ref()).await {
-                    warn!("[host] error sending outbound pdu");
-                    return Err(error);
-                }
-                observer(TxObserverStage::Submitted, pdu.as_ref());
-                Ok(())
-            }
+        let mut sender = self.l2cap(conn, pdu.len()).await?;
+        observer(TxObserverStage::CreditGranted, pdu.as_ref());
+        sender.send(pdu.as_ref()).await?;
+        observer(TxObserverStage::Submitted, pdu.as_ref());
+        Ok(())
+    }
+
+    pub(crate) async fn submit_queued_pdu<F>(
+        &self,
+        conn: ConnHandle,
+        pdu: Pdu<P::Packet>,
+        observer: &mut F,
+    ) -> Result<(), BleHostError<T::Error>>
+    where
+        F: FnMut(TxObserverStage, &[u8]),
+    {
+        match self.submit_outbound_pdu(conn, pdu, observer).await {
             Err(BleHostError::BleHost(Error::NotFound | Error::Disconnected)) => {
                 warn!("[host] unable to send data to disconnected host (ignored)");
                 Ok(())
             }
-            Err(error) => {
-                warn!("[host] error requesting sending outbound pdu");
-                Err(error)
-            }
+            result => result,
         }
     }
 
-    // Request to an L2CAP payload of len to the HCI controller for a connection.
-    //
-    // This function will request the appropriate number of ACL packets to be sent and
-    // the returned sender will handle fragmentation.
+    // Reserve a batch before starting a blocking send. Every encoded PDU
+    // starts a fresh ACL fragment, so round each wire length separately.
     pub(crate) fn try_l2cap(
         &self,
         handle: ConnHandle,
-        len: u16,
-        n_packets: u16,
+        wire_lengths: impl IntoIterator<Item = usize>,
     ) -> Result<L2capSender<'_, 'd, T, P::Packet>, BleHostError<T::Error>> {
-        let acl_max = self.initialized.try_get().map(|i| i.acl_max).unwrap_or(27) as u16;
-        let len = len + (4 * n_packets);
-        let n_acl = len.div_ceil(acl_max);
-        let grant = match self.connections.poll_request_to_send(handle, n_acl as usize, None) {
+        let acl_max = self.initialized.try_get().map(|i| i.acl_max).unwrap_or(27);
+        let n_acl = wire_lengths.into_iter().map(|len| len.div_ceil(acl_max)).sum();
+        let grant = match self.connections.poll_request_to_send(handle, n_acl, None) {
             Poll::Ready(res) => res?,
             Poll::Pending => {
                 return Err(Error::Busy.into());
@@ -1069,33 +1061,26 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                         EventKind::DisconnectionComplete => {
                             let e = unwrap!(DisconnectionComplete::from_hci_bytes_complete(event.data));
                             let handle = e.handle;
-                            let reason = if let Err(e) = e.status.to_result() {
-                                info!("[host] disconnection event on handle {}, status: {:?}", handle.raw(), e);
-                                None
-                            } else if let Err(err) = e.reason.to_result() {
-                                info!(
-                                    "[host] disconnection event on handle {}, reason: {:?}",
-                                    handle.raw(),
-                                    err
-                                );
-                                Some(e.reason)
-                            } else {
-                                info!("[host] disconnection event on handle {}", handle.raw());
-                                None
+                            if let Err(status) = e.status.to_result() {
+                                warn!("[host] disconnection failed on handle {}: {:?}", handle.raw(), status);
+                                continue;
                             }
-                            .unwrap_or(Status::UNSPECIFIED);
-                            let _ = host.connections.disconnected(handle, reason);
+                            info!(
+                                "[host] disconnection event on handle {}, reason: {:?}",
+                                handle.raw(),
+                                e.reason
+                            );
+                            let _ = host.connections.disconnected(handle, e.reason);
                             let _ = host.channels.disconnected(handle);
                             let mut m = host.metrics.borrow_mut();
                             m.disconnect_events = m.disconnect_events.wrapping_add(1);
                         }
                         EventKind::NumberOfCompletedPackets => {
                             let c = unwrap!(NumberOfCompletedPackets::from_hci_bytes_complete(event.data));
-                            // Explicitly ignoring for now
                             for entry in c.completed_packets.iter() {
                                 match (entry.handle(), entry.num_completed_packets()) {
                                     (Ok(handle), Ok(completed)) => {
-                                        let _ = host.connections.confirm_sent(handle, completed as usize);
+                                        let _ = host.connections.complete_acl_packets(handle, completed as usize);
                                     }
                                     (Ok(handle), Err(e)) => {
                                         warn!("[host] error processing completed packets for {:?}: {:?}", handle, e);
@@ -1152,6 +1137,9 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
     {
         let host = &self.stack.host;
         Reset::new().exec(&host.controller).await?;
+        host.connections.controller_reset(|handle| {
+            let _ = host.channels.disconnected(handle);
+        });
 
         if let Some(addr) = host.address {
             LeSetRandomAddr::new(addr.addr).exec(&host.controller).await?;
@@ -1205,7 +1193,7 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
             ret.total_num_le_acl_data_packets as usize, ret.le_acl_data_packet_length as usize
         );
         host.connections
-            .set_link_credits(ret.total_num_le_acl_data_packets as usize);
+            .initialize_acl_credits(ret.total_num_le_acl_data_packets as usize);
 
         {
             const ACL_LEN: u16 = 255;
@@ -1353,7 +1341,7 @@ impl<'d, C: Controller, P: PacketPool> TxRunner<'d, C, P> {
         let params = host.initialized.get().await;
         loop {
             let (conn, pdu) = host.connections.outbound().await;
-            host.submit_outbound_pdu(conn, pdu, observer).await?;
+            host.submit_queued_pdu(conn, pdu, observer).await?;
         }
     }
 }
@@ -1375,7 +1363,7 @@ pub struct L2capSender<'a, 'd, T: Controller, P> {
     pub(crate) controller: &'a T,
     pub(crate) handle: ConnHandle,
     pub(crate) grant: PacketGrant<'a, 'd, P>,
-    pub(crate) fragment_size: u16,
+    pub(crate) fragment_size: usize,
 }
 
 impl<'a, 'd, T: Controller, P> L2capSender<'a, 'd, T, P> {
@@ -1389,11 +1377,12 @@ impl<'a, 'd, T: Controller, P> L2capSender<'a, 'd, T, P> {
         //    pdu.len(),
         //    self.fragment_size
         //);
-        for chunk in pdu.chunks(self.fragment_size as usize) {
+        for chunk in pdu.chunks(self.fragment_size) {
+            self.grant.check_connected()?;
             let acl = AclPacket::new(self.handle, pbf, AclBroadcastFlag::PointToPoint, chunk);
             match self.controller.try_write_acl_data(&acl) {
                 Ok(result) => {
-                    self.grant.confirm(1);
+                    self.grant.confirm(1)?;
                     trace!("[host] sent acl packet len = {}", chunk.len());
                 }
                 Err(blocking::TryError::Busy) => {
@@ -1414,13 +1403,14 @@ impl<'a, 'd, T: Controller, P> L2capSender<'a, 'd, T, P> {
         //    self.fragment_size
         //);
         let mut pbf = AclPacketBoundary::FirstNonFlushable;
-        for chunk in pdu.chunks(self.fragment_size as usize) {
+        for chunk in pdu.chunks(self.fragment_size) {
+            self.grant.check_connected()?;
             let acl = AclPacket::new(self.handle, pbf, AclBroadcastFlag::PointToPoint, chunk);
             self.controller
                 .write_acl_data(&acl)
                 .await
                 .map_err(BleHostError::Controller)?;
-            self.grant.confirm(1);
+            self.grant.confirm(1)?;
             pbf = AclPacketBoundary::Continuing;
             trace!("[host] sent acl packet len = {}", chunk.len());
         }
@@ -1449,5 +1439,47 @@ impl<F: FnOnce()> OnDrop<F> {
 impl<F: FnOnce()> Drop for OnDrop<F> {
     fn drop(&mut self) {
         unsafe { self.f.as_ptr().read()() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use std::boxed::Box;
+
+    use embassy_futures::block_on;
+
+    use super::*;
+    use crate::connection_manager::tests::connect_peripheral;
+    use crate::mock_controller::MockController;
+    use crate::prelude::DefaultPacketPool;
+
+    #[test]
+    fn l2cap_reserves_fragments_from_encoded_pdu_lengths() {
+        let connections = Box::leak(Box::new([ConnectionStorage::new()]));
+        let channels = Box::leak(Box::new([]));
+        let advertising = Box::leak(Box::new([]));
+        let host = Box::leak(Box::new(BleHost::<_, DefaultPacketPool>::new(
+            MockController::new(),
+            connections,
+            channels,
+            advertising,
+        )));
+        assert!(host.initialized.init(InitialState { acl_max: 27 }).is_ok());
+        host.connections.initialize_acl_credits(2);
+        let handle = ConnHandle::new(0);
+        let _connection = connect_peripheral(&host.connections, handle);
+
+        let sender = block_on(host.l2cap(handle, 27)).unwrap();
+        assert!(host.try_l2cap(handle, [27]).is_ok());
+        drop(sender);
+
+        // The second PDU cannot share space in the first PDU's last fragment.
+        assert!(matches!(
+            host.try_l2cap(handle, [28, 26]),
+            Err(BleHostError::BleHost(Error::Busy))
+        ));
+        assert!(host.try_l2cap(handle, [27, 27]).is_ok());
     }
 }

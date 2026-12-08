@@ -684,14 +684,14 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
         let (first, remaining) = buf.split_at(buf.len().min(mps as usize - 2));
 
         let len = encode(first, &mut p_buf[..], peer_cid, Some(buf.len() as u16))?;
-        ble.l2cap(conn, (len - 4) as u16, 1).await?.send(&p_buf[..len]).await?;
+        ble.l2cap(conn, len).await?.send(&p_buf[..len]).await?;
         grant.confirm(1);
 
         let chunks = remaining.chunks(mps as usize);
 
         for chunk in chunks {
             let len = encode(chunk, &mut p_buf[..], peer_cid, None)?;
-            ble.l2cap(conn, (len - 4) as u16, 1).await?.send(&p_buf[..len]).await?;
+            ble.l2cap(conn, len).await?.send(&p_buf[..len]).await?;
             grant.confirm(1);
         }
         Ok(())
@@ -725,20 +725,20 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
             }
         };
 
-        // Pre-request
-        let mut sender = ble.try_l2cap(conn, len, n_packets)?;
-
         // Segment using mps
         let (first, remaining) = buf.split_at(buf.len().min(mps as usize - 2));
+        let chunks = remaining.chunks(mps as usize);
+
+        // Each frame has a four-byte L2CAP header. The first also carries the
+        // two-byte SDU length.
+        let wire_lengths = core::iter::once(first.len() + 6).chain(chunks.clone().map(|chunk| chunk.len() + 4));
+        let mut sender = ble.try_l2cap(conn, wire_lengths)?;
 
         let len = encode(first, &mut p_buf[..], peer_cid, Some(buf.len() as u16))?;
         sender.try_send(&p_buf[..len])?;
         grant.confirm(1);
 
-        let chunks = remaining.chunks(mps as usize);
-        let num_chunks = chunks.len();
-
-        for (i, chunk) in chunks.enumerate() {
+        for chunk in chunks {
             let len = encode(chunk, &mut p_buf[..], peer_cid, None)?;
             sender.try_send(&p_buf[..len])?;
             grant.confirm(1);

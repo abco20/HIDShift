@@ -150,17 +150,18 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
                 // Clear it before processing another ATT request, even on timeout.
                 clear_shared_hid_value(server, report);
                 match notify_result {
-                    Ok(true) => {
+                    Ok(Ok(())) => {
                         failed = false;
                         break;
                     }
-                    Ok(false) => {
+                    Ok(Err(error)) => {
                         log::warn!(
-                            "firmware: ble notify failed host={} reason={:?} attempt={}/{}",
+                            "firmware: ble notify failed host={} reason={:?} attempt={}/{} err={:?}",
                             host_id.0,
                             reason,
                             attempt + 1,
-                            max_attempts
+                            max_attempts,
+                            error
                         );
                         if attempt + 1 == max_attempts {
                             let _ = sender.try_send(ControlMessage::DiagnosticsEvent(
@@ -334,7 +335,7 @@ async fn send_ble_hid_report<C, P>(
     server: &Server<'_>,
     conn: &GattConnection<'_, '_, P>,
     report: BleHidReport,
-) -> bool
+) -> Result<(), BleHostError<C::Error>>
 where
     C: Controller,
     P: PacketPool,
@@ -344,7 +345,7 @@ where
         // The runtime already carries a typed report with the exact GATT payload
         // width. Avoid rebuilding a generic notification vector and validating it
         // a second time on this latency-sensitive path.
-        let result = match report {
+        match report {
             BleHidReport::Keyboard(report) => {
                 server
                     .hid
@@ -381,8 +382,7 @@ where
                     )
                     .await
             }
-        };
-        result.is_ok()
+        }
     });
     core::future::poll_fn(|context| poll_hid_notify(notification.as_mut(), context)).await
 }
