@@ -1,5 +1,6 @@
 mod codec;
 pub mod frame;
+pub mod hid;
 mod session;
 mod settings_batch;
 mod types;
