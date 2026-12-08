@@ -4,14 +4,8 @@ use crate::runtime::message::ControlMessage;
 use crate::runtime::message::RuntimeInputMessage;
 use crate::usb_hid::frame::{UsbInputFrameError, decode_standard_input_frame};
 use crate::usb_hid::output::{KeyboardLedOutputError, KeyboardLedOutputReport};
-use crate::usb_hid::report::{HidReportDescriptor, HidReportError};
+use crate::usb_hid::report::HidReportDescriptor;
 use crate::usb_hid::source::{UsbHidInputReport, UsbHidInterfaceSnapshot, UsbHidSourceError};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum UsbHidInterfaceRuntimeDescriptorError {
-    HidReport(HidReportError),
-    KeyboardLedOutput(KeyboardLedOutputError),
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UsbHidInterfaceRuntimeInputError {
@@ -33,18 +27,6 @@ impl From<UsbInputFrameError> for UsbHidInterfaceRuntimeInputError {
     }
 }
 
-impl From<HidReportError> for UsbHidInterfaceRuntimeDescriptorError {
-    fn from(error: HidReportError) -> Self {
-        Self::HidReport(error)
-    }
-}
-
-impl From<KeyboardLedOutputError> for UsbHidInterfaceRuntimeDescriptorError {
-    fn from(error: KeyboardLedOutputError) -> Self {
-        Self::KeyboardLedOutput(error)
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UsbHidInterfaceRuntimeSession<const FIELDS: usize, const EVENTS: usize> {
     source: UsbHidInterfaceSnapshot,
@@ -57,25 +39,25 @@ impl<const FIELDS: usize, const EVENTS: usize> UsbHidInterfaceRuntimeSession<FIE
         source: UsbHidInterfaceSnapshot,
         descriptor: HidReportDescriptor<FIELDS>,
         boot_keyboard_led_fallback: bool,
-    ) -> Result<Self, UsbHidInterfaceRuntimeDescriptorError> {
+    ) -> Self {
         let led_output = if descriptor.input_domains().keyboard {
             match KeyboardLedOutputReport::from_report_descriptor(source.report_descriptor()) {
                 Ok(report) => Some(report),
                 Err(KeyboardLedOutputError::MissingLedUsages) => {
                     boot_keyboard_led_fallback.then_some(KeyboardLedOutputReport::boot_keyboard())
                 }
-                Err(KeyboardLedOutputError::ReportTooLong) => None,
-                Err(error) => return Err(error.into()),
+                // Optional Output parsing must not prevent input from attaching.
+                Err(_) => None,
             }
         } else {
             None
         };
 
-        Ok(Self {
+        Self {
             source,
             descriptor,
             led_output,
-        })
+        }
     }
 
     pub const fn interface_id(&self) -> InterfaceId {
@@ -165,8 +147,7 @@ mod tests {
             source_snapshot(DeviceId(7), InterfaceId(1), &report_descriptor),
             descriptor_with_keyboard_and_leds(),
             false,
-        )
-        .unwrap();
+        );
 
         assert_eq!(
             session.connected_message(),
@@ -194,8 +175,7 @@ mod tests {
             source_snapshot(DeviceId(7), InterfaceId(1), &report_descriptor),
             descriptor_with_keyboard_only(),
             true,
-        )
-        .unwrap();
+        );
         assert!(session.led_output().is_none());
         let report = session
             .capture_input_report(&[0, 0, 4, 0, 0, 0, 0, 0])
@@ -212,13 +192,39 @@ mod tests {
     }
 
     #[test]
+    fn invalid_led_layout_does_not_disable_keyboard_input() {
+        let report_descriptor = [0x05, 8, 0x29, 3, 0x91, 2]; // Usage Maximum without Minimum
+        assert_eq!(
+            KeyboardLedOutputReport::from_report_descriptor(&report_descriptor),
+            Err(KeyboardLedOutputError::InvalidDescriptor)
+        );
+        let session = UsbHidInterfaceRuntimeSession::<2, 8>::from_source_snapshot(
+            source_snapshot(DeviceId(7), InterfaceId(1), &report_descriptor),
+            descriptor_with_keyboard_only(),
+            true,
+        );
+        assert_eq!(session.led_output(), None);
+        let input = session
+            .capture_input_report(&[0, 0, 0x68, 0, 0, 0, 0, 0])
+            .unwrap();
+        assert_eq!(
+            session
+                .input_frame(input)
+                .unwrap()
+                .keyboard
+                .unwrap()
+                .keys_down(),
+            &[crate::input::KeyUsage(0x68)]
+        );
+    }
+
+    #[test]
     fn non_led_keyboard_does_not_use_boot_led_fallback() {
         let session = UsbHidInterfaceRuntimeSession::<2, 8>::from_source_snapshot(
             source_snapshot(DeviceId(3), InterfaceId(1), &[]),
             descriptor_with_keyboard_only(),
             false,
-        )
-        .unwrap();
+        );
 
         assert_eq!(session.led_output(), None);
     }
@@ -229,8 +235,7 @@ mod tests {
             source_snapshot(DeviceId(3), InterfaceId(1), &[]),
             descriptor_with_keyboard_only(),
             true,
-        )
-        .unwrap();
+        );
 
         assert_eq!(
             session.led_output(),
@@ -245,8 +250,7 @@ mod tests {
             source_snapshot(DeviceId(5), InterfaceId(3), &report_descriptor),
             descriptor_with_mouse_only(),
             false,
-        )
-        .unwrap();
+        );
 
         assert_eq!(session.led_output(), None);
     }
@@ -257,14 +261,12 @@ mod tests {
             source_snapshot(DeviceId(3), InterfaceId(1), &[]),
             descriptor_with_keyboard_only(),
             false,
-        )
-        .unwrap();
+        );
         let mouse = UsbHidInterfaceRuntimeSession::<1, 8>::from_source_snapshot(
             source_snapshot(DeviceId(4), InterfaceId(2), &[]),
             descriptor_with_mouse_only(),
             false,
-        )
-        .unwrap();
+        );
         assert_eq!(keyboard.device_kind_flags(), 0x02);
         assert_eq!(mouse.device_kind_flags(), 0x04);
     }
@@ -278,6 +280,7 @@ mod tests {
                 usage_page: USAGE_PAGE_GENERIC_DESKTOP,
                 usage_min: 0x81,
                 usage_max: 0x83,
+                array_usage_index: None,
                 bit_offset: 0,
                 bit_size: 1,
                 count: 3,
@@ -290,8 +293,7 @@ mod tests {
             source_snapshot(DeviceId(5), InterfaceId(3), &[]),
             descriptor,
             false,
-        )
-        .unwrap();
+        );
         assert_eq!(session.device_kind_flags(), 0);
     }
 
@@ -301,8 +303,7 @@ mod tests {
             source_snapshot(DeviceId(9), InterfaceId(2), &[]),
             descriptor_with_keyboard_only(),
             true,
-        )
-        .unwrap();
+        );
 
         let bytes = [0, 0, 0x04, 0, 0, 0, 0, 0];
         let report = session.capture_input_report(&bytes).unwrap();
@@ -329,8 +330,7 @@ mod tests {
             source_snapshot(DeviceId(9), InterfaceId(2), &[]),
             descriptor_with_keyboard_only(),
             true,
-        )
-        .unwrap();
+        );
 
         assert_eq!(
             session.input_message(
@@ -363,6 +363,7 @@ mod tests {
                 usage_page: USAGE_PAGE_KEYBOARD,
                 usage_min: 0xe0,
                 usage_max: 0xe7,
+                array_usage_index: None,
                 bit_offset: 0,
                 bit_size: 1,
                 count: 8,
@@ -377,6 +378,7 @@ mod tests {
                 usage_page: USAGE_PAGE_KEYBOARD,
                 usage_min: 0x00,
                 usage_max: 0xff,
+                array_usage_index: None,
                 bit_offset: 16,
                 bit_size: 8,
                 count: 6,
@@ -396,6 +398,7 @@ mod tests {
                 usage_page: USAGE_PAGE_KEYBOARD,
                 usage_min: 0xe0,
                 usage_max: 0xe7,
+                array_usage_index: None,
                 bit_offset: 0,
                 bit_size: 1,
                 count: 8,
@@ -410,6 +413,7 @@ mod tests {
                 usage_page: USAGE_PAGE_KEYBOARD,
                 usage_min: 0x00,
                 usage_max: 0xff,
+                array_usage_index: None,
                 bit_offset: 16,
                 bit_size: 8,
                 count: 6,
@@ -443,6 +447,7 @@ mod tests {
                 usage_page: crate::usb_hid::report::USAGE_PAGE_BUTTON,
                 usage_min: 1,
                 usage_max: 3,
+                array_usage_index: None,
                 bit_offset: 0,
                 bit_size: 1,
                 count: 3,

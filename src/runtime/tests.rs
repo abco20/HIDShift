@@ -3388,6 +3388,7 @@ fn numbered_usb_keyboard_input(bytes: [u8; 2]) -> RealtimeInput {
                 usage_page: USAGE_PAGE_KEYBOARD,
                 usage_min: 0,
                 usage_max: 0x65,
+                array_usage_index: None,
                 bit_offset: 0,
                 bit_size: 8,
                 count: 1,

@@ -1,3 +1,5 @@
+use core::num::NonZeroU32;
+
 use crate::input::{MouseButton, MouseMovement};
 
 pub const USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x01;
@@ -34,6 +36,8 @@ pub struct ReportField {
     pub usage_page: u16,
     pub usage_min: u16,
     pub usage_max: u16,
+    /// One-based position of `usage_min` in a sparse Array's usage list.
+    pub array_usage_index: Option<NonZeroU32>,
     pub bit_offset: u32,
     pub bit_size: u8,
     pub count: u16,
@@ -118,13 +122,19 @@ impl ReportField {
     fn array_usage(self, payload: &[u8], index: usize) -> Option<u16> {
         let selector = self.extract_value(payload, index)?;
         // Some 6KRO keyboards send extended key codes above their advertised boot range.
-        if self.usage_page == USAGE_PAGE_KEYBOARD && self.usage_min == 0 && self.logical_min == 0 {
+        if self.array_usage_index.is_none()
+            && self.usage_page == USAGE_PAGE_KEYBOARD
+            && self.usage_min == 0
+            && self.logical_min == 0
+        {
             return u16::try_from(selector).ok();
         }
         if selector > self.logical_max_value() {
             return None;
         }
-        let index = u16::try_from(selector - i64::from(self.logical_min)).ok()?;
+        let usage_index = self.array_usage_index.map_or(0, |index| index.get() - 1);
+        let index =
+            u16::try_from(selector - i64::from(self.logical_min) - i64::from(usage_index)).ok()?;
         self.usage_min
             .checked_add(index)
             .filter(|usage| *usage <= self.usage_max)
@@ -154,8 +164,14 @@ impl ReportField {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HidReportDescriptor<const N: usize> {
     len: usize,
-    fields: [Option<ReportField>; N],
+    fields: [Option<InputField>; N],
     pub has_report_ids: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct InputField {
+    field: ReportField,
+    report_bits: u32,
 }
 
 impl<const N: usize> HidReportDescriptor<N> {
@@ -176,7 +192,17 @@ impl<const N: usize> HidReportDescriptor<N> {
     }
 
     /// Adds a parsed Input field to the report layout.
-    pub fn push(&mut self, mut field: ReportField) -> Result<(), HidReportError> {
+    pub fn push(&mut self, field: ReportField) -> Result<(), HidReportError> {
+        self.push_with_report_bits(field, 0)
+    }
+
+    /// Adds a field and its declared Input payload length, including padding.
+    /// A length of zero lets packet validation use the fields' end offsets.
+    pub fn push_with_report_bits(
+        &mut self,
+        mut field: ReportField,
+        report_bits: u32,
+    ) -> Result<(), HidReportError> {
         if self.len == N {
             return Err(HidReportError::TooManyFields);
         }
@@ -189,19 +215,23 @@ impl<const N: usize> HidReportDescriptor<N> {
             && field.logical_min == 0
             && field.logical_max == 1
             && !field.is_variable()
+            && field.array_usage_index.is_none()
             && field.usage_max >= field.usage_min
             && u32::from(field.count) == u32::from(field.usage_max) - u32::from(field.usage_min) + 1
         {
             field.flags |= FIELD_FLAG_VARIABLE;
         }
 
-        self.fields[self.len] = Some(field);
+        self.fields[self.len] = Some(InputField { field, report_bits });
         self.len += 1;
         Ok(())
     }
 
     pub fn fields(&self) -> impl Iterator<Item = ReportField> + '_ {
-        self.fields[..self.len].iter().filter_map(|field| *field)
+        self.fields[..self.len]
+            .iter()
+            .flatten()
+            .map(|input| input.field)
     }
 
     pub fn report_id_for<'a>(&self, report: &'a [u8]) -> Result<(u8, &'a [u8]), HidReportError> {
@@ -214,15 +244,22 @@ impl<const N: usize> HidReportDescriptor<N> {
             (0, report)
         };
 
-        let mut fields = self
-            .fields()
-            .filter(|field| field.report_id == report_id)
-            .peekable();
-        if fields.peek().is_none() {
-            return Err(HidReportError::UnknownReportId);
+        let bit_len = self.input_report_bits(report_id)?;
+        if usize::try_from(bit_len.div_ceil(8)).map_or(true, |len| len > payload.len()) {
+            return Err(HidReportError::TruncatedReport);
         }
+        Ok((report_id, payload))
+    }
+
+    /// Returns the Input payload length in bits, including padding when declared.
+    pub fn input_report_bits(&self, report_id: u8) -> Result<u32, HidReportError> {
         let mut bit_len = 0;
-        for field in fields {
+        for input in self.fields[..self.len]
+            .iter()
+            .flatten()
+            .filter(|input| input.field.report_id == report_id)
+        {
+            let field = input.field;
             if field.bit_size == 0
                 || field.count == 0
                 || (!field.is_constant() && field.bit_size > 32)
@@ -233,12 +270,12 @@ impl<const N: usize> HidReportDescriptor<N> {
                 .bit_offset
                 .checked_add(u32::from(field.bit_size) * u32::from(field.count))
                 .ok_or(HidReportError::InvalidField)?;
-            bit_len = bit_len.max(end);
+            bit_len = bit_len.max(end).max(input.report_bits);
         }
-        if usize::try_from(bit_len.div_ceil(8)).map_or(true, |len| len > payload.len()) {
-            return Err(HidReportError::TruncatedReport);
+        if bit_len == 0 {
+            return Err(HidReportError::UnknownReportId);
         }
-        Ok((report_id, payload))
+        Ok(bit_len)
     }
 
     pub fn report_domains(&self, report_id: u8) -> HidReportDomains {
@@ -628,6 +665,7 @@ mod tests {
                     usage_page,
                     usage_min,
                     usage_max: usage_min + 1,
+                    array_usage_index: None,
                     bit_offset,
                     bit_size: 1,
                     count: 2,
@@ -660,6 +698,7 @@ mod tests {
                 usage_page: USAGE_PAGE_GENERIC_DESKTOP,
                 usage_min: USAGE_X,
                 usage_max: USAGE_X,
+                array_usage_index: None,
                 bit_offset: 0,
                 bit_size: 32,
                 count: 1,
@@ -682,6 +721,7 @@ mod tests {
                 usage_page: USAGE_PAGE_CONSUMER,
                 usage_min: USAGE_AC_PAN - 1,
                 usage_max: USAGE_AC_PAN,
+                array_usage_index: None,
                 bit_offset: 0,
                 bit_size: 8,
                 count: 2,
@@ -710,6 +750,7 @@ mod tests {
                 usage_page: USAGE_PAGE_GENERIC_DESKTOP,
                 usage_min: USAGE_X,
                 usage_max: USAGE_X,
+                array_usage_index: None,
                 bit_offset: 0,
                 bit_size: 8,
                 count: 1,
@@ -733,6 +774,7 @@ mod tests {
             usage_page: USAGE_PAGE_KEYBOARD,
             usage_min: 4,
             usage_max: 4,
+            array_usage_index: None,
             bit_offset: 0,
             bit_size: 1,
             count: 1,
@@ -787,6 +829,7 @@ mod tests {
             usage_page: USAGE_PAGE_GENERIC_DESKTOP,
             usage_min: USAGE_X,
             usage_max: USAGE_X,
+            array_usage_index: None,
             bit_offset: 0,
             bit_size: 32,
             count: 1,
@@ -845,6 +888,7 @@ mod tests {
                     usage_page: page,
                     usage_min: usage,
                     usage_max: usage,
+                    array_usage_index: None,
                     bit_offset: 3,
                     bit_size: width,
                     count: 1,
@@ -903,6 +947,7 @@ mod tests {
                 usage_page: USAGE_PAGE_CONSUMER,
                 usage_min: 0xe9,
                 usage_max: 0xea,
+                array_usage_index: None,
                 bit_offset: 0,
                 bit_size: 2,
                 count: 1,
@@ -930,6 +975,7 @@ mod tests {
             usage_page: USAGE_PAGE_GENERIC_DESKTOP,
             usage_min: USAGE_X,
             usage_max: USAGE_X,
+            array_usage_index: None,
             bit_offset: 1,
             bit_size: 3,
             count: 1,
@@ -943,6 +989,7 @@ mod tests {
             .push(ReportField {
                 usage_min: USAGE_Y,
                 usage_max: USAGE_Y,
+                array_usage_index: None,
                 bit_offset: 4,
                 flags: FIELD_FLAG_VARIABLE | FIELD_FLAG_RELATIVE,
                 ..field
@@ -967,6 +1014,7 @@ mod tests {
             usage_page: USAGE_PAGE_KEYBOARD,
             usage_min: 0x04,
             usage_max: 0x0b,
+            array_usage_index: None,
             bit_offset: 0,
             bit_size: 1,
             count: 8,
@@ -1026,6 +1074,7 @@ mod tests {
                 usage_page: USAGE_PAGE_KEYBOARD,
                 usage_min: 0,
                 usage_max: 0xff,
+                array_usage_index: None,
                 bit_offset: 16,
                 bit_size: 8,
                 count: 6,
@@ -1061,6 +1110,7 @@ mod tests {
                 usage_page: USAGE_PAGE_KEYBOARD,
                 usage_min: 0x04,
                 usage_max: 0x0b,
+                array_usage_index: None,
                 bit_offset: 0,
                 bit_size: 1,
                 count: 8,
@@ -1092,6 +1142,7 @@ mod tests {
                 usage_page: USAGE_PAGE_BUTTON,
                 usage_min: 1,
                 usage_max: 3,
+                array_usage_index: None,
                 bit_offset: 0,
                 bit_size: 1,
                 count: 3,
@@ -1106,6 +1157,7 @@ mod tests {
                 usage_page: USAGE_PAGE_GENERIC_DESKTOP,
                 usage_min: USAGE_X,
                 usage_max: USAGE_X,
+                array_usage_index: None,
                 bit_offset: 8,
                 bit_size: 8,
                 count: 1,
@@ -1120,6 +1172,7 @@ mod tests {
                 usage_page: USAGE_PAGE_GENERIC_DESKTOP,
                 usage_min: USAGE_Y,
                 usage_max: USAGE_Y,
+                array_usage_index: None,
                 bit_offset: 16,
                 bit_size: 8,
                 count: 1,
@@ -1162,6 +1215,7 @@ mod tests {
                 usage_page: USAGE_PAGE_BUTTON,
                 usage_min: 1,
                 usage_max: 3,
+                array_usage_index: None,
                 bit_offset: 0,
                 bit_size: 1,
                 count: 3,
@@ -1176,6 +1230,7 @@ mod tests {
                 usage_page: USAGE_PAGE_GENERIC_DESKTOP,
                 usage_min: USAGE_X,
                 usage_max: USAGE_Y,
+                array_usage_index: None,
                 bit_offset: 8,
                 bit_size: 8,
                 count: 2,
@@ -1221,6 +1276,7 @@ mod tests {
                 usage_page: USAGE_PAGE_CONSUMER,
                 usage_min: USAGE_AC_PAN,
                 usage_max: USAGE_AC_PAN + 1,
+                array_usage_index: None,
                 bit_offset: 0,
                 bit_size: 16,
                 count: 2,

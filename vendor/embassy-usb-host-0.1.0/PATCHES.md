@@ -10,12 +10,12 @@ Redistributed under the MIT option in [LICENSE-MIT](LICENSE-MIT).
 - `src/class/hid_report.rs` tracks separate Input offsets for the full Report ID
   space, validates descriptor item boundaries and stack operations, and checks
   field capacity, bit arithmetic, and signed and unsigned extraction. Usage lists
-  are read from the descriptor without a fixed-size list buffer. Layouts that
-  cannot be represented, including sparse Arrays and alternate usage sets, return
-  an error through `try_parse`. The existing `parse` API returns an empty layout
-  on error, which keeps partial layouts out of firmware decoding.
-- The standalone `Cargo.lock` is from the published crate and supports
-  `cargo test --locked` for the vendor tests.
+  are read from the descriptor without a fixed-size list buffer. Sparse Arrays
+  keep the original selector indices, and Constant padding only advances the
+  offset. `parse` preserves representable fields when a local layout is
+  unsupported or exceeds capacity. `try_parse` reports those errors.
+- The published crate's `Cargo.lock` can be copied from Cargo's registry cache
+  for standalone `cargo test --locked` runs.
 
 The root workspace and Host S3 firmware select this copy through
 `[patch.crates-io]`.
