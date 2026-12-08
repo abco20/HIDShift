@@ -8,8 +8,8 @@ use crate::runtime::BleTaskCommand;
 /// additional event for credit return. Cap it to keep GATT and route releases
 /// responsive if the controller stops making progress.
 pub const fn hid_notify_timeout_ms(interval_us: u32, peripheral_latency: u16) -> u64 {
-    const MIN_TIMEOUT_MS: u64 = 30;
-    const MAX_TIMEOUT_MS: u64 = 180;
+    const MIN_TIMEOUT_MS: u64 = 250;
+    const MAX_TIMEOUT_MS: u64 = 500;
     let credit_wait_ms = interval_us
         .saturating_mul(peripheral_latency as u32 + 2)
         .div_ceil(1_000) as u64;
@@ -142,17 +142,17 @@ mod tests {
 
     #[test]
     fn notify_deadline_allows_credit_return_on_a_slower_connection() {
-        assert_eq!(hid_notify_timeout_ms(7_500, 0), 30);
-        assert_eq!(hid_notify_timeout_ms(15_000, 4), 90);
-        assert_eq!(hid_notify_timeout_ms(30_000, 4), 180);
-        assert_eq!(hid_notify_timeout_ms(7_500, 19), 158);
-        assert_eq!(hid_notify_timeout_ms(100_000, 30), 180);
+        assert_eq!(hid_notify_timeout_ms(7_500, 0), 250);
+        assert_eq!(hid_notify_timeout_ms(15_000, 4), 250);
+        assert_eq!(hid_notify_timeout_ms(30_000, 4), 250);
+        assert_eq!(hid_notify_timeout_ms(7_500, 19), 250);
+        assert_eq!(hid_notify_timeout_ms(100_000, 30), 500);
     }
     #[test]
     fn notify_deadline_rounds_up_and_caps_large_link_parameters() {
-        assert_eq!(hid_notify_timeout_ms(15_001, 0), 31);
-        assert_eq!(hid_notify_timeout_ms(0, u16::MAX), 30);
-        assert_eq!(hid_notify_timeout_ms(u32::MAX, u16::MAX), 180);
+        assert_eq!(hid_notify_timeout_ms(125_001, 0), 251);
+        assert_eq!(hid_notify_timeout_ms(0, u16::MAX), 250);
+        assert_eq!(hid_notify_timeout_ms(u32::MAX, u16::MAX), 500);
     }
 
     use crate::bridge::NotifyReason;

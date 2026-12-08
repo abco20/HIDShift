@@ -134,35 +134,55 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
         }
         BleTaskCommand::Notify { report, reason, .. } => {
             let critical_release = reason != hidshift::NotifyReason::Input;
-            let notify_result = with_timeout(
-                ble_notify_timeout(conn),
-                send_ble_hid_report(stack, server, conn, report),
-            )
-            .await;
-            // The direct-send API also writes the shared GATT attribute.
-            // Clear it before processing another ATT request, even on timeout.
-            clear_shared_hid_value(server, report);
-            let failed = match notify_result {
-                Ok(true) => false,
-                Ok(false) => {
-                    log::warn!(
-                        "firmware: ble notify failed host={} reason={:?}",
-                        host_id.0,
-                        reason
-                    );
-                    let _ = sender.try_send(ControlMessage::DiagnosticsEvent(
-                        RuntimeDiagnosticsEvent::BleNotifyFailed,
-                    ));
-                    true
-                }
-                Err(_) => {
-                    log::warn!("firmware: ble notify timeout host={}", host_id.0);
-                    let _ = sender.try_send(ControlMessage::DiagnosticsEvent(
-                        RuntimeDiagnosticsEvent::BleNotifyTimedOut { critical_release },
-                    ));
-                    true
-                }
+            let max_attempts = if critical_release {
+                usize::from(hidshift::BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD)
+            } else {
+                1
             };
+            let mut failed = true;
+            for attempt in 0..max_attempts {
+                let notify_result = with_timeout(
+                    ble_notify_timeout(conn),
+                    send_ble_hid_report(stack, server, conn, report),
+                )
+                .await;
+                // The direct-send API also writes the shared GATT attribute.
+                // Clear it before processing another ATT request, even on timeout.
+                clear_shared_hid_value(server, report);
+                match notify_result {
+                    Ok(true) => {
+                        failed = false;
+                        break;
+                    }
+                    Ok(false) => {
+                        log::warn!(
+                            "firmware: ble notify failed host={} reason={:?} attempt={}/{}",
+                            host_id.0,
+                            reason,
+                            attempt + 1,
+                            max_attempts
+                        );
+                        if attempt + 1 == max_attempts {
+                            let _ = sender.try_send(ControlMessage::DiagnosticsEvent(
+                                RuntimeDiagnosticsEvent::BleNotifyFailed,
+                            ));
+                        }
+                    }
+                    Err(_) => {
+                        log::warn!(
+                            "firmware: ble notify timeout host={} attempt={}/{}",
+                            host_id.0,
+                            attempt + 1,
+                            max_attempts
+                        );
+                        if attempt + 1 == max_attempts {
+                            let _ = sender.try_send(ControlMessage::DiagnosticsEvent(
+                                RuntimeDiagnosticsEvent::BleNotifyTimedOut { critical_release },
+                            ));
+                        }
+                    }
+                }
+            }
             let connection_slot = &mut connection_slots[slot_index];
             if !failed {
                 connection_slot.hid_readback.store(report);

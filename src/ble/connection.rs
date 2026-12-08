@@ -53,7 +53,7 @@ impl<const HOSTS: usize> Default for BleInputGate<HOSTS> {
 /// Consecutive HID notification failures tolerated before rebuilding a BLE
 /// connection. A successful notification proves forward progress and resets
 /// the streak.
-pub const BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD: u8 = 3;
+pub const BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD: u8 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BleNotifyFailureAction {
@@ -1257,14 +1257,12 @@ mod tests {
     fn notify_health_disconnects_after_consecutive_failures() {
         let mut health = BleNotifyHealth::new();
 
-        assert_eq!(
-            health.record_failure(),
-            BleNotifyFailureAction::KeepConnection
-        );
-        assert_eq!(
-            health.record_failure(),
-            BleNotifyFailureAction::KeepConnection
-        );
+        for _ in 1..BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD {
+            assert_eq!(
+                health.record_failure(),
+                BleNotifyFailureAction::KeepConnection
+            );
+        }
         assert_eq!(health.record_failure(), BleNotifyFailureAction::Disconnect);
         assert_eq!(
             health.consecutive_failures(),
