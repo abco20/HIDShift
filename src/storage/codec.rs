@@ -16,6 +16,8 @@ use crate::output_target::{
 };
 use crate::settings::{GlobalSettings, InputSettings};
 
+const HOST_RECONNECT_PAUSED: u8 = 0x01;
+
 pub fn encode_storage_image(state: &StorageState) -> Result<[u8; STORAGE_IMAGE_LEN], StorageError> {
     state.validate()?;
     validate_global_settings(state.global_settings)?;
@@ -217,7 +219,11 @@ fn encode_host_record(host: StoredHostProfile, out: &mut [u8]) -> Result<(), Sto
     out[4] = bool_byte(host.consumer_cccd_enabled);
     out[5] = bool_byte(host.keyboard_output_cccd_enabled);
     out[6] = host.name.as_bytes().len() as u8;
-    out[7] = 0;
+    out[7] = if host.reconnect_paused {
+        HOST_RECONNECT_PAUSED
+    } else {
+        0
+    };
     out[8..8 + MAX_HOST_NAME_LEN].copy_from_slice(host.name.storage_bytes());
     encode_bond(host.bond, &mut out[40..40 + STORED_BOND_LEN])?;
     encode_destination_mapping(host.mapping, &mut out[88..120]);
@@ -427,6 +433,9 @@ fn decode_input_profile(bytes: &[u8]) -> Result<InputProfile, StorageError> {
 }
 
 fn decode_host_record(record: &[u8]) -> Result<StoredHostProfile, StorageError> {
+    if record[7] & !HOST_RECONNECT_PAUSED != 0 {
+        return Err(StorageError::InvalidHostFlags);
+    }
     let name_len = record[6] as usize;
     let bytes = record[8..8 + MAX_HOST_NAME_LEN]
         .try_into()
@@ -436,6 +445,7 @@ fn decode_host_record(record: &[u8]) -> Result<StoredHostProfile, StorageError> 
     Ok(StoredHostProfile {
         host_id: HostId(record[0]),
         bonded: record[1] != 0,
+        reconnect_paused: record[7] & HOST_RECONNECT_PAUSED != 0,
         keyboard_cccd_enabled: record[2] != 0,
         mouse_cccd_enabled: record[3] != 0,
         consumer_cccd_enabled: record[4] != 0,
@@ -592,6 +602,39 @@ mod tests {
     }
 
     #[test]
+    fn v1_host_record_rejects_unknown_flags() {
+        let mut record = [0; STORED_HOST_RECORD_LEN];
+        record[0] = 1;
+        for flags in [0x02, 0x03, 0x80] {
+            record[7] = flags;
+            assert_eq!(
+                decode_host_record(&record),
+                Err(StorageError::InvalidHostFlags)
+            );
+        }
+    }
+
+    #[test]
+    fn v1_host_reconnect_pause_uses_bit_zero() {
+        let flags_offset = STORAGE_HEADER_LEN + STORAGE_BODY_PREFIX_LEN + 7;
+        for (reconnect_paused, expected_flags) in [(false, 0), (true, 0x01)] {
+            let mut state = StorageState::new(42);
+            state
+                .push_host(StoredHostProfile {
+                    host_id: HostId(1),
+                    bonded: true,
+                    reconnect_paused,
+                    ..StoredHostProfile::empty()
+                })
+                .unwrap();
+            let image = encode_storage_image(&state).unwrap();
+            assert_eq!(&image[4..6], &[1, 0]);
+            assert_eq!(image[flags_offset], expected_flags);
+            assert_eq!(decode_storage_image(&image), Ok(state));
+        }
+    }
+
+    #[test]
     fn storage_image_round_trips_profiles_cccd_and_last_active_host() {
         let mut state = StorageState::new(42);
         state.last_active_host = Some(HostId(1));
@@ -599,6 +642,7 @@ mod tests {
             .push_host(StoredHostProfile {
                 host_id: HostId(1),
                 bonded: true,
+                reconnect_paused: false,
                 keyboard_cccd_enabled: true,
                 mouse_cccd_enabled: false,
                 consumer_cccd_enabled: true,
@@ -702,6 +746,7 @@ mod tests {
             .push_host(StoredHostProfile {
                 host_id: HostId(1),
                 bonded: true,
+                reconnect_paused: false,
                 keyboard_cccd_enabled: true,
                 mouse_cccd_enabled: true,
                 consumer_cccd_enabled: false,

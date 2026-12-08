@@ -78,6 +78,10 @@ pub enum BleTaskCommand {
         host_id: HostId,
         bond: Option<StoredBond>,
     },
+    SetHostReconnectPaused {
+        host_id: HostId,
+        paused: bool,
+    },
     ActivateInput {
         host_id: HostId,
     },
@@ -157,7 +161,10 @@ impl BleTaskCommand {
     pub const fn changes_advertising_policy(self) -> bool {
         matches!(
             self,
-            Self::AllowPairing { .. } | Self::RejectPairing { .. } | Self::ClearBond { .. }
+            Self::AllowPairing { .. }
+                | Self::RejectPairing { .. }
+                | Self::ClearBond { .. }
+                | Self::SetHostReconnectPaused { .. }
         )
     }
 
@@ -177,6 +184,7 @@ impl BleTaskCommand {
             Self::AllowPairing { .. }
             | Self::RejectPairing { .. }
             | Self::ClearBond { .. }
+            | Self::SetHostReconnectPaused { .. }
             | Self::ActivateInput { .. }
             | Self::ManagementResponse { .. }
             | Self::ManagementEvent { .. } => BleCommandLane::Control,
@@ -196,6 +204,7 @@ impl BleTaskCommand {
             Self::AllowPairing { .. }
             | Self::RejectPairing { .. }
             | Self::ClearBond { .. }
+            | Self::SetHostReconnectPaused { .. }
             | Self::ActivateInput { .. }
             | Self::ManagementResponse { .. } => CommandClass::Critical,
             Self::ManagementEvent { .. } => CommandClass::BestEffort,

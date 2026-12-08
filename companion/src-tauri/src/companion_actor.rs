@@ -22,9 +22,9 @@ use crate::native_hid::{NativeHid, NativeHidEvent};
 use crate::native_notification::DesktopNotifier;
 use crate::native_state::{
     AutomaticRouteSwitch, CompanionSnapshot, ComputerMetadataRegistration, LocalRoutePolicy,
-    NativeConnectionKind, NativePreferences, WiredHostLinkRegistration, firmware_host_name,
-    load_preferences, local_computer_metadata, retain_registered_local_host, save_preferences,
-    standard_wired_present, standard_wired_ready,
+    NativeConnectionKind, NativePreferences, WiredHostLinkRegistration, exclude_paused_ble_routes,
+    firmware_host_name, load_preferences, local_computer_metadata, retain_registered_local_host,
+    save_preferences, standard_wired_present, standard_wired_ready,
 };
 
 mod management;
@@ -460,6 +460,7 @@ impl CompanionActor {
             &self.app,
             crate::native_tray::TraySnapshot {
                 connection_label: self.connection.as_ref().map(Connection::label).as_deref(),
+                connection_revision: self.connection_revision,
                 status: self.status,
                 output: self.output_status,
                 host_names: &self.host_names,
@@ -644,17 +645,25 @@ impl CompanionActor {
     }
 
     fn reconcile_local_route(&mut self) {
-        if self
+        let reading_output = self
             .current_request
-            .iter()
-            .chain(&self.queued)
-            .any(|request| matches!(request.command, ManagementCommand::SelectOutputTarget(_)))
+            .as_ref()
+            .is_some_and(|request| request.command == ManagementCommand::GetOutputTargetStatus);
+        if reading_output
+            || self
+                .current_request
+                .iter()
+                .chain(&self.queued)
+                .any(|request| matches!(request.command, ManagementCommand::SelectOutputTarget(_)))
         {
             return;
         }
         let Some(output) = self.output_status else {
             return;
         };
+        let output = self
+            .status
+            .map_or(output, |status| exclude_paused_ble_routes(output, status));
         let local = LocalComputerIdentity {
             ble_host: self.local_ble_host,
             wired: self.local_wired_present,

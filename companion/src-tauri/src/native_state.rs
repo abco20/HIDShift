@@ -150,6 +150,18 @@ pub fn retain_registered_local_host(
     })
 }
 
+pub fn exclude_paused_ble_routes(
+    mut output: ManagementOutputTargetStatus,
+    status: ManagementStatus,
+) -> ManagementOutputTargetStatus {
+    for (index, host) in status.hosts.iter().enumerate() {
+        if host.reconnect_paused {
+            output.ready_ble_mask &= !(1 << index);
+        }
+    }
+    output
+}
+
 impl LocalRoutePolicy {
     pub fn select_this_computer(&mut self) {
         self.follows_this_computer = true;
@@ -316,6 +328,37 @@ mod tests {
             mirror_configured: false,
             operation_id: 0,
         }
+    }
+
+    #[test]
+    fn paused_host_cannot_be_selected_by_wired_fallback_with_stale_output_status() {
+        let mut status = ManagementStatus::empty(4);
+        let local = LocalComputerIdentity {
+            ble_host: Some(HostId(1)),
+            wired: false,
+        };
+        let stale_output = output_status(
+            ManagementOutputTarget::Wired,
+            OutputTargetAvailability::Unavailable,
+            false,
+        );
+        let mut policy = LocalRoutePolicy::default();
+        policy.select_this_computer();
+
+        status.hosts[0].reconnect_paused = true;
+        let output = exclude_paused_ble_routes(stale_output, status);
+        assert_eq!(policy.reconcile(output, local), None);
+
+        status.hosts[0].reconnect_paused = false;
+        status.hosts[0].connected = true;
+        let output = exclude_paused_ble_routes(stale_output, status);
+        assert_eq!(
+            policy.reconcile(output, local),
+            Some(AutomaticRouteSwitch {
+                route: DestinationRoute::Ble(HostId(1)),
+                notify_fallback: false,
+            })
+        );
     }
 
     #[test]

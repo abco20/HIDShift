@@ -13,7 +13,7 @@ pub use inventory::{
 };
 
 use hidshift::{
-    MANAGEMENT_EVENT_LEN, MANAGEMENT_HID_EVENT_PACKET_LEN, MANAGEMENT_HID_EVENT_REPORT_ID,
+    HostId, MANAGEMENT_EVENT_LEN, MANAGEMENT_HID_EVENT_PACKET_LEN, MANAGEMENT_HID_EVENT_REPORT_ID,
     MANAGEMENT_HID_REQUEST_PACKET_LEN, MANAGEMENT_HID_REQUEST_REPORT_ID,
     MANAGEMENT_HID_RESPONSE_PACKET_LEN, MANAGEMENT_HID_RESPONSE_REPORT_ID, MANAGEMENT_REQUEST_LEN,
     MANAGEMENT_RESPONSE_LEN, ManagementCommand, ManagementEvent, ManagementOutputTarget,
@@ -200,6 +200,14 @@ impl ManagementClient {
             next_request_id: initial_request_id,
             pending: None,
         }
+    }
+
+    pub fn disconnect_host(&mut self, host_id: HostId) -> Result<PendingRequest, ClientError> {
+        self.begin(ManagementCommand::DisconnectHost(host_id))
+    }
+
+    pub fn connect_host(&mut self, host_id: HostId) -> Result<PendingRequest, ClientError> {
+        self.begin(ManagementCommand::ConnectHost(host_id))
     }
 
     pub fn begin(&mut self, command: ManagementCommand) -> Result<PendingRequest, ClientError> {
@@ -404,7 +412,26 @@ mod tests {
     #[cfg(feature = "debug-serial")]
     use super::debug_serial::*;
     use super::*;
-    use hidshift::{HostId, ManagementSettingsBatch, ManagementStatus, SettingTarget};
+    use hidshift::{ManagementSettingsBatch, ManagementStatus, SettingTarget};
+
+    #[test]
+    fn host_connection_helpers_use_the_pending_request_exchange() {
+        let mut client = ManagementClient::new(7);
+        let host = HostId(2);
+        let pause = client.disconnect_host(host).unwrap();
+        assert_eq!(
+            pause.request.command,
+            ManagementCommand::DisconnectHost(host)
+        );
+        assert_eq!(
+            client.connect_host(host),
+            Err(ClientError::RequestAlreadyPending)
+        );
+        assert_eq!(client.accept(&response(7)).unwrap().request_id, 7);
+        let resume = client.connect_host(host).unwrap();
+        assert_eq!(resume.request.command, ManagementCommand::ConnectHost(host));
+        assert_eq!(resume.request.request_id, 8);
+    }
 
     fn response(request_id: u8) -> [u8; MANAGEMENT_RESPONSE_LEN] {
         ManagementResponse {

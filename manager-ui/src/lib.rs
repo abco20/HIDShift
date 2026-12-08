@@ -479,6 +479,7 @@ mod tests {
             connected: true,
             encrypted: true,
             bonded: true,
+            reconnect_paused: false,
         };
         status.hosts[1] = status.hosts[0];
         status.active_host = Some(HostId(1));

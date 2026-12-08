@@ -53,9 +53,24 @@ and read their state with `GET_OUTPUT_TARGET_STATUS`. Mirror configuration uses
 `GET_MIRROR_CANDIDATE`, `SET_MIRROR_TARGET`, and `CLEAR_MIRROR_TARGET`.
 
 Output and Mirror selections are independent persisted values. Selecting BLE
-keeps the Mirror target but presents neutral Fallback USB. No command performs
-automatic failover. Mirror operations are asynchronous; status reports
+keeps the Mirror target but presents neutral Fallback USB. Mirror operations
+are asynchronous. Status reports
 selected/active targets, availability, presentation, and operation ID.
+
+`DISCONNECT_HOST` (`0x18`) pauses reconnects for a bonded BLE slot and ends
+its link while preserving the bond. If the slot was selected, the device sends
+release reports and switches to the next ready destination, or selects Wired
+when none is ready. `CONNECT_HOST` (`0x19`) resumes connections for the slot
+without selecting it. The pause state is saved per slot and restored at boot.
+Global `auto_reconnect` controls automatic reconnects for unpaused slots.
+`CONNECT_HOST` also lets a slot reconnect for the current boot when global
+automatic reconnect is disabled.
+
+Both commands take one host-slot byte and return status. An out-of-range slot
+returns `InvalidHost`, and an empty or unbonded slot returns `HostNotFound`.
+Both commands return `Unavailable` if persistent storage is unavailable.
+Bit 4 (`0x10`) of the host flags in Status and Host Info means reconnect is
+paused. Selecting a paused slot returns `Unavailable` until it is resumed.
 
 `ENTER_DEVICE_UPDATE_MODE` (opcode `0x16`, one payload byte) is available on
 the dual-S3 Host management UART. Mode `0` returns the Device PHY to
@@ -79,7 +94,8 @@ scope, target ID, and zero-based index within that scope. The response has tag
 `0x0c` and a 15-byte payload with scope in the high nibble and target ID in the
 low nibble of byte 5, the echoed index in byte 6, and 13 packed value bytes. Use the
 matching schema's order and bit widths to read unsigned values least-significant
-bit first. A page contains every consecutive value that fits. Use the index of
+bit first. A page contains every consecutive setting applicable to the target
+that fits. Use the index of
 the first value that did not fit as the next cursor, and stop at the end of the
 scope.
 

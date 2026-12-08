@@ -152,7 +152,7 @@ impl AppState {
             self.cache.with_untracked(|values| {
                 hidshift::SETTING_DESCRIPTORS
                     .iter()
-                    .filter(|descriptor| descriptor.scope == target.scope())
+                    .filter(|descriptor| descriptor.applies_to(target))
                     .all(|descriptor| values.setting(descriptor.id, target).is_some())
             })
         };

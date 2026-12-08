@@ -1541,6 +1541,7 @@ fn storage_state_snapshot_contains_bond_cccd_and_last_active_host() {
         &[StoredHostProfile {
             host_id: HOST_A,
             bonded: true,
+            reconnect_paused: false,
             keyboard_cccd_enabled: true,
             mouse_cccd_enabled: true,
             consumer_cccd_enabled: true,
@@ -1560,6 +1561,7 @@ fn restore_storage_state_recovers_bond_cccd_and_last_active_without_connecting_h
         .push_host(StoredHostProfile {
             host_id: HOST_B,
             bonded: true,
+            reconnect_paused: false,
             keyboard_cccd_enabled: true,
             mouse_cccd_enabled: false,
             consumer_cccd_enabled: true,
@@ -1585,6 +1587,7 @@ fn restore_storage_state_recovers_bond_cccd_and_last_active_without_connecting_h
         &[StoredHostProfile {
             host_id: HOST_B,
             bonded: true,
+            reconnect_paused: false,
             keyboard_cccd_enabled: true,
             mouse_cccd_enabled: false,
             consumer_cccd_enabled: true,

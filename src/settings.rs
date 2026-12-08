@@ -213,6 +213,12 @@ pub struct SettingDescriptor {
     pub restart_required: bool,
 }
 
+impl SettingDescriptor {
+    pub fn applies_to(&self, target: SettingTarget) -> bool {
+        self.scope == target.scope()
+    }
+}
+
 macro_rules! settings_schema {
     ($(
         $variant:ident = $id:literal => {

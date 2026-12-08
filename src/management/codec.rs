@@ -37,6 +37,8 @@ const OP_CLEAR_MIRROR_TARGET: u8 = 0x14;
 const OP_SET_WIRED_HOST_LINK: u8 = 0x15;
 const OP_ENTER_DEVICE_UPDATE_MODE: u8 = 0x16;
 const OP_GET_SETTINGS_BATCH: u8 = 0x17;
+const OP_DISCONNECT_HOST: u8 = 0x18;
+const OP_CONNECT_HOST: u8 = 0x19;
 
 const PAYLOAD_NONE: u8 = 0;
 const PAYLOAD_STATUS: u8 = 1;
@@ -80,6 +82,8 @@ impl ManagementRequest {
             (OP_GET_STATUS, []) => ManagementCommand::GetStatus,
             (OP_START_PAIRING, [host]) => ManagementCommand::StartPairing(HostId(*host)),
             (OP_FORGET_HOST, [host]) => ManagementCommand::ForgetHost(HostId(*host)),
+            (OP_DISCONNECT_HOST, [host]) => ManagementCommand::DisconnectHost(HostId(*host)),
+            (OP_CONNECT_HOST, [host]) => ManagementCommand::ConnectHost(HostId(*host)),
             (OP_GET_HOST_INFO, [host]) => ManagementCommand::GetHostInfo(HostId(*host)),
             (OP_CANCEL_PAIRING, []) => ManagementCommand::CancelPairing,
             (OP_GET_USB_DEVICE, [index, name_offset]) => ManagementCommand::GetUsbDevice {
@@ -195,6 +199,12 @@ impl ManagementRequest {
             }
             ManagementCommand::ForgetHost(host_id) => {
                 encode_host_command(&mut bytes, OP_FORGET_HOST, host_id)
+            }
+            ManagementCommand::DisconnectHost(host_id) => {
+                encode_host_command(&mut bytes, OP_DISCONNECT_HOST, host_id)
+            }
+            ManagementCommand::ConnectHost(host_id) => {
+                encode_host_command(&mut bytes, OP_CONNECT_HOST, host_id)
             }
             ManagementCommand::GetHostInfo(host_id) => {
                 encode_host_command(&mut bytes, OP_GET_HOST_INFO, host_id)

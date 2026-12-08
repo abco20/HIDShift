@@ -54,6 +54,10 @@ pub enum BridgeEvent {
     ClearHost {
         host_id: HostId,
     },
+    SetHostReconnectPaused {
+        host_id: HostId,
+        paused: bool,
+    },
     SelectOutputTarget {
         target: OutputTarget,
     },
@@ -87,6 +91,10 @@ pub enum BridgeAction {
     ClearBond {
         host_id: HostId,
         bond: Option<StoredBond>,
+    },
+    SetHostReconnectPaused {
+        host_id: HostId,
+        paused: bool,
     },
     ActivateInput {
         host_id: HostId,

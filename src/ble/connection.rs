@@ -124,6 +124,90 @@ pub const fn restrict_advertising_to_bonded_peers(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReconnectMode {
+    Automatic,
+    Paused,
+    Resumed,
+}
+
+/// Session policy for retained bonds, independent of the selected input route.
+pub struct BleReconnectPolicy<const HOSTS: usize> {
+    modes: [ReconnectMode; HOSTS],
+    auto_reconnect: bool,
+}
+
+impl<const HOSTS: usize> BleReconnectPolicy<HOSTS> {
+    pub fn from_storage(storage: Option<&StorageState>) -> Self {
+        let mut policy = Self {
+            modes: [ReconnectMode::Automatic; HOSTS],
+            auto_reconnect: storage.is_none_or(|state| state.global_settings.auto_reconnect),
+        };
+        if let Some(storage) = storage {
+            for host in storage.hosts().iter().filter(|host| host.reconnect_paused) {
+                policy.set_paused(host.host_id, true);
+            }
+        }
+        policy
+    }
+
+    pub fn set_paused(&mut self, host_id: HostId, paused: bool) {
+        if let Some(index) = host_index::<HOSTS>(host_id) {
+            self.modes[index] = if paused {
+                ReconnectMode::Paused
+            } else {
+                ReconnectMode::Resumed
+            };
+        }
+    }
+
+    pub fn reset_host(&mut self, host_id: HostId) {
+        if let Some(index) = host_index::<HOSTS>(host_id) {
+            self.modes[index] = ReconnectMode::Automatic;
+        }
+    }
+
+    fn allows_reconnect(&self, host_id: HostId, pairing: bool) -> bool {
+        match host_index::<HOSTS>(host_id).map(|index| self.modes[index]) {
+            Some(ReconnectMode::Automatic) => self.auto_reconnect || pairing,
+            Some(ReconnectMode::Resumed) => true,
+            Some(ReconnectMode::Paused) | None => false,
+        }
+    }
+
+    /// Resolve the peer against all bonds, including paused ones, before
+    /// considering an open pairing slot for an unknown peer.
+    pub fn admit_bonded_peer<'a>(
+        &self,
+        profiles: &'a [StoredHostProfile],
+        peer: BlePeerIdentity,
+        pairing_host: Option<HostId>,
+    ) -> Result<Option<&'a StoredHostProfile>, HostId> {
+        let host = resolve_bonded_peer(profiles.iter(), peer);
+        if let Some(host) = host
+            && !self.allows_reconnect(host.host_id, pairing_host == Some(host.host_id))
+        {
+            return Err(host.host_id);
+        }
+        Ok(host)
+    }
+
+    pub fn should_advertise<const SLOTS: usize>(
+        &self,
+        profiles: &[StoredHostProfile],
+        slots: &BleConnectionSlots<SLOTS>,
+        pairing_open: bool,
+    ) -> bool {
+        slots.should_advertise()
+            && (pairing_open
+                || profiles.iter().any(|host| {
+                    host.bond.is_some()
+                        && self.allows_reconnect(host.host_id, false)
+                        && slots.dispatch_slot_for_host(host.host_id).is_none()
+                }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BleConnectionTiming {
     pub interval_min_us: u32,
     pub interval_max_us: u32,
@@ -534,22 +618,6 @@ impl<const SLOTS: usize> BleConnectionSlots<SLOTS> {
         self.entries.iter().any(Option::is_none)
     }
 
-    /// Returns whether an already-connected peripheral should advertise an
-    /// additional slot.
-    ///
-    /// Advertising remains enabled while a registered session has not yet
-    /// reconnected. It stops once every retained peer is connected, avoiding
-    /// permanent advertising load without making a second host wait for the
-    /// active host to disconnect.
-    pub fn should_advertise_additional_connection(
-        &self,
-        pairing_window_open: bool,
-        retained_session_count: usize,
-    ) -> bool {
-        self.should_advertise()
-            && (pairing_window_open || self.connected_count() < retained_session_count)
-    }
-
     pub fn is_connected(&self, slot: usize) -> bool {
         self.entries.get(slot).map(Option::is_some).unwrap_or(false)
     }
@@ -717,6 +785,7 @@ mod tests {
         StoredHostProfile {
             host_id: HostId(host_id),
             bonded: true,
+            reconnect_paused: false,
             keyboard_cccd_enabled: false,
             mouse_cccd_enabled: false,
             consumer_cccd_enabled: false,
@@ -782,16 +851,52 @@ mod tests {
 
     #[test]
     fn additional_connection_advertising_restores_retained_sessions() {
+        let mut storage = StorageState::new(1);
+        storage.push_host(stored_host(1, peer(1))).unwrap();
+        let mut second = stored_host(2, peer(2));
+        second.reconnect_paused = true;
+        storage.push_host(second).unwrap();
+        let mut policy = BleReconnectPolicy::<4>::from_storage(Some(&storage));
         let mut slots = BleConnectionSlots::<2>::new();
+        let advertise = |policy: &BleReconnectPolicy<4>, slots: &BleConnectionSlots<2>, pairing| {
+            policy.should_advertise(storage.hosts(), slots, pairing)
+        };
+        assert!(advertise(&policy, &slots, false));
         slots.connect_first_free(HostId(1), peer(1)).unwrap();
+        assert!(!advertise(&policy, &slots, false));
+        assert!(advertise(&policy, &slots, true));
 
-        assert!(!slots.should_advertise_additional_connection(false, 1));
-        assert!(slots.should_advertise_additional_connection(false, 2));
-        assert!(slots.should_advertise_additional_connection(true, 1));
+        policy.set_paused(HostId(2), false);
+        assert!(advertise(&policy, &slots, false));
+        let second_slot = slots.connect_first_free(HostId(2), peer(2)).unwrap();
+        assert!(!advertise(&policy, &slots, true));
 
-        slots.connect_first_free(HostId(2), peer(2)).unwrap();
-        assert!(!slots.should_advertise_additional_connection(false, 2));
-        assert!(!slots.should_advertise_additional_connection(true, 2));
+        policy.set_paused(HostId(2), true);
+        slots.set_disconnected(second_slot.index()).unwrap();
+        assert!(!advertise(&policy, &slots, false));
+        policy.set_paused(HostId(1), true);
+        slots.set_disconnected(0).unwrap();
+        assert!(!advertise(&policy, &slots, false));
+        assert!(advertise(&policy, &slots, true));
+    }
+
+    #[test]
+    fn explicit_resume_allows_reconnect_when_global_auto_reconnect_is_disabled() {
+        let mut storage = StorageState::new(1);
+        storage.global_settings.auto_reconnect = false;
+        storage.push_host(stored_host(1, peer(1))).unwrap();
+        let host = HostId(1);
+        let mut policy = BleReconnectPolicy::<4>::from_storage(Some(&storage));
+        let mut slots = BleConnectionSlots::<2>::new();
+        assert!(!policy.should_advertise(storage.hosts(), &slots, false));
+        policy.set_paused(host, false);
+        assert!(policy.should_advertise(storage.hosts(), &slots, false));
+        let slot = slots.connect_first_free(host, peer(1)).unwrap();
+        assert!(!policy.should_advertise(storage.hosts(), &slots, false));
+        slots.set_disconnected(slot.index()).unwrap();
+        assert!(policy.should_advertise(storage.hosts(), &slots, false));
+        policy.reset_host(host);
+        assert!(!policy.should_advertise(storage.hosts(), &slots, false));
     }
 
     #[test]
@@ -862,6 +967,7 @@ mod tests {
         storage.push_host(stored_host(3, identity)).unwrap();
         let mut revocations = BleBondRevocations::<4>::new();
         revocations.revoke(HostId(3), storage.hosts()[1].bond);
+        let mut reconnect = BleReconnectPolicy::<4>::from_storage(Some(&storage));
 
         for peer_address in [
             [0xaa, 0xfb, 0x0d, 0x94, 0x81, 0x70],
@@ -878,6 +984,17 @@ mod tests {
                 Some(HostId(3))
             );
             assert!(revocations.blocks(peer));
+
+            reconnect.set_paused(HostId(3), true);
+            assert_eq!(
+                reconnect.admit_bonded_peer(storage.hosts(), peer, Some(HostId(2))),
+                Err(HostId(3))
+            );
+            reconnect.set_paused(HostId(3), false);
+            assert_eq!(
+                reconnect.admit_bonded_peer(storage.hosts(), peer, None),
+                Ok(Some(&storage.hosts()[1]))
+            );
 
             let mut unknown = peer;
             unknown.peer_address[0] ^= 1;

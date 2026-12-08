@@ -1,3 +1,4 @@
+use super::target::TargetTransition;
 use super::{
     Bridge, BridgeAction, BridgeError, BridgeEvent, BridgeStatus, NotifyReason, PairingSession,
     push_action,
@@ -15,6 +16,14 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
         match event {
             BridgeEvent::InputFrame(_) => unreachable!("input frames use the data plane"),
             BridgeEvent::HostConnected { host_id } => {
+                if self
+                    .state
+                    .hosts
+                    .host(host_id)
+                    .is_some_and(|host| host.reconnect_paused)
+                {
+                    return Ok(());
+                }
                 self.state.hosts.on_connected(host_id)?;
                 self.refresh_selected_target_availability();
                 self.push_status(out)
@@ -25,7 +34,7 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
                 self.state.hosts.on_disconnected(host_id);
                 self.refresh_selected_target_availability();
                 if should_fallback && let Some(target) = self.next_ready_output_target() {
-                    return self.transition_output_target(target, None, out);
+                    self.transition_output_target(target, TargetTransition::LinkLost, out)?;
                 }
                 self.push_status(out)
             }
@@ -35,14 +44,17 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
                 bonded,
                 bond,
             } => {
-                let persist = self
+                let bond_changed = self
                     .state
                     .hosts
                     .on_security_changed(host_id, encrypted, bonded, bond)?;
-                if persist {
+                let pairing_completed = bonded && self.state.pairable_host() == Some(host_id);
+                let pause_cleared =
+                    pairing_completed && self.state.hosts.set_reconnect_paused(host_id, false);
+                if bond_changed || pause_cleared {
                     push_action(out, BridgeAction::PersistProfiles)?;
                 }
-                if bonded && self.state.pairable_host() == Some(host_id) {
+                if pairing_completed {
                     self.state.pairing = None;
                     push_action(out, BridgeAction::RejectPairing { host_id })?;
                 }
@@ -95,6 +107,9 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
             BridgeEvent::EnterPairingMode { session } => self.enter_pairing_mode(session, out),
             BridgeEvent::PairingModeExpired { host_id } => self.expire_pairing_mode(host_id, out),
             BridgeEvent::ClearHost { host_id } => self.clear_host(host_id, out),
+            BridgeEvent::SetHostReconnectPaused { host_id, paused } => {
+                self.set_host_reconnect_paused(host_id, paused, out)
+            }
             BridgeEvent::SelectOutputTarget { target } => self.select_output_target(target, out),
             BridgeEvent::WiredAvailabilityChanged { availability } => {
                 self.wired_availability_changed(availability, out)
@@ -113,6 +128,13 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
         session: PairingSession,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
+        if self
+            .state
+            .hosts
+            .set_reconnect_paused(session.host_id, false)
+        {
+            push_action(out, BridgeAction::PersistProfiles)?;
+        }
         if let Some(previous) = self.state.pairing.replace(session)
             && previous.host_id != session.host_id
         {
@@ -128,6 +150,35 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
             BridgeAction::AllowPairing {
                 host_id: session.host_id,
             },
+        )?;
+        self.push_status(out)
+    }
+
+    fn set_host_reconnect_paused<const ACTIONS: usize>(
+        &mut self,
+        host_id: HostId,
+        paused: bool,
+        out: &mut heapless::Vec<BridgeAction, ACTIONS>,
+    ) -> Result<(), BridgeError> {
+        let Some(host) = self.state.hosts.host(host_id) else {
+            return Ok(());
+        };
+        if paused {
+            if host.reconnect_paused {
+                return self.push_status(out);
+            }
+            if let Some(target) = self.manual_disconnect_fallback(host_id) {
+                self.transition_output_target(target, TargetTransition::ManualDisconnect, out)?;
+            }
+            self.state.hosts.on_disconnected(host_id);
+        }
+        if self.state.hosts.set_reconnect_paused(host_id, paused) {
+            push_action(out, BridgeAction::PersistProfiles)?;
+        }
+        // Connect can also explicitly resume a host when global auto-reconnect is disabled.
+        push_action(
+            out,
+            BridgeAction::SetHostReconnectPaused { host_id, paused },
         )?;
         self.push_status(out)
     }

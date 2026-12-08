@@ -200,6 +200,7 @@ fn response_json(response: ManagementResponse) -> serde_json::Value {
                     "connected": host.connected,
                     "encrypted": host.encrypted,
                     "bonded": host.bonded,
+                    "reconnect_paused": host.reconnect_paused,
                 }))
                 .collect::<Vec<_>>(),
         }),
@@ -210,6 +211,7 @@ fn response_json(response: ManagementResponse) -> serde_json::Value {
             "connected": info.status.connected,
             "encrypted": info.status.encrypted,
             "bonded": info.status.bonded,
+            "reconnect_paused": info.status.reconnect_paused,
         }),
         ManagementResponsePayload::UsbDevice(device) => serde_json::json!({
             "index": device.index,
@@ -302,6 +304,49 @@ fn output_target_json(target: ManagementOutputTarget) -> serde_json::Value {
         ManagementOutputTarget::Wired => serde_json::json!({ "kind": "wired" }),
         ManagementOutputTarget::Ble(host) => {
             serde_json::json!({ "kind": "destination", "id": host.0 })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hidshift::{
+        ManagementHostInfo, ManagementHostName, ManagementHostStatus, ManagementStatus,
+    };
+
+    use super::*;
+
+    #[test]
+    fn status_and_host_info_include_reconnect_paused_as_a_boolean() {
+        let host = ManagementHostStatus {
+            known: true,
+            bonded: true,
+            ..ManagementHostStatus::empty()
+        };
+        let mut status = ManagementStatus::empty(2);
+        status.hosts[0] = ManagementHostStatus {
+            reconnect_paused: true,
+            ..host
+        };
+        status.hosts[1] = host;
+        let response = ManagementResponse {
+            request_id: 0,
+            result: ManagementResult::Ok,
+            payload: ManagementResponsePayload::Status(status),
+        };
+        let data = response_json(response);
+        for (index, paused) in [true, false].into_iter().enumerate() {
+            assert_eq!(data["destinations"][index]["reconnect_paused"], paused);
+            let info = response_json(ManagementResponse {
+                payload: ManagementResponsePayload::HostInfo(ManagementHostInfo {
+                    host_id: HostId((index + 1) as u8),
+                    status: status.hosts[index],
+                    name: ManagementHostName::from_ascii("Work PC").unwrap(),
+                    name_source: 2,
+                }),
+                ..response
+            });
+            assert_eq!(info["reconnect_paused"], paused);
         }
     }
 }

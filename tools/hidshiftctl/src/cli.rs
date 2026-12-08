@@ -64,7 +64,7 @@ struct CliArgs {
 enum CommandArgs {
     /// 日常利用に必要な現在状態を表示
     Status,
-    /// Bluetooth接続先を一覧・選択・登録
+    /// Bluetooth接続先を一覧・選択・登録・接続管理
     Destination {
         #[command(subcommand)]
         command: DestinationArgs,
@@ -134,6 +134,18 @@ enum CommandArgs {
         slot: u8,
     },
     #[command(hide = true)]
+    /// 接続を切断し、再接続を一時停止
+    Disconnect {
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        slot: u8,
+    },
+    #[command(hide = true)]
+    /// 再接続の一時停止を解除して接続を開始
+    Connect {
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        slot: u8,
+    },
+    #[command(hide = true)]
     /// スロットの機器名と状態を表示
     Info {
         #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
@@ -178,6 +190,16 @@ enum DestinationArgs {
     Cancel,
     /// 登録を解除
     Forget {
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        id: u8,
+    },
+    /// 接続を切断し、再接続を一時停止
+    Disconnect {
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        id: u8,
+    },
+    /// 再接続の一時停止を解除して接続を開始
+    Connect {
         #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
         id: u8,
     },
@@ -301,6 +323,12 @@ where
             DestinationArgs::Forget { id } => {
                 CliCommand::Request(ManagementCommand::ForgetHost(HostId(id)))
             }
+            DestinationArgs::Disconnect { id } => {
+                CliCommand::Request(ManagementCommand::DisconnectHost(HostId(id)))
+            }
+            DestinationArgs::Connect { id } => {
+                CliCommand::Request(ManagementCommand::ConnectHost(HostId(id)))
+            }
             DestinationArgs::Rename { id, name } => {
                 CliCommand::Request(ManagementCommand::SetHostName {
                     host_id: HostId(id),
@@ -359,6 +387,12 @@ where
         CommandArgs::PairCancel => CliCommand::Request(ManagementCommand::CancelPairing),
         CommandArgs::Forget { slot } => {
             CliCommand::Request(ManagementCommand::ForgetHost(hidshift::HostId(slot)))
+        }
+        CommandArgs::Disconnect { slot } => {
+            CliCommand::Request(ManagementCommand::DisconnectHost(HostId(slot)))
+        }
+        CommandArgs::Connect { slot } => {
+            CliCommand::Request(ManagementCommand::ConnectHost(HostId(slot)))
         }
         CommandArgs::Info { slot } => {
             CliCommand::Request(ManagementCommand::GetHostInfo(hidshift::HostId(slot)))
@@ -519,6 +553,40 @@ mod tests {
         assert!(parse_arguments(["--hid", "select", "0"].map(str::to_owned)).is_err());
         assert!(parse_arguments(["--ble", "pair", "5"].map(str::to_owned)).is_err());
         assert!(parse_arguments(["--ble", "status", "extra"].map(str::to_owned)).is_err());
+    }
+
+    #[test]
+    fn parses_manual_host_connection_commands_and_rejects_invalid_slots() {
+        for (name, slot, command) in [
+            (
+                "disconnect",
+                "1",
+                ManagementCommand::DisconnectHost(HostId(1)),
+            ),
+            ("connect", "4", ManagementCommand::ConnectHost(HostId(4))),
+        ] {
+            assert_eq!(
+                parse_arguments(["destination", name, slot, "--json"].map(str::to_owned)).unwrap(),
+                Arguments {
+                    transport: Transport::Auto,
+                    command: CliCommand::Request(command),
+                    json: true,
+                }
+            );
+            assert_eq!(
+                parse_arguments([name, slot].map(str::to_owned))
+                    .unwrap()
+                    .command,
+                CliCommand::Request(command)
+            );
+            for invalid_slot in ["0", "5"] {
+                assert!(
+                    parse_arguments(["destination", name, invalid_slot].map(str::to_owned))
+                        .is_err()
+                );
+                assert!(parse_arguments([name, invalid_slot].map(str::to_owned)).is_err());
+            }
+        }
     }
 
     #[test]

@@ -193,7 +193,16 @@ impl AppState {
             }
             .await;
             if state.client.connection_id() == connection {
-                state.finish(result, Some(("変更を保存しました", "Saved")));
+                let success = match command {
+                    ManagementCommand::DisconnectHost(_) => {
+                        ("接続先を一時停止しました", "Destination paused")
+                    }
+                    ManagementCommand::ConnectHost(_) => {
+                        ("接続の待ち受けを再開しました", "Reconnection resumed")
+                    }
+                    _ => ("変更を保存しました", "Saved"),
+                };
+                state.finish(result, Some(success));
                 state.busy.set(false);
             }
         });

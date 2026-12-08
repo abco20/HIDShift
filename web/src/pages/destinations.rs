@@ -2,11 +2,13 @@ use hidshift::{
     HostId, ManagementCommand, ManagementHostName, ManagementHostStatus, ManagementOutputTarget,
     ManagementStatus, OutputTarget, OutputTargetAvailability, SettingTarget,
 };
+use hidshift_client::host_index;
 use hidshift_manager_ui::{
     DestinationRoute, ready_routes, select_destination_command as select_route_command,
 };
 use leptos::prelude::*;
 
+use super::host_connection::{ConnectionState, connection_button, ready_output, unready_hosts};
 use crate::app::{
     BluetoothRouteIcon, CommandSender, DestinationIcon, UsbRouteIcon, host_name, local_computer,
     text, this_computer_title,
@@ -20,6 +22,7 @@ pub(crate) fn destinations_page(state: AppState, send: CommandSender) -> impl In
     let wired_state = state.clone();
     let route_state = state.clone();
     let route_send = send.clone();
+    let registered_state = state.clone();
     let registered_send = send.clone();
     view! {
         <div class="page-header">
@@ -37,14 +40,14 @@ pub(crate) fn destinations_page(state: AppState, send: CommandSender) -> impl In
         </div>
         {move || wired_destination_section(wired_state.clone(), locale)}
         <section class="section">
-            <div class="section-heading"><h2>{text(locale, "接続中", "Connected")}</h2></div>
+            <div class="section-heading"><h2>{text(locale, "送信可能な経路", "Ready routes")}</h2></div>
             <div class="row-list">{move || destination_route_rows(route_state.clone(), route_send.clone(), locale)}</div>
         </section>
-        {destination_keyboard_settings(state.clone(), locale)}
         <section class="section">
             <div class="section-heading"><h2>{text(locale, "登録済み", "Registered")}</h2></div>
-            <div class="row-list">{move || registered_destination_rows(state.clone(), registered_send.clone(), locale)}</div>
+            <div class="row-list">{move || registered_destination_rows(registered_state.clone(), registered_send.clone(), locale)}</div>
         </section>
+        {destination_settings(state, locale)}
     }
 }
 
@@ -56,9 +59,14 @@ fn destination_route_rows(state: AppState, send: CommandSender, locale: Locale) 
         return view! { <div class="empty-row">{text(locale, "出力状態を確認中", "Waiting for output status")}</div> }.into_any();
     };
     let local = local_computer(&state);
-    let routes = ready_routes(status, output, &state.names.get(), local.as_ref());
+    let routes = ready_routes(
+        status,
+        ready_output(status, output),
+        &state.names.get(),
+        local.as_ref(),
+    );
     if routes.is_empty() {
-        return view! { <div class="empty-row">{text(locale, "接続中の経路はありません", "No connected routes")}</div> }.into_any();
+        return view! { <div class="empty-row">{text(locale, "送信可能な経路はありません", "No ready routes")}</div> }.into_any();
     }
 
     routes
@@ -85,6 +93,11 @@ fn destination_route_rows(state: AppState, send: CommandSender, locale: Locale) 
             let selected = route_view.selected;
             let busy = state.busy;
             let send = send.clone();
+            let connection = match route {
+                DestinationRoute::Ble(host) => host_index(host)
+                    .map(|index| connection_button(host, status.hosts[index], busy, send.clone(), locale)),
+                DestinationRoute::Wired => None,
+            };
             view! {
                 <div class="row has-actions">
                     <span class:active=active class="row-icon"><DestinationIcon/></span>
@@ -101,10 +114,13 @@ fn destination_route_rows(state: AppState, send: CommandSender, locale: Locale) 
                         </small>
                     </div>
                     <div class="row-meta">
-                        <span class="state connected">{if active { text(locale, "使用中", "Active") } else { text(locale, "準備完了", "Ready") }}</span>
+                        {ConnectionState::ready(active).badge(locale)}
                         {selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}
                     </div>
-                    <div class="row-actions"><button class="secondary compact" disabled=move || busy.get() || selected on:click=move |_| send(command)>{if selected { text(locale, "選択中", "Selected") } else { text(locale, "選択", "Select") }}</button></div>
+                    <div class="row-actions">
+                        <button class="secondary compact" disabled=move || busy.get() || selected on:click=move |_| send(command)>{if selected { text(locale, "選択中", "Selected") } else { text(locale, "選択", "Select") }}</button>
+                        {connection}
+                    </div>
                 </div>
             }
         })
@@ -112,7 +128,7 @@ fn destination_route_rows(state: AppState, send: CommandSender, locale: Locale) 
         .into_any()
 }
 
-fn destination_keyboard_settings(state: AppState, locale: Locale) -> impl IntoView {
+fn destination_settings(state: AppState, locale: Locale) -> impl IntoView {
     let targets = Memo::new(move |_| {
         if !state.connected.get() {
             return Vec::new();
@@ -142,7 +158,7 @@ fn destination_keyboard_settings(state: AppState, locale: Locale) -> impl IntoVi
             let state = state.clone();
             view! {
             <section class="section">
-                <div class="section-heading"><div><h2>{text(locale, "接続先ごとのキー設定", "Per-destination keyboard")}</h2><p>{text(locale, "OSと配列は別々に指定します。未指定なら標準HIDのまま送信します。", "Platform and layout are independent. Defaults preserve standard HID input.")}</p></div></div>
+                <div class="section-heading"><div><h2>{text(locale, "接続先ごとの設定", "Per-destination settings")}</h2><p>{text(locale, "OSと配列は別々に指定します。未指定なら標準HIDのまま送信します。", "Platform and layout are independent. Defaults preserve standard HID input.")}</p></div></div>
                 <For each=move || targets.get() key=|(name, target)| {
                     let slot = match target { OutputTarget::Wired => 0, OutputTarget::Ble(host) => host.0 };
                     (slot, name.clone())
@@ -165,17 +181,15 @@ fn registered_destination_rows(
     };
     let names = state.names.get();
     let timings = state.timings.get();
-    let output = state.output_status.get();
-    let rows = status.hosts[..status.host_count.min(4) as usize]
-        .iter()
-        .enumerate()
-        .filter(|(index, host)| {
-            host.known && !output.is_some_and(|value| value.ready_ble_mask & (1 << index) != 0)
-        })
+    let output = state
+        .output_status
+        .get()
+        .map(|output| ready_output(status, output));
+    let rows = unready_hosts(status, output.map_or(0, |value| value.ready_ble_mask))
         .map(|(index, host)| {
             destination_row(
                 index,
-                *host,
+                host,
                 output.is_some_and(|value| {
                     value.selected == ManagementOutputTarget::Ble(HostId((index + 1) as u8))
                 }),
@@ -188,7 +202,7 @@ fn registered_destination_rows(
         })
         .collect::<Vec<_>>();
     if rows.is_empty() {
-        view! { <div class="empty-row">{text(locale, "準備待ちの登録済み接続先はありません", "No registered destinations waiting to connect")}</div> }.into_any()
+        view! { <div class="empty-row">{text(locale, "ほかに登録済みの接続先はありません", "No other registered destinations")}</div> }.into_any()
     } else {
         rows.into_iter().collect_view().into_any()
     }
@@ -217,8 +231,9 @@ fn destination_row(
         <div class="row has-actions">
             <span class="row-icon"><DestinationIcon/></span>
             <div class="row-copy"><strong>{title.clone()}</strong><small>{timing.map(|value| format!("{}s · 0x{:02x}", value.last_connected_seconds, value.last_disconnect_reason)).unwrap_or_else(|| format!("ID {}", host.0))}</small></div>
-            <div class="row-meta"><span class=if flags.connected { "state waiting" } else { "state" }>{if flags.connected { text(locale, "準備中", "Waiting") } else { text(locale, "切断中", "Disconnected") }}</span>{selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}</div>
+            <div class="row-meta">{ConnectionState::for_unready_host(flags).badge(locale)}{selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}</div>
             <div class="row-actions">
+                {connection_button(host, flags, busy, send, locale)}
                 <button class="quiet compact" disabled=move || busy.get() on:click=move |_| {
                     let Some(window) = web_sys::window() else { return; };
                     if let Ok(Some(value)) = window.prompt_with_message_and_default(text(locale, "表示名", "Display name"), &title)

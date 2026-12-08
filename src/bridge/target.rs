@@ -8,32 +8,50 @@ use crate::reports::{
     ConsumerReport, Keyboard6KroReport, MouseReport, ReportKind, StandardHidReport,
 };
 
+#[derive(Clone, Copy)]
+pub(super) enum TargetTransition {
+    Selection,
+    LinkLost,
+    ManualDisconnect,
+}
+
+impl TargetTransition {
+    pub(super) const fn release_previous(self) -> bool {
+        !matches!(self, Self::LinkLost)
+    }
+
+    pub(super) const fn persist_selection(self) -> bool {
+        !matches!(self, Self::ManualDisconnect)
+    }
+}
+
 impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
     pub(super) fn select_output_target<const ACTIONS: usize>(
         &mut self,
         target: OutputTarget,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
-        self.transition_output_target(target, Some(NotifyReason::TargetSwitchRelease), out)
+        self.transition_output_target(target, TargetTransition::Selection, out)?;
+        self.push_status(out)
     }
 
     pub(super) fn transition_output_target<const ACTIONS: usize>(
         &mut self,
         target: OutputTarget,
-        release_previous: Option<NotifyReason>,
+        transition: TargetTransition,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
         target
             .validate()
             .map_err(|_| BridgeError::InvalidOutputTarget)?;
         if self.state.output_target.selected == target {
-            return self.push_status(out);
+            return Ok(());
         }
 
         if let Some(active) = self.state.output_target.active
-            && let Some(reason) = release_previous
+            && transition.release_previous()
         {
-            self.push_neutral_reports(active, reason, out)?;
+            self.push_neutral_reports(active, NotifyReason::TargetSwitchRelease, out)?;
         }
         self.state.data_plane.suppress_held_input()?;
 
@@ -66,8 +84,10 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
                 self.refresh_selected_target_availability();
             }
         }
-        push_action(out, BridgeAction::PersistProfiles)?;
-        self.push_status(out)
+        if transition.persist_selection() {
+            push_action(out, BridgeAction::PersistProfiles)?;
+        }
+        Ok(())
     }
 
     pub(super) fn wired_availability_changed<const ACTIONS: usize>(
@@ -180,6 +200,13 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
             self.ready_ble_mask(),
             self.state.wired_ble_host,
         )
+    }
+
+    pub(super) fn manual_disconnect_fallback(&self, host_id: HostId) -> Option<OutputTarget> {
+        (self.state.output_target.selected == OutputTarget::Ble(host_id)).then(|| {
+            self.next_ready_output_target()
+                .unwrap_or(OutputTarget::Wired)
+        })
     }
 
     pub(crate) fn ready_ble_mask(&self) -> u8 {

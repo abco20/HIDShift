@@ -8,7 +8,7 @@ mod native_state;
 mod native_tray;
 
 use companion_actor::{ActorCommand, CompanionActor, ConnectedTransport};
-use hidshift::HostId;
+use hidshift::{HostId, ManagementCommand, ManagementResponse, ManagementResult};
 use hidshift_manager_ui::DestinationRoute;
 use native_state::CompanionSnapshot;
 use tauri::menu::{Menu, MenuItem};
@@ -19,6 +19,39 @@ use tauri_plugin_notification::NotificationExt;
 
 #[derive(Clone)]
 struct CompanionHandle(tokio::sync::mpsc::Sender<ActorCommand>);
+
+impl CompanionHandle {
+    async fn request(
+        &self,
+        command: ManagementCommand,
+        fresh: bool,
+        connection_revision: u64,
+    ) -> Result<ManagementResponse, String> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        self.0
+            .send(ActorCommand::Request {
+                command,
+                fresh,
+                connection_revision,
+                reply,
+            })
+            .await
+            .map_err(|_| "companion stopped".to_string())?;
+        receive.await.map_err(|_| "companion stopped".to_string())?
+    }
+
+    async fn request_host_connection(
+        &self,
+        command: ManagementCommand,
+        connection_revision: u64,
+    ) -> Result<(), String> {
+        let response = self.request(command, true, connection_revision).await?;
+        match response.result {
+            ManagementResult::Ok => Ok(()),
+            result => Err(format!("{result:?}")),
+        }
+    }
+}
 
 #[tauri::command]
 async fn connect_hidshift(
@@ -42,25 +75,39 @@ async fn management_request(
 ) -> Result<Vec<u8>, String> {
     let request =
         hidshift::ManagementRequest::decode(&request).map_err(|error| format!("{error:?}"))?;
-    let request_id = request.request_id;
-    let (send, receive) = tokio::sync::oneshot::channel();
+    let mut response = state
+        .request(request.command, fresh.unwrap_or(true), connection_revision)
+        .await?;
+    response.request_id = request.request_id;
+    Ok(response.encode().to_vec())
+}
+
+#[tauri::command]
+async fn connect_host(
+    state: tauri::State<'_, CompanionHandle>,
+    host_id: u8,
+    connection_revision: u64,
+) -> Result<(), String> {
     state
-        .0
-        .send(ActorCommand::Request {
-            command: request.command,
-            fresh: fresh.unwrap_or(true),
+        .request_host_connection(
+            ManagementCommand::ConnectHost(HostId(host_id)),
             connection_revision,
-            reply: send,
-        })
+        )
         .await
-        .map_err(|_| "companion stopped".to_string())?;
-    receive
+}
+
+#[tauri::command]
+async fn disconnect_host(
+    state: tauri::State<'_, CompanionHandle>,
+    host_id: u8,
+    connection_revision: u64,
+) -> Result<(), String> {
+    state
+        .request_host_connection(
+            ManagementCommand::DisconnectHost(HostId(host_id)),
+            connection_revision,
+        )
         .await
-        .map_err(|_| "companion stopped".to_string())?
-        .map(|mut response| {
-            response.request_id = request_id;
-            response.encode().to_vec()
-        })
 }
 
 #[tauri::command]
@@ -181,13 +228,28 @@ fn main() {
                             ));
                         }
                     }
-                    _ => {}
+                    id => {
+                        if let Some((command, revision)) = native_tray::host_connection_command(id)
+                            && let Some(state) = app.try_state::<CompanionHandle>()
+                        {
+                            let handle = state.inner().clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(error) =
+                                    handle.request_host_connection(command, revision).await
+                                {
+                                    eprintln!("management request {command:?}: {error}");
+                                }
+                            });
+                        }
+                    }
                 })
                 .build(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             connect_hidshift,
+            connect_host,
+            disconnect_host,
             management_request,
             companion_snapshot,
             set_notifications_enabled,
@@ -214,4 +276,53 @@ fn main() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn host_connection_actions_dispatch_fresh_requests_and_report_firmware_errors() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let handle = CompanionHandle(sender);
+        for (command, result) in [
+            (
+                ManagementCommand::DisconnectHost(HostId(2)),
+                ManagementResult::Ok,
+            ),
+            (
+                ManagementCommand::ConnectHost(HostId(2)),
+                ManagementResult::HostNotFound,
+            ),
+        ] {
+            let (requested, ()) =
+                tokio::join!(handle.request_host_connection(command, 12), async {
+                    let Some(ActorCommand::Request {
+                        command: sent,
+                        fresh,
+                        connection_revision,
+                        reply,
+                    }) = receiver.recv().await
+                    else {
+                        panic!("expected a management request");
+                    };
+                    assert_eq!(sent, command);
+                    assert!(fresh);
+                    assert_eq!(connection_revision, 12);
+                    reply
+                        .send(Ok(ManagementResponse {
+                            request_id: 0,
+                            result,
+                            payload: hidshift::ManagementResponsePayload::None,
+                        }))
+                        .unwrap();
+                });
+            if result == ManagementResult::Ok {
+                assert_eq!(requested, Ok(()));
+            } else {
+                assert_eq!(requested, Err("HostNotFound".into()));
+            }
+        }
+    }
 }

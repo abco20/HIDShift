@@ -318,6 +318,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         for (idx, storage) in state.connections.iter_mut().enumerate() {
             if Some(h) == storage.handle && storage.state != ConnectionState::Disconnected {
                 storage.state = ConnectionState::Disconnected;
+                storage.link_credit_waker.wake();
                 storage.reassembly.clear();
                 let _ = storage.events.try_send(ConnectionEvent::Disconnected { reason });
                 #[cfg(feature = "gatt")]
@@ -491,6 +492,23 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             }
         }
         Err(Error::NotFound)
+    }
+
+    pub(crate) async fn wait_for_transmitted_packets(&self, index: u8) -> Result<(), Error> {
+        poll_fn(|cx| {
+            let mut state = self.state.borrow_mut();
+            let all_credits = state.default_link_credits;
+            let storage = &mut state.connections[index as usize];
+            if storage.state != ConnectionState::Connected {
+                return Poll::Ready(Err(Error::Disconnected));
+            }
+            if storage.link_credits >= all_credits {
+                return Poll::Ready(Ok(()));
+            }
+            storage.link_credit_waker.register(cx.waker());
+            Poll::Pending
+        })
+        .await
     }
 
     pub(crate) fn poll_request_to_send(
@@ -1092,6 +1110,43 @@ pub(crate) mod tests {
         assert_eq!(handle.peer_address(), BdAddr::new(ADDR_1));
 
         handle.disconnect();
+    }
+
+    #[test]
+    fn transmit_wait_requires_all_acl_credits_or_a_disconnection() {
+        use core::future::Future;
+        use core::task::Waker;
+
+        let mgr = setup();
+        let handle = ConnHandle::new(0);
+        mgr.set_link_credits(2);
+        mgr.connect(
+            handle,
+            AddrKind::RANDOM,
+            BdAddr::new(ADDR_1),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        )
+        .unwrap();
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+        let Poll::Ready(Ok(mut grant)) = mgr.poll_request_to_send(handle, 2, None) else {
+            panic!("expected ACL credits");
+        };
+        grant.confirm(2);
+        drop(grant);
+
+        let mut context = Context::from_waker(Waker::noop());
+        let mut wait = core::pin::pin!(conn.wait_for_transmitted_packets());
+        assert!(wait.as_mut().poll(&mut context).is_pending());
+        mgr.confirm_sent(handle, 1).unwrap();
+        assert!(wait.as_mut().poll(&mut context).is_pending());
+        mgr.confirm_sent(handle, 1).unwrap();
+        assert_eq!(wait.as_mut().poll(&mut context), Poll::Ready(Ok(())));
+
+        mgr.disconnected(handle, Status::UNSPECIFIED).unwrap();
+        assert_eq!(block_on(conn.wait_for_transmitted_packets()), Err(Error::Disconnected));
     }
 
     #[test]

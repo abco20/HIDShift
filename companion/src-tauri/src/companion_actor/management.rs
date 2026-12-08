@@ -4,6 +4,19 @@ use uuid::Uuid;
 
 use super::*;
 
+impl QueuedRequest {
+    fn internal(command: ManagementCommand, automatic_route: Option<AutomaticRouteSwitch>) -> Self {
+        let (reply, _) = oneshot::channel();
+        Self {
+            command,
+            fresh: true,
+            internal: true,
+            reply,
+            automatic_route,
+        }
+    }
+}
+
 impl CompanionActor {
     pub(super) fn push_internal(&mut self, command: ManagementCommand) {
         self.push_internal_request(command, None);
@@ -21,14 +34,8 @@ impl CompanionActor {
         {
             return;
         }
-        let (reply, _) = oneshot::channel();
-        self.queued.push_back(QueuedRequest {
-            command,
-            fresh: true,
-            internal: true,
-            reply,
-            automatic_route,
-        });
+        self.queued
+            .push_back(QueuedRequest::internal(command, automatic_route));
     }
 
     pub(super) async fn queue_internal(&mut self, command: ManagementCommand) {
@@ -247,6 +254,7 @@ impl CompanionActor {
                     });
                 }
                 self.observe_response(response);
+                queue_host_connection_readback(&mut self.queued, request.command);
             }
         } else {
             self.cache.invalidate_unconfirmed_write(request.command);
@@ -324,6 +332,25 @@ impl CompanionActor {
     }
 }
 
+fn queue_host_connection_readback(
+    queued: &mut VecDeque<QueuedRequest>,
+    command: ManagementCommand,
+) {
+    if !matches!(
+        command,
+        ManagementCommand::DisconnectHost(_) | ManagementCommand::ConnectHost(_)
+    ) {
+        return;
+    }
+    // The write acknowledges host status. Read the firmware's chosen output
+    // before serving cached reads, and recompute automatic switches from it.
+    let readback = ManagementCommand::GetOutputTargetStatus;
+    queued.retain(|request| {
+        request.automatic_route.is_none() && !(request.internal && request.command == readback)
+    });
+    queued.push_front(QueuedRequest::internal(readback, None));
+}
+
 fn take_activated_automatic_route(
     pending: &mut Option<AutomaticRouteSwitch>,
     status: ManagementOutputTargetStatus,
@@ -347,6 +374,88 @@ pub(super) fn parse_uuid(value: &str) -> Result<Uuid, String> {
 mod tests {
     use super::*;
     use hidshift::{ManagementUsbPresentationKind, OutputTargetAvailability};
+
+    #[test]
+    fn host_connection_writes_prioritize_output_readback() {
+        let local_host = HostId(1);
+        let readback = ManagementCommand::GetOutputTargetStatus;
+        let switch = AutomaticRouteSwitch {
+            route: DestinationRoute::Ble(local_host),
+            notify_fallback: true,
+        };
+        for command in [
+            ManagementCommand::DisconnectHost(local_host),
+            ManagementCommand::ConnectHost(local_host),
+        ] {
+            let (reply, _receive) = oneshot::channel();
+            let mut queued = VecDeque::from([
+                QueuedRequest {
+                    command: readback,
+                    fresh: false,
+                    internal: false,
+                    reply,
+                    automatic_route: None,
+                },
+                QueuedRequest::internal(select_destination_command(switch.route), Some(switch)),
+                QueuedRequest::internal(ManagementCommand::GetStatus, None),
+                QueuedRequest::internal(readback, None),
+            ]);
+
+            queue_host_connection_readback(&mut queued, command);
+
+            assert_eq!(
+                queued
+                    .iter()
+                    .map(|request| (request.command, request.fresh))
+                    .collect::<Vec<_>>(),
+                [
+                    (readback, true),
+                    (readback, false),
+                    (ManagementCommand::GetStatus, true)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn disconnect_fallback_notifies_once_across_output_readbacks() {
+        let previous = ManagementOutputTarget::Ble(HostId(1));
+        let fallback = ManagementOutputTarget::Ble(HostId(2));
+        let mut session = ClientSessionTracker::default();
+        let mut output = ManagementOutputTargetStatus {
+            selected: previous,
+            active: Some(previous),
+            availability: OutputTargetAvailability::Ready,
+            wired_ready: false,
+            ready_ble_mask: 0b11,
+            effective_presentation: ManagementUsbPresentationKind::Fallback,
+            mirror_configured: false,
+            operation_id: 0,
+        };
+        assert_eq!(session.observe_output_status(output), None);
+
+        output.selected = fallback;
+        output.active = None;
+        output.availability = OutputTargetAvailability::ConnectedNotReady;
+        output.ready_ble_mask = 0;
+        assert_eq!(session.observe_output_status(output), None);
+
+        output.active = Some(fallback);
+        output.availability = OutputTargetAvailability::Ready;
+        output.ready_ble_mask = 0b10;
+        assert_eq!(
+            session.observe_output_status(output),
+            Some(ActiveTargetChange {
+                previous,
+                current: fallback
+            })
+        );
+        assert_eq!(session.observe_output_status(output), None);
+
+        // With the paused host reconnected, the firmware keeps the fallback selected.
+        output.ready_ble_mask = 0b11;
+        assert_eq!(session.observe_output_status(output), None);
+    }
 
     #[test]
     fn automatic_route_notification_waits_for_the_requested_active_route() {

@@ -61,7 +61,11 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 now_ms,
             } => {
                 demand = self.management_demand::<ACTIONS>(request.command, *now_ms)?;
-                if matches!(destination, ManagementDestination::WiredHid) {
+                if super::management_handler::self_disconnect_host(*destination, request.command)
+                    .is_some()
+                {
+                    demand.ble += 1;
+                } else if matches!(destination, ManagementDestination::WiredHid) {
                     demand.device += 1;
                 } else {
                     demand.status += 1;
