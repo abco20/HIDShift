@@ -1,4 +1,5 @@
 use super::{Bridge, BridgeAction, BridgeError, NotifyReason, push_action};
+use crate::dataplane::StandardReportReady;
 use crate::ids::HostId;
 use crate::output_target::{
     BLE_TARGET_READINESS_POLICY, OutputTarget, OutputTargetAvailability, next_ready_computer_target,
@@ -7,7 +8,7 @@ use crate::reports::{
     ConsumerReport, Keyboard6KroReport, MouseReport, ReportKind, StandardHidReport,
 };
 
-impl<const HOSTS: usize> Bridge<HOSTS> {
+impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
     pub(super) fn select_output_target<const ACTIONS: usize>(
         &mut self,
         target: OutputTarget,
@@ -32,15 +33,9 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         if let Some(active) = self.state.output_target.active
             && let Some(reason) = release_previous
         {
-            self.push_release_target(active, reason, out)?;
+            self.push_neutral_reports(active, reason, out)?;
         }
-        self.state
-            .data_plane
-            .suppression
-            .keyboard
-            .capture_from(&self.state.data_plane.input.keyboard)?;
-        self.state.data_plane.suppression.mouse_buttons = self.state.data_plane.input.mouse.buttons;
-        self.state.data_plane.suppression.consumer = self.state.data_plane.input.consumer;
+        self.state.data_plane.suppress_held_input()?;
 
         let operation_id = self
             .state
@@ -91,68 +86,21 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         self.push_status(out)
     }
 
-    pub(super) fn push_release_reports<const ACTIONS: usize>(
-        &self,
-        host_id: HostId,
-        reason: NotifyReason,
-        out: &mut heapless::Vec<BridgeAction, ACTIONS>,
-    ) -> Result<(), BridgeError> {
-        if self.can_send(host_id, ReportKind::Keyboard) {
-            push_action(
-                out,
-                BridgeAction::Notify {
-                    target: OutputTarget::Ble(host_id),
-                    report: StandardHidReport::Keyboard(Keyboard6KroReport::release()),
-                    reason,
-                },
-            )?;
-        }
-        if self.can_send(host_id, ReportKind::Mouse) {
-            push_action(
-                out,
-                BridgeAction::Notify {
-                    target: OutputTarget::Ble(host_id),
-                    report: StandardHidReport::Mouse(MouseReport::release_buttons()),
-                    reason,
-                },
-            )?;
-        }
-        if self.can_send(host_id, ReportKind::Consumer) {
-            push_action(
-                out,
-                BridgeAction::Notify {
-                    target: OutputTarget::Ble(host_id),
-                    report: StandardHidReport::Consumer(ConsumerReport::release()),
-                    reason,
-                },
-            )?;
-        }
-        Ok(())
-    }
-
-    fn push_release_target<const ACTIONS: usize>(
+    pub(super) fn push_neutral_reports<const ACTIONS: usize>(
         &self,
         target: OutputTarget,
         reason: NotifyReason,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
-        match target {
-            OutputTarget::Ble(host_id) => self.push_release_reports(host_id, reason, out),
-            OutputTarget::Wired => self.push_neutral_reports(target, reason, out),
-        }
-    }
-
-    fn push_neutral_reports<const ACTIONS: usize>(
-        &self,
-        target: OutputTarget,
-        reason: NotifyReason,
-        out: &mut heapless::Vec<BridgeAction, ACTIONS>,
-    ) -> Result<(), BridgeError> {
+        let ready = self.report_readiness(target);
         for report in [
             StandardHidReport::Keyboard(Keyboard6KroReport::release()),
             StandardHidReport::Mouse(MouseReport::release_buttons()),
             StandardHidReport::Consumer(ConsumerReport::release()),
         ] {
+            if !ready.contains(report.kind()) {
+                continue;
+            }
             push_action(
                 out,
                 BridgeAction::Notify {
@@ -165,12 +113,22 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         Ok(())
     }
 
+    pub(super) fn report_readiness(&self, target: OutputTarget) -> StandardReportReady {
+        match target {
+            OutputTarget::Wired => StandardReportReady::ALL,
+            OutputTarget::Ble(host) => StandardReportReady::new(
+                self.can_send(host, ReportKind::Keyboard),
+                self.can_send(host, ReportKind::Mouse),
+                self.can_send(host, ReportKind::Consumer),
+            ),
+        }
+    }
+
     pub(super) fn ready_active_target(&self, kind: ReportKind) -> Option<OutputTarget> {
         let target = self.state.output_target.active?;
-        match target {
-            OutputTarget::Wired => Some(target),
-            OutputTarget::Ble(host_id) => self.can_send(host_id, kind).then_some(target),
-        }
+        self.report_readiness(target)
+            .contains(kind)
+            .then_some(target)
     }
 
     pub(super) fn refresh_selected_target_availability(&mut self) {
@@ -216,18 +174,22 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
     pub fn next_ready_output_target(&self) -> Option<OutputTarget> {
         let selected = self.state.output_target.selected;
         let wired_ready = self.state.wired_availability == OutputTargetAvailability::Ready;
+        next_ready_computer_target(
+            selected,
+            wired_ready,
+            self.ready_ble_mask(),
+            self.state.wired_ble_host,
+        )
+    }
+
+    pub(crate) fn ready_ble_mask(&self) -> u8 {
         let mut ready_ble_mask = 0;
         for index in 0..HOSTS.min(crate::ids::HOST_SLOT_COUNT) {
             if self.ble_target_ready(HostId((index + 1) as u8)) {
                 ready_ble_mask |= 1 << index;
             }
         }
-        next_ready_computer_target(
-            selected,
-            wired_ready,
-            ready_ble_mask,
-            self.state.wired_ble_host,
-        )
+        ready_ble_mask
     }
 
     pub fn ble_target_ready(&self, host_id: HostId) -> bool {
@@ -247,13 +209,7 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
     }
 
     pub fn begin_wired_presentation_transition(&mut self) -> Result<u32, BridgeError> {
-        self.state
-            .data_plane
-            .suppression
-            .keyboard
-            .capture_from(&self.state.data_plane.input.keyboard)?;
-        self.state.data_plane.suppression.mouse_buttons = self.state.data_plane.input.mouse.buttons;
-        self.state.data_plane.suppression.consumer = self.state.data_plane.input.consumer;
+        self.state.data_plane.suppress_held_input()?;
         self.state.wired_availability = OutputTargetAvailability::ConnectedNotReady;
         Ok(self.state.output_target.begin_transition())
     }

@@ -45,7 +45,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     availability: OutputTargetAvailability::ConnectedNotReady,
                 })?;
             }
-            RuntimeInput::BridgeEvent(event_ref) => demand = event(event_ref)?,
             RuntimeInput::BleHostEvent {
                 host_id,
                 event: message,
@@ -59,78 +58,46 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             RuntimeInput::ManagementRequest {
                 request,
                 destination,
-                ..
+                now_ms,
             } => {
-                demand = self.management_demand::<ACTIONS>(request.command)?;
+                demand = self.management_demand::<ACTIONS>(request.command, *now_ms)?;
                 if matches!(destination, ManagementDestination::WiredHid) {
                     demand.device += 1;
                 } else {
                     demand.status += 1;
                 }
             }
-            RuntimeInput::ButtonIntent { intent, .. } => {
-                if let Some(intent) = self.configured_button_intent(*intent) {
-                    let bridge_event = match intent {
-                        ButtonIntent::NextConnectedTarget => self
-                            .bridge
-                            .next_ready_output_target()
-                            .map(|target| BridgeEvent::SelectOutputTarget { target }),
-                        ButtonIntent::EnterPairingMode => self
-                            .bridge
-                            .state()
-                            .hosts
-                            .pairing_candidate()
-                            .map(|host_id| BridgeEvent::EnterPairingMode { host_id }),
-                        ButtonIntent::ClearActiveHostBond => self
-                            .bridge
-                            .state()
-                            .hosts
-                            .active_target()
-                            .map(|host_id| BridgeEvent::ClearHost { host_id }),
-                    };
-                    if let Some(bridge_event) = bridge_event {
-                        demand = event(&bridge_event)?;
-                    }
+            RuntimeInput::ButtonIntent { intent, now_ms } => {
+                if let Some(bridge_event) = self.button_event(*intent, *now_ms) {
+                    demand = event(&bridge_event)?;
                 }
             }
             RuntimeInput::Tick { now_ms } => {
-                if let Some(pairing) = self
-                    .pairing_mode
-                    .filter(|pairing| *now_ms >= pairing.deadline_ms)
-                {
-                    demand.append(event(&BridgeEvent::PairingModeExpired {
-                        host_id: pairing.host_id,
-                    })?);
+                if let Some(expiry) = self.pairing_expiry(*now_ms) {
+                    demand = event(&expiry)?;
                 }
                 let mut power = self.usb_host_power;
                 demand.usb += usize::from(
                     power
                         .update(
                             *now_ms,
-                            self.usb_interfaces.iter().any(Option::is_some),
+                            self.bridge
+                                .state()
+                                .usb_hid_interfaces
+                                .iter()
+                                .any(Option::is_some),
                             self.bridge.has_connected_computer(),
                         )
                         .is_some(),
                 );
             }
-            RuntimeInput::UsbHidInterfaceConnected {
-                interface_id,
-                device_id,
-                led_output,
-            } => {
-                if self.usb_hid_interface_index(*interface_id).is_none()
-                    && self.usb_interfaces.iter().all(Option::is_some)
-                {
-                    return Err(RuntimeError::UsbHidInterfaceCapacity);
-                }
+            RuntimeInput::BridgeEvent(
+                bridge_event @ BridgeEvent::UsbHidInterfaceConnected { led_output, .. },
+            ) => {
                 if let Some(led_output) = led_output {
                     led_output.build(crate::input::KeyboardLedState::empty())?;
                 }
-                demand = event(&BridgeEvent::UsbHidInterfaceConnected {
-                    interface_id: *interface_id,
-                    device_id: *device_id,
-                    keyboard_led_sink: led_output.is_some(),
-                })?;
+                demand = event(bridge_event)?;
                 // A second physical device can make the active Mirror candidate ineligible.
                 if self.bridge.state().output_target.selected == OutputTarget::Wired
                     && self.effective_mirror_candidate().is_some()
@@ -138,11 +105,11 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     demand.device += 2;
                 }
             }
-            RuntimeInput::UsbHidInterfaceDisconnected { interface_id } => {
-                demand = event(&BridgeEvent::UsbDeviceRemoved {
-                    interface_id: *interface_id,
-                })?;
-                if let Some(interface) = self.usb_hid_interface(*interface_id) {
+            RuntimeInput::BridgeEvent(
+                bridge_event @ BridgeEvent::UsbDeviceRemoved { interface_id },
+            ) => {
+                demand = event(bridge_event)?;
+                if let Some(interface) = self.bridge.state().usb_hid_interface(*interface_id) {
                     demand.storage = usize::from(
                         interface.input_profile_id.is_some()
                             && self.storage_health.allows_persistent_mutation(),
@@ -154,6 +121,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     }
                 }
             }
+            RuntimeInput::BridgeEvent(event_ref) => demand = event(event_ref)?,
             RuntimeInput::UsbDeviceMetadataUpdated {
                 vendor_id,
                 product_id,
@@ -185,29 +153,10 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 }
             }
             RuntimeInput::DeviceUsbState(state) => {
-                let available = state.healthy && state.attached && state.configured;
-                let selected = self.bridge.state().output_target.selected;
-                let expected = if self.mirror.presentation_transition_pending {
-                    self.mirror.transition_mirror_target
-                } else if selected == OutputTarget::Wired {
-                    self.effective_mirror_candidate()
-                } else {
-                    None
-                };
-                let matches =
-                    match expected.and_then(|candidate| self.mirror_profile_hash(candidate)) {
-                        Some(hash) => !state.fallback_active && state.active_profile_hash == hash,
-                        None => state.fallback_active,
-                    };
-                let availability = if available && matches {
-                    OutputTargetAvailability::Ready
-                } else if state.healthy && state.attached {
-                    OutputTargetAvailability::ConnectedNotReady
-                } else {
-                    OutputTargetAvailability::Unavailable
-                };
-                demand = event(&BridgeEvent::WiredAvailabilityChanged { availability })?;
-                demand.device += usize::from(available && !matches);
+                let update = self.device_usb_update(state);
+                demand = event(&update.bridge_event())?;
+                demand.device +=
+                    usize::from(matches!(update, mirror::DeviceUsbUpdate::Activate { .. }));
             }
             RuntimeInput::DeviceProfileResult(_)
             | RuntimeInput::MirrorCandidateRegistered { .. } => {
@@ -261,7 +210,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 ) | RuntimeInput::BleHostEvent {
                     event: BleHostAdapterEvent::Connected,
                     ..
-                } | RuntimeInput::UsbHidInterfaceDisconnected { .. }
+                } | RuntimeInput::BridgeEvent(BridgeEvent::UsbDeviceRemoved { .. })
                     | RuntimeInput::DeviceUsbState(_)
             )
         {
@@ -281,6 +230,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     fn management_demand<const ACTIONS: usize>(
         &self,
         command: ManagementCommand,
+        now_ms: u64,
     ) -> Result<ControlDemand, RuntimeError> {
         use super::management_handler::{
             management_command_requires_storage, valid_management_host,
@@ -292,43 +242,11 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         }
         let hosts = &self.bridge.state().hosts;
         let selected = self.bridge.state().output_target.selected;
-        let event = match command {
-            ManagementCommand::SelectOutputTarget(target) => {
-                let target = target.to_output_target();
-                (target.validate().is_ok() && !matches!(target, OutputTarget::Ble(host) if !valid_management_host::<HOSTS>(host)))
-                    .then_some(BridgeEvent::SelectOutputTarget { target })
-            }
-            ManagementCommand::StartPairing(host_id)
-                if valid_management_host::<HOSTS>(host_id)
-                    && !hosts
-                        .host(host_id)
-                        .is_some_and(|host| host.bonded || host.bond.is_some()) =>
-            {
-                Some(BridgeEvent::EnterPairingMode { host_id })
-            }
-            ManagementCommand::CancelPairing => {
-                self.pairing_mode
-                    .map(|pairing| BridgeEvent::PairingModeExpired {
-                        host_id: pairing.host_id,
-                    })
-            }
-            ManagementCommand::ForgetHost(host_id)
-                if valid_management_host::<HOSTS>(host_id) && hosts.host(host_id).is_some() =>
-            {
-                Some(BridgeEvent::ClearHost { host_id })
-            }
-            ManagementCommand::SetHostName { host_id, name }
-                if valid_management_host::<HOSTS>(host_id) && hosts.host(host_id).is_some() =>
-            {
-                core::str::from_utf8(name.as_bytes())
-                    .ok()
-                    .and_then(FixedName::from_ascii)
-                    .map(|name| BridgeEvent::SetHostName { host_id, name })
-            }
-            _ => None,
-        };
-        if let Some(event) = event {
-            return Ok(self.bridge.validate_event(&event, ACTIONS)?);
+        if let Some(event) = self.management_bridge_event(command, now_ms) {
+            return match event {
+                Ok(event) => Ok(self.bridge.validate_event(&event, ACTIONS)?),
+                Err(_) => Ok(ControlDemand::default()),
+            };
         }
         let mut demand = ControlDemand::default();
         match command {
@@ -340,17 +258,19 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             {
                 demand.storage = 1;
                 demand.effects = usize::from(id == SettingId::LogLevel);
-                let reset = self
-                    .usb_interfaces
-                    .iter()
-                    .flatten()
-                    .any(|interface| match target {
-                        SettingTarget::Input(profile) => {
-                            interface.input_profile_id == Some(profile)
-                        }
-                        SettingTarget::Destination(_) => id != SettingId::DestinationPlatform,
-                        SettingTarget::Global => false,
-                    });
+                let reset =
+                    self.bridge
+                        .state()
+                        .usb_hid_interfaces
+                        .iter()
+                        .flatten()
+                        .any(|interface| match target {
+                            SettingTarget::Input(profile) => {
+                                interface.input_profile_id == Some(profile)
+                            }
+                            SettingTarget::Destination(_) => id != SettingId::DestinationPlatform,
+                            SettingTarget::Global => false,
+                        });
                 if reset {
                     let releases = self.bridge.input_removal_demand();
                     if releases.total() > ACTIONS {
@@ -401,6 +321,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         input: RuntimeInput<'_>,
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
+        commands.clear();
         let result = self.apply_control::<COMMANDS, ACTIONS, EVENTS>(input, commands);
         self.sync_data_plane();
         result?;
@@ -422,9 +343,21 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             RuntimeInput::BridgeEvent(BridgeEvent::InputFrame(
                 crate::input::InputFrame::Vendor(_),
             )) => {
-                commands.clear();
                 self.bridge.data_plane_mut().ignore_vendor_frame();
                 Ok(())
+            }
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
+                interface_id,
+                device_id,
+                led_output,
+            }) => self.register_usb_hid_interface::<COMMANDS, ACTIONS>(
+                interface_id,
+                device_id,
+                led_output,
+                commands,
+            ),
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbDeviceRemoved { interface_id }) => {
+                self.unregister_usb_device::<COMMANDS, ACTIONS>(interface_id, commands)
             }
             RuntimeInput::BridgeEvent(event) => {
                 let event = match event {
@@ -437,10 +370,13 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     }
                     event => event,
                 };
-                self.handle_bridge_event::<COMMANDS, ACTIONS>(event, commands)
+                self.apply_bridge_event::<COMMANDS, ACTIONS>(event, commands)
             }
             RuntimeInput::ButtonIntent { intent, now_ms } => {
-                self.handle_button_intent::<COMMANDS, ACTIONS>(intent, now_ms, commands)
+                if let Some(event) = self.button_event(intent, now_ms) {
+                    self.apply_bridge_event::<COMMANDS, ACTIONS>(event, commands)?;
+                }
+                Ok(())
             }
             RuntimeInput::ManagementRequest {
                 destination,
@@ -456,23 +392,13 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 self.now_ms = now_ms;
                 self.diagnostics_state.diagnostics.uptime_seconds =
                     now_ms.saturating_div(1000).min(u32::MAX as u64) as u32;
-                self.handle_tick::<COMMANDS, ACTIONS>(now_ms, commands)
+                if let Some(event) = self.pairing_expiry(now_ms) {
+                    self.apply_bridge_event::<COMMANDS, ACTIONS>(event, commands)?;
+                }
+                Ok(())
             }
             RuntimeInput::BleHostEvent { host_id, event } => {
                 self.handle_ble_host_event::<COMMANDS, ACTIONS, EVENTS>(host_id, event, commands)
-            }
-            RuntimeInput::UsbHidInterfaceConnected {
-                interface_id,
-                device_id,
-                led_output,
-            } => self.register_usb_hid_interface::<COMMANDS, ACTIONS>(
-                interface_id,
-                device_id,
-                led_output,
-                commands,
-            ),
-            RuntimeInput::UsbHidInterfaceDisconnected { interface_id } => {
-                self.unregister_usb_device::<COMMANDS, ACTIONS>(interface_id, commands)
             }
             RuntimeInput::UsbDeviceMetadataUpdated {
                 device_id,
@@ -493,24 +419,20 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 commands,
             ),
             RuntimeInput::HostNameDiscovered { host_id, name } => {
-                commands.clear();
                 self.bridge
                     .set_discovered_host_name(host_id, name)
                     .map_err(BridgeError::HostState)?;
                 Ok(())
             }
             RuntimeInput::DiagnosticsEvent(event) => {
-                commands.clear();
                 self.apply_diagnostics_event(event);
                 Ok(())
             }
             RuntimeInput::StorageHealthChanged(health) => {
-                commands.clear();
                 self.storage_health = health;
                 Ok(())
             }
             RuntimeInput::DeviceCommandRequested(command) => {
-                commands.clear();
                 push_command(commands, RuntimeCommand::DeviceCommand(command))
             }
             RuntimeInput::DeviceProfileResult(_)
@@ -527,92 +449,52 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 self.handle_mirror_input::<COMMANDS, ACTIONS>(input, commands)
             }
             RuntimeInput::RestoreStorage(storage) => {
-                self.restore_storage_state::<COMMANDS>(storage, commands)
+                self.apply_storage_state::<COMMANDS>(storage, commands)
             }
         }
     }
 
-    fn configured_button_intent(&self, intent: ButtonIntent) -> Option<ButtonIntent> {
-        match match intent {
+    fn button_event(&self, intent: ButtonIntent, now_ms: u64) -> Option<BridgeEvent> {
+        let action = match intent {
             ButtonIntent::NextConnectedTarget => self.global_settings.button_short_action,
             ButtonIntent::EnterPairingMode => self.global_settings.button_long_action,
             ButtonIntent::ClearActiveHostBond => self.global_settings.button_very_long_action,
-        } {
-            1 => Some(ButtonIntent::NextConnectedTarget),
-            2 => Some(ButtonIntent::EnterPairingMode),
-            3 => Some(ButtonIntent::ClearActiveHostBond),
+        };
+        match action {
+            1 => self
+                .bridge
+                .next_ready_output_target()
+                .map(|target| BridgeEvent::SelectOutputTarget { target }),
+            2 => self
+                .bridge
+                .state()
+                .hosts
+                .pairing_candidate()
+                .map(|host_id| start_pairing_event(host_id, now_ms)),
+            3 => self
+                .bridge
+                .state()
+                .hosts
+                .active_target()
+                .map(|host_id| BridgeEvent::ClearHost { host_id }),
             _ => None,
         }
     }
 
-    fn handle_button_intent<const COMMANDS: usize, const ACTIONS: usize>(
-        &mut self,
-        intent: ButtonIntent,
-        now_ms: u64,
-        commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
-    ) -> Result<(), RuntimeError> {
-        let Some(intent) = self.configured_button_intent(intent) else {
-            commands.clear();
-            return Ok(());
-        };
-        match intent {
-            ButtonIntent::NextConnectedTarget => {
-                let Some(target) = self.bridge.next_ready_output_target() else {
-                    commands.clear();
-                    return Ok(());
-                };
-                self.handle_bridge_event::<COMMANDS, ACTIONS>(
-                    BridgeEvent::SelectOutputTarget { target },
-                    commands,
-                )
-            }
-            ButtonIntent::EnterPairingMode => {
-                let Some(host_id) = self.bridge.state().hosts.pairing_candidate() else {
-                    commands.clear();
-                    return Ok(());
-                };
-                self.pairing_mode = Some(PairingModeState {
-                    host_id,
-                    deadline_ms: now_ms.saturating_add(PAIRING_MODE_TIMEOUT_MS),
-                });
-                self.handle_bridge_event::<COMMANDS, ACTIONS>(
-                    BridgeEvent::EnterPairingMode { host_id },
-                    commands,
-                )
-            }
-            ButtonIntent::ClearActiveHostBond => {
-                let Some(host_id) = self.bridge.state().hosts.active_target() else {
-                    commands.clear();
-                    return Ok(());
-                };
-                if self.pairing_mode.map(|state| state.host_id) == Some(host_id) {
-                    self.pairing_mode = None;
-                }
-                self.handle_bridge_event::<COMMANDS, ACTIONS>(
-                    BridgeEvent::ClearHost { host_id },
-                    commands,
-                )
-            }
-        }
+    fn pairing_expiry(&self, now_ms: u64) -> Option<BridgeEvent> {
+        self.pairing_mode()
+            .filter(|session| now_ms >= session.deadline_ms)
+            .map(|session| BridgeEvent::PairingModeExpired {
+                host_id: session.host_id,
+            })
     }
+}
 
-    fn handle_tick<const COMMANDS: usize, const ACTIONS: usize>(
-        &mut self,
-        now_ms: u64,
-        commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
-    ) -> Result<(), RuntimeError> {
-        commands.clear();
-        if let Some(pairing_mode) = self.pairing_mode
-            && now_ms >= pairing_mode.deadline_ms
-        {
-            self.pairing_mode = None;
-            self.handle_bridge_event_append::<COMMANDS, ACTIONS>(
-                BridgeEvent::PairingModeExpired {
-                    host_id: pairing_mode.host_id,
-                },
-                commands,
-            )?;
-        }
-        Ok(())
+pub(super) fn start_pairing_event(host_id: HostId, now_ms: u64) -> BridgeEvent {
+    BridgeEvent::EnterPairingMode {
+        session: PairingSession {
+            host_id,
+            deadline_ms: now_ms.saturating_add(PAIRING_MODE_TIMEOUT_MS),
+        },
     }
 }

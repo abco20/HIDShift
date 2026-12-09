@@ -1,7 +1,7 @@
 //! Allocation-free input transformation and routing.
 
 use crate::bridge::{BRIDGE_INPUT_INTERFACES_MAX, BridgeError, NotifyReason};
-use crate::ids::{DeviceId, HostId};
+use crate::ids::{DeviceId, HostId, ReportId};
 use crate::input::aggregator::PreparedInputFrame;
 use crate::input::{
     ConsumerState, InputAggregator, KeyboardFrame, KeyboardSuppression, ModifierState,
@@ -47,7 +47,11 @@ impl StandardReportReady {
         Self(keyboard as u8 | (mouse as u8) << 1 | (consumer as u8) << 2)
     }
 
-    fn contains(self, kind: ReportKind) -> bool {
+    pub(crate) const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    pub(crate) const fn contains(self, kind: ReportKind) -> bool {
         self.0
             & match kind {
                 ReportKind::Keyboard => 1,
@@ -60,6 +64,12 @@ impl StandardReportReady {
 }
 
 pub type StandardReports = heapless::Vec<(StandardHidReport, NotifyReason), 3>;
+
+#[derive(Default)]
+pub(crate) struct StandardInputContext<'a> {
+    pub(crate) report_id: Option<ReportId>,
+    pub(crate) profile: Option<&'a InputSettings>,
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum DataPlaneOutput {
@@ -164,8 +174,17 @@ impl DataPlane {
         self.destination = destination;
     }
 
-    pub(crate) fn set_destination(&mut self, destination: DestinationMappingSettings) {
-        self.destination = destination;
+    pub(crate) fn suppress_held_input(&mut self) -> Result<(), BridgeError> {
+        self.suppression
+            .keyboard
+            .capture_from(&self.input.keyboard)?;
+        self.suppression.mouse_buttons = self.input.mouse.buttons;
+        self.suppression.consumer = self.input.consumer;
+        // Suppress every held consumer report so an older usage cannot become
+        // visible on the new target when the most recent usage is released.
+        self.input_devices.suppress_held_consumer();
+        self.input.consumer = self.input_devices.aggregate().consumer;
+        Ok(())
     }
 
     fn transform_slot(&self, device: DeviceId) -> Option<usize> {
@@ -225,7 +244,7 @@ impl DataPlane {
         device: DeviceId,
         report: RawEndpointReport,
         standard: Option<StandardInputFrame>,
-        profile: Option<&InputSettings>,
+        context: StandardInputContext<'_>,
         capacity: usize,
     ) -> Result<PreparedInput, BridgeError> {
         if self.route == ActiveRoute::Mirror(device) {
@@ -235,7 +254,7 @@ impl DataPlane {
             return Ok(PreparedInput::new(DataPlaneOutput::MirrorRaw(report)));
         }
         match standard {
-            Some(frame) => self.prepare_standard_frame(frame, profile, capacity),
+            Some(frame) => self.prepare_standard_frame(frame, Some(context), capacity),
             None => Ok(PreparedInput::new(DataPlaneOutput::Empty)),
         }
     }
@@ -243,9 +262,10 @@ impl DataPlane {
     pub(crate) fn prepare_standard_frame(
         &self,
         mut frame: StandardInputFrame,
-        profile: Option<&InputSettings>,
+        context: Option<StandardInputContext<'_>>,
         capacity: usize,
     ) -> Result<PreparedInput, BridgeError> {
+        let StandardInputContext { report_id, profile } = context.unwrap_or_default();
         let mut shortcut_triggered = false;
         let mut transforms = None;
         if let Some(settings) = profile {
@@ -290,7 +310,8 @@ impl DataPlane {
                 (DataPlaneOutput::Dropped { shortcut_triggered }, None)
             }
             route => {
-                let (reports, update) = self.prepare_standard_reports(&frame, capacity)?;
+                let (reports, update) =
+                    self.prepare_standard_reports(&frame, report_id, capacity)?;
                 (
                     DataPlaneOutput::Standard {
                         route,
@@ -324,9 +345,10 @@ impl DataPlane {
     fn prepare_standard_reports(
         &self,
         frame: &StandardInputFrame,
+        report_id: Option<ReportId>,
         capacity: usize,
     ) -> Result<(StandardReports, StandardStateUpdate), BridgeError> {
-        let devices = self.input_devices.prepare_frame(frame)?;
+        let devices = self.input_devices.prepare_frame(report_id, frame)?;
         let aggregate = devices.aggregate(&self.input_devices);
         let mut input = self.input;
         let mut suppression = self.suppression;
@@ -406,12 +428,7 @@ impl DataPlane {
                 consumer_suppression.active = None;
             }
             if self.ready.contains(ReportKind::Consumer) {
-                let visible_consumer = if consumer_state.active == consumer_suppression.active {
-                    None
-                } else {
-                    consumer_state.active
-                };
-                let report = match visible_consumer {
+                let report = match consumer_state.active {
                     Some(usage) => ConsumerReport::from_usage(usage),
                     None => ConsumerReport::release(),
                 };
@@ -507,6 +524,123 @@ fn keyboard_contains_release(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::InterfaceId;
+    use crate::input::{ConsumerFrame, ConsumerUsage, MouseFrame};
+
+    #[test]
+    fn numbered_usb_mouse_reports_keep_other_buttons_held() {
+        let mut data_plane = DataPlane::new();
+        data_plane.set_route(
+            ActiveRoute::Wired,
+            StandardReportReady::ALL,
+            DestinationMappingSettings::DEFAULT,
+        );
+        let device_id = DeviceId(1);
+        let interface_id = InterfaceId(1);
+        for (id, buttons, expected) in [
+            (1, MouseButtons::LEFT, 1),
+            (2, MouseButtons::RIGHT, 3),
+            (1, MouseButtons::empty(), 2),
+            (2, MouseButtons::empty(), 0),
+        ] {
+            let report = RawEndpointReport::new(0x81, 1, &[id, buttons.bits()]).unwrap();
+            let movement = MouseMovement {
+                x: 1,
+                ..MouseMovement::neutral()
+            };
+            let standard = StandardInputFrame {
+                device_id,
+                interface_id,
+                keyboard: None,
+                mouse: Some(MouseFrame { buttons, movement }),
+                consumer: None,
+            };
+            let prepared = data_plane
+                .prepare_raw_endpoint_in(
+                    device_id,
+                    report,
+                    Some(standard),
+                    StandardInputContext {
+                        report_id: Some(ReportId(id)),
+                        profile: None,
+                    },
+                    1,
+                )
+                .unwrap();
+            let DataPlaneOutput::Standard { reports, .. } = data_plane.commit_input(prepared)
+            else {
+                panic!("expected one routed mouse report");
+            };
+            let expected_buttons = MouseButtons::from_bits_truncate(expected);
+            assert_eq!(data_plane.input.mouse.buttons, expected_buttons);
+            assert_eq!(
+                reports.as_slice(),
+                &[(
+                    StandardHidReport::Mouse(MouseReport::from_frame(expected_buttons, movement)),
+                    NotifyReason::InputEdge,
+                )],
+            );
+        }
+    }
+
+    #[test]
+    fn target_switch_suppresses_older_held_consumer_report_after_newer_one_releases() {
+        let mut data_plane = DataPlane::new();
+        let device_id = DeviceId(1);
+        let interface_id = InterfaceId(1);
+        let volume_up = ConsumerUsage(0x00e9);
+        let play_pause = ConsumerUsage(0x00cd);
+        let apply = |data_plane: &mut DataPlane, id, active: Option<ConsumerUsage>| {
+            let [lo, hi] = active.map_or(0, |usage| usage.0).to_le_bytes();
+            let report = RawEndpointReport::new(0x81, 1, &[id, lo, hi]).unwrap();
+            let frame = StandardInputFrame {
+                device_id,
+                interface_id,
+                keyboard: None,
+                mouse: None,
+                consumer: Some(ConsumerFrame { active }),
+            };
+            let prepared = data_plane
+                .prepare_raw_endpoint_in(
+                    device_id,
+                    report,
+                    Some(frame),
+                    StandardInputContext {
+                        report_id: Some(ReportId(id)),
+                        profile: None,
+                    },
+                    1,
+                )
+                .unwrap();
+            let DataPlaneOutput::Standard { reports, .. } = data_plane.commit_input(prepared)
+            else {
+                panic!("expected one routed consumer report");
+            };
+            reports[0].0
+        };
+        data_plane.set_route(
+            ActiveRoute::Wired,
+            StandardReportReady::ALL,
+            DestinationMappingSettings::DEFAULT,
+        );
+        let volume_up_report = StandardHidReport::Consumer(ConsumerReport::from_usage(volume_up));
+        assert_eq!(apply(&mut data_plane, 1, Some(volume_up)), volume_up_report);
+        apply(&mut data_plane, 2, Some(play_pause));
+        assert_eq!(apply(&mut data_plane, 2, None), volume_up_report);
+        apply(&mut data_plane, 2, Some(play_pause));
+        data_plane.suppress_held_input().unwrap();
+        data_plane.set_route(
+            ActiveRoute::Ble(HostId(1)),
+            StandardReportReady::ALL,
+            DestinationMappingSettings::DEFAULT,
+        );
+
+        let release = StandardHidReport::Consumer(ConsumerReport::release());
+        assert_eq!(apply(&mut data_plane, 2, None), release);
+        assert_eq!(apply(&mut data_plane, 1, Some(volume_up)), release);
+        assert_eq!(apply(&mut data_plane, 1, None), release);
+        assert_eq!(apply(&mut data_plane, 1, Some(volume_up)), volume_up_report);
+    }
 
     #[test]
     fn hot_state_stays_bounded() {

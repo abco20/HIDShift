@@ -125,14 +125,13 @@ pub fn typed_notification(
 fn notification_array<const N: usize>(
     notification: &BleHidNotification,
 ) -> Result<[u8; N], BleTypedNotificationError> {
-    let bytes = notification.as_slice();
-    if bytes.len() != N {
+    if notification.len != N || N > notification.bytes.len() {
         return Err(BleTypedNotificationError::LengthMismatch {
             characteristic: notification.characteristic,
         });
     }
     let mut out = [0; N];
-    out.copy_from_slice(bytes);
+    out.copy_from_slice(&notification.bytes[..N]);
     Ok(out)
 }
 
@@ -148,6 +147,13 @@ mod tests {
         assert_eq!(hid_notify_timeout_ms(7_500, 19), 158);
         assert_eq!(hid_notify_timeout_ms(100_000, 30), 180);
     }
+    #[test]
+    fn notify_deadline_rounds_up_and_caps_large_link_parameters() {
+        assert_eq!(hid_notify_timeout_ms(15_001, 0), 31);
+        assert_eq!(hid_notify_timeout_ms(0, u16::MAX), 30);
+        assert_eq!(hid_notify_timeout_ms(u32::MAX, u16::MAX), 180);
+    }
+
     use crate::bridge::NotifyReason;
     use crate::ids::HostId;
     use crate::reports::{BleConsumerReport, BleKeyboard6KroReport};
@@ -257,17 +263,18 @@ mod tests {
 
     #[test]
     fn typed_notification_rejects_unexpected_payload_length() {
-        let notification = BleHidNotification {
-            characteristic: BleHidCharacteristic::KeyboardInputReport,
-            len: 7,
-            bytes: [0; 8],
-        };
-
-        assert_eq!(
-            typed_notification(&notification),
-            Err(BleTypedNotificationError::LengthMismatch {
-                characteristic: BleHidCharacteristic::KeyboardInputReport
-            })
-        );
+        for len in [7, 9, usize::MAX] {
+            let notification = BleHidNotification {
+                characteristic: BleHidCharacteristic::KeyboardInputReport,
+                len,
+                bytes: [0; 8],
+            };
+            assert_eq!(
+                typed_notification(&notification),
+                Err(BleTypedNotificationError::LengthMismatch {
+                    characteristic: BleHidCharacteristic::KeyboardInputReport
+                })
+            );
+        }
     }
 }

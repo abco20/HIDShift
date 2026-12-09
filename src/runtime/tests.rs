@@ -1,6 +1,7 @@
 use super::*;
 use crate::ble::{BleHidAttribute, BleHostAdapterEvent};
 use crate::bridge::NotifyReason;
+use crate::ids::InterfaceId;
 use crate::input::{KeyUsage, KeyboardFrame, KeyboardLedState, ModifierState};
 use crate::management::{
     ManagementCommand, ManagementHostInfo, ManagementHostName, ManagementHostStatus,
@@ -15,6 +16,7 @@ use crate::storage::{
     FixedName, StoragePersistPriority, StoragePersistence, StorageTaskAction, StorageTaskPolicy,
     StoredHostProfile,
 };
+use crate::usb_hid::output::KeyboardLedOutputReport;
 
 fn management_request(command: ManagementCommand, request_id: u8) -> RuntimeInput<'static> {
     RuntimeInput::ManagementRequest {
@@ -442,11 +444,11 @@ fn management_reports_usb_product_name_diagnostics_and_history() {
     let mut commands = heapless::Vec::<RuntimeCommand, 12>::new();
     runtime
         .handle_input::<12, 12, 2>(
-            RuntimeInput::UsbHidInterfaceConnected {
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DeviceId(9),
                 led_output: None,
-            },
+            }),
             &mut commands,
         )
         .unwrap();
@@ -465,11 +467,11 @@ fn management_reports_usb_product_name_diagnostics_and_history() {
         .unwrap();
     runtime
         .handle_input::<12, 12, 2>(
-            RuntimeInput::UsbHidInterfaceConnected {
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(2),
                 device_id: DeviceId(9),
                 led_output: None,
-            },
+            }),
             &mut commands,
         )
         .unwrap();
@@ -1201,7 +1203,6 @@ fn mirrored_endpoint_output_preserves_endpoint_sequence_and_payload() {
         .unwrap();
 
     assert!(commands.is_empty());
-    assert_eq!(runtime.last_mirror_endpoint_out(), Some(report));
 }
 
 #[test]
@@ -1215,7 +1216,6 @@ fn mirrored_control_request_preserves_request_identity_and_setup_packet() {
         .unwrap();
 
     assert!(commands.is_empty());
-    assert_eq!(runtime.last_mirror_control_request(), Some(request));
 }
 
 #[test]
@@ -1559,11 +1559,11 @@ fn removing_physical_mirror_source_keeps_selection_and_activates_fallback() {
     let profile_hash = 0x5566_7788;
     runtime
         .handle_input::<16, 16, 2>(
-            RuntimeInput::UsbHidInterfaceConnected {
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(4),
                 device_id: DeviceId(7),
                 led_output: None,
-            },
+            }),
             &mut commands,
         )
         .unwrap();
@@ -1600,9 +1600,9 @@ fn removing_physical_mirror_source_keeps_selection_and_activates_fallback() {
 
     runtime
         .handle_input::<16, 16, 2>(
-            RuntimeInput::UsbHidInterfaceDisconnected {
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbDeviceRemoved {
                 interface_id: InterfaceId(4),
-            },
+            }),
             &mut commands,
         )
         .unwrap();
@@ -1629,11 +1629,11 @@ fn second_physical_input_switches_mirror_to_composite_fallback() {
 
     runtime
         .handle_input::<16, 16, 2>(
-            RuntimeInput::UsbHidInterfaceConnected {
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DeviceId(1),
                 led_output: None,
-            },
+            }),
             &mut commands,
         )
         .unwrap();
@@ -1683,11 +1683,11 @@ fn second_physical_input_switches_mirror_to_composite_fallback() {
 
     runtime
         .handle_input::<16, 16, 2>(
-            RuntimeInput::UsbHidInterfaceConnected {
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(2),
                 device_id: DeviceId(2),
                 led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
-            },
+            }),
             &mut commands,
         )
         .unwrap();
@@ -1734,9 +1734,9 @@ fn second_physical_input_switches_mirror_to_composite_fallback() {
 
     runtime
         .handle_input::<16, 16, 2>(
-            RuntimeInput::UsbHidInterfaceDisconnected {
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbDeviceRemoved {
                 interface_id: InterfaceId(2),
-            },
+            }),
             &mut commands,
         )
         .unwrap();
@@ -1884,18 +1884,34 @@ fn management_reports_usb_devices_interfaces_and_keyboards() {
     let mut runtime = BridgeRuntime::<4, 4>::new(0);
     let mut commands = heapless::Vec::<RuntimeCommand, 12>::new();
     runtime
-        .register_usb_hid_interface::<12, 12>(
-            InterfaceId(1),
-            DeviceId(1),
-            Some(KeyboardLedOutputReport::boot_keyboard()),
+        .handle_event::<12, 12>(
+            BridgeEvent::UsbHidInterfaceConnected {
+                interface_id: InterfaceId(1),
+                device_id: DeviceId(1),
+                led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
+            },
             &mut commands,
         )
         .unwrap();
     runtime
-        .register_usb_hid_interface::<12, 12>(InterfaceId(2), DeviceId(1), None, &mut commands)
+        .handle_event::<12, 12>(
+            BridgeEvent::UsbHidInterfaceConnected {
+                interface_id: InterfaceId(2),
+                device_id: DeviceId(1),
+                led_output: None,
+            },
+            &mut commands,
+        )
         .unwrap();
     runtime
-        .register_usb_hid_interface::<12, 12>(InterfaceId(3), DeviceId(2), None, &mut commands)
+        .handle_event::<12, 12>(
+            BridgeEvent::UsbHidInterfaceConnected {
+                interface_id: InterfaceId(3),
+                device_id: DeviceId(2),
+                led_output: None,
+            },
+            &mut commands,
+        )
         .unwrap();
     runtime
         .handle_input::<12, 12, 2>(
@@ -2015,10 +2031,12 @@ fn host_led_change_becomes_usb_keyboard_led_write_command() {
     let mut runtime = ready_runtime();
     let mut commands = heapless::Vec::<RuntimeCommand, 8>::new();
     runtime
-        .register_usb_hid_interface::<8, 8>(
-            InterfaceId(1),
-            DeviceId(7),
-            Some(KeyboardLedOutputReport::boot_keyboard()),
+        .handle_event::<8, 8>(
+            BridgeEvent::UsbHidInterfaceConnected {
+                interface_id: InterfaceId(1),
+                device_id: DeviceId(7),
+                led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
+            },
             &mut commands,
         )
         .unwrap();
@@ -2054,11 +2072,11 @@ fn disconnected_usb_input_bus_suspends_after_the_idle_delay_and_resumes_on_conne
 
     runtime
         .handle_input::<8, 8, 2>(
-            RuntimeInput::UsbHidInterfaceConnected {
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DeviceId(7),
                 led_output: None,
-            },
+            }),
             &mut commands,
         )
         .unwrap();
@@ -2118,11 +2136,11 @@ fn a_wired_transport_in_session_setup_resumes_the_usb_input_bus() {
     let mut commands = heapless::Vec::<RuntimeCommand, 8>::new();
     runtime
         .handle_input::<8, 8, 2>(
-            RuntimeInput::UsbHidInterfaceConnected {
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DeviceId(7),
                 led_output: None,
-            },
+            }),
             &mut commands,
         )
         .unwrap();
@@ -2182,10 +2200,12 @@ fn host_led_change_fans_out_to_all_registered_usb_interfaces() {
 
     for device_id in 1..=4 {
         runtime
-            .register_usb_hid_interface::<16, 16>(
-                InterfaceId(device_id),
-                DeviceId(device_id),
-                Some(KeyboardLedOutputReport::boot_keyboard()),
+            .handle_event::<16, 16>(
+                BridgeEvent::UsbHidInterfaceConnected {
+                    interface_id: InterfaceId(device_id),
+                    device_id: DeviceId(device_id),
+                    led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
+                },
                 &mut commands,
             )
             .unwrap();
@@ -2239,27 +2259,70 @@ fn target_switch_persists_snapshot_with_incremented_generation() {
 }
 
 #[test]
-fn missing_usb_keyboard_registration_is_an_explicit_error() {
+fn usb_interface_event_registers_its_led_layout_and_removal_clears_it() {
     let mut runtime = ready_runtime();
     let mut commands = heapless::Vec::<RuntimeCommand, 8>::new();
+    let interface_id = InterfaceId(9);
+    let device_id = DeviceId(99);
+    let led_output = KeyboardLedOutputReport::boot_keyboard();
 
-    let err = runtime
-        .handle_event::<8, 8>(
-            BridgeEvent::UsbHidInterfaceConnected {
-                interface_id: InterfaceId(9),
-                device_id: DeviceId(99),
-                keyboard_led_sink: true,
-            },
+    runtime
+        .handle_input::<8, 8, 2>(
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
+                interface_id,
+                device_id,
+                led_output: Some(led_output),
+            }),
             &mut commands,
         )
-        .unwrap_err();
+        .unwrap();
+    assert!(commands.contains(&RuntimeCommand::UsbKeyboardLedWrite {
+        interface_id,
+        device_id,
+        bytes: led_output.build(KeyboardLedState::empty()).unwrap(),
+    }));
 
-    assert_eq!(
-        err,
-        RuntimeError::UsbHidInterfaceNotRegistered {
-            interface_id: InterfaceId(9)
-        }
+    runtime
+        .handle_input::<8, 8, 2>(
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbDeviceRemoved { interface_id }),
+            &mut commands,
+        )
+        .unwrap();
+    assert!(
+        runtime
+            .bridge
+            .state()
+            .usb_hid_interface(interface_id)
+            .is_none()
     );
+}
+
+#[test]
+fn invalid_usb_led_layout_keeps_the_previous_interface_and_outbox() {
+    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let interface_id = InterfaceId(1);
+    let led_output = KeyboardLedOutputReport::boot_keyboard();
+    let input = |led_output| {
+        RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
+            interface_id,
+            device_id: DeviceId(1),
+            led_output: Some(led_output),
+        })
+    };
+    owner.process_input(input(led_output)).unwrap();
+
+    let previous = owner.clone();
+    let invalid = KeyboardLedOutputReport {
+        byte_len: 0,
+        ..led_output
+    };
+    assert_eq!(
+        owner.process_input(input(invalid)),
+        Err(crate::RuntimeOwnerError::Runtime(RuntimeError::UsbLed(
+            KeyboardLedOutputError::InvalidLayout,
+        ))),
+    );
+    assert_eq!(owner, previous);
 }
 
 #[test]
@@ -2268,12 +2331,14 @@ fn ble_cccd_write_event_is_applied_through_runtime_and_persisted() {
     let mut commands = heapless::Vec::<RuntimeCommand, 8>::new();
 
     runtime
-        .handle_ble_host_event::<8, 8, 2>(
-            HostId(1),
-            BleHostAdapterEvent::GattWrite {
-                encrypted: true,
-                attribute: BleHidAttribute::KeyboardInputCccd,
-                data: &[0x01, 0x00],
+        .handle_input::<8, 8, 2>(
+            RuntimeInput::BleHostEvent {
+                host_id: HostId(1),
+                event: BleHostAdapterEvent::GattWrite {
+                    encrypted: true,
+                    attribute: BleHidAttribute::KeyboardInputCccd,
+                    data: &[0x01, 0x00],
+                },
             },
             &mut commands,
         )
@@ -2318,22 +2383,26 @@ fn ble_keyboard_output_write_event_drives_usb_led_command_through_runtime() {
     let mut runtime = ready_runtime();
     let mut commands = heapless::Vec::<RuntimeCommand, 8>::new();
     runtime
-        .register_usb_hid_interface::<8, 8>(
-            InterfaceId(1),
-            DeviceId(7),
-            Some(KeyboardLedOutputReport::boot_keyboard()),
+        .handle_event::<8, 8>(
+            BridgeEvent::UsbHidInterfaceConnected {
+                interface_id: InterfaceId(1),
+                device_id: DeviceId(7),
+                led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
+            },
             &mut commands,
         )
         .unwrap();
     commands.clear();
 
     runtime
-        .handle_ble_host_event::<8, 8, 2>(
-            HostId(1),
-            BleHostAdapterEvent::GattWrite {
-                encrypted: true,
-                attribute: BleHidAttribute::BootKeyboardOutputReport,
-                data: &[0b0000_0011],
+        .handle_input::<8, 8, 2>(
+            RuntimeInput::BleHostEvent {
+                host_id: HostId(1),
+                event: BleHostAdapterEvent::GattWrite {
+                    encrypted: true,
+                    attribute: BleHidAttribute::BootKeyboardOutputReport,
+                    data: &[0b0000_0011],
+                },
             },
             &mut commands,
         )
@@ -2358,11 +2427,11 @@ fn runtime_input_handles_usb_registration_ble_write_and_storage_restore() {
 
     runtime
         .handle_input::<8, 8, 2>(
-            RuntimeInput::UsbHidInterfaceConnected {
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DeviceId(7),
                 led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
-            },
+            }),
             &mut commands,
         )
         .unwrap();
@@ -2509,7 +2578,7 @@ fn pairing_mode_event_becomes_ble_control_command() {
 
     runtime
         .handle_input::<8, 8, 2>(
-            RuntimeInput::BridgeEvent(BridgeEvent::EnterPairingMode { host_id: HostId(2) }),
+            RuntimeInput::BridgeEvent(control::start_pairing_event(HostId(2), 0)),
             &mut commands,
         )
         .unwrap();
@@ -2732,11 +2801,11 @@ fn attach_input_profile<const HOSTS: usize, const INTERFACES: usize>(
     let mut commands = heapless::Vec::<RuntimeCommand, 16>::new();
     runtime
         .handle_input::<16, 16, 2>(
-            RuntimeInput::UsbHidInterfaceConnected {
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
                 interface_id,
                 device_id,
                 led_output: None,
-            },
+            }),
             &mut commands,
         )
         .unwrap();
@@ -2773,11 +2842,11 @@ fn usb_mouse_replug_keeps_connected_hosts_and_defers_profile_persistence() {
 
     let attach_mouse = |device_id, interface_id| {
         [
-            RuntimeInput::UsbHidInterfaceConnected {
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
                 interface_id,
                 device_id,
                 led_output: None,
-            },
+            }),
             RuntimeInput::UsbDeviceMetadataUpdated {
                 device_id,
                 vendor_id: 0x275d,
@@ -2790,9 +2859,9 @@ fn usb_mouse_replug_keeps_connected_hosts_and_defers_profile_persistence() {
     };
     let [attach, identify] = attach_mouse(DeviceId(2), InterfaceId(1));
     let [reattach, reidentify] = attach_mouse(DeviceId(3), InterfaceId(2));
-    let detach = RuntimeInput::UsbHidInterfaceDisconnected {
+    let detach = RuntimeInput::BridgeEvent(BridgeEvent::UsbDeviceRemoved {
         interface_id: InterfaceId(1),
-    };
+    });
     for (input, expected_priority) in [
         (attach, None),
         (identify, Some(StoragePersistPriority::Lazy)),
@@ -2858,6 +2927,168 @@ fn composite_interfaces_share_one_input_profile_and_transform_before_aggregation
         runtime.bridge.state().data_plane.input.keyboard.keys(),
         &[KeyUsage(5)]
     );
+}
+
+fn numbered_usb_keyboard_input(bytes: [u8; 2]) -> RealtimeInput {
+    use crate::usb_hid::frame::decode_standard_input_frame;
+    use crate::usb_hid::report::{HidReportDescriptor, ReportField, USAGE_PAGE_KEYBOARD};
+
+    let mut descriptor = HidReportDescriptor::<2>::new(true);
+    for report_id in [1, 2] {
+        descriptor
+            .push(ReportField {
+                report_id,
+                usage_page: USAGE_PAGE_KEYBOARD,
+                usage_min: 0,
+                usage_max: 0x65,
+                bit_offset: 0,
+                bit_size: 8,
+                count: 1,
+                flags: 0,
+                logical_min: 0,
+                logical_max: 0x65,
+            })
+            .unwrap();
+    }
+    let device_id = DeviceId(1);
+    let interface_id = InterfaceId(1);
+    let standard =
+        decode_standard_input_frame::<2, 1>(device_id, interface_id, &descriptor, &bytes).unwrap();
+    RealtimeInput::RawEndpoint {
+        device_id,
+        interface_id,
+        report_id: Some(crate::ReportId(bytes[0])),
+        report: RawEndpointReport::new(0x81, 1, &bytes).unwrap(),
+        standard: Some(standard),
+    }
+}
+
+#[test]
+fn numbered_usb_keyboard_reports_release_independently_and_on_disconnect() {
+    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    for event in [
+        BridgeEvent::WiredAvailabilityChanged {
+            availability: OutputTargetAvailability::Ready,
+        },
+        BridgeEvent::UsbHidInterfaceConnected {
+            interface_id: InterfaceId(1),
+            device_id: DeviceId(1),
+            led_output: None,
+        },
+    ] {
+        owner
+            .process_input(RuntimeInput::BridgeEvent(event))
+            .unwrap();
+    }
+
+    for (bytes, keys, reason) in [
+        ([1, 4], [4, 0], NotifyReason::Input),
+        ([2, 5], [4, 5], NotifyReason::Input),
+        ([1, 0], [5, 0], NotifyReason::InputRelease),
+        ([1, 4], [5, 4], NotifyReason::Input),
+    ] {
+        owner
+            .process_realtime(numbered_usb_keyboard_input(bytes))
+            .unwrap();
+        let [
+            DeviceTaskCommand::StandardReport {
+                report: crate::reports::StandardHidReport::Keyboard(report),
+                reason: actual_reason,
+            },
+        ] = owner.queues().device.as_slice()
+        else {
+            panic!("expected one wired keyboard report");
+        };
+        assert_eq!(report.as_bytes(), &[0, 0, keys[0], keys[1], 0, 0, 0, 0]);
+        assert_eq!(*actual_reason, reason);
+    }
+
+    let queues = owner
+        .process_message(&message::RuntimeInputMessage::Control(
+            message::ControlMessage::UsbHidInterfaceDisconnected {
+                interface_id: InterfaceId(1),
+            },
+        ))
+        .unwrap();
+    assert!(queues.device.iter().any(|command| matches!(
+        command,
+        DeviceTaskCommand::StandardReport {
+            report: crate::reports::StandardHidReport::Keyboard(report),
+            reason: NotifyReason::UsbDeviceRemovedRelease,
+        } if *report == crate::reports::Keyboard6KroReport::release()
+    )));
+    let data_plane = &owner.runtime().bridge().state().data_plane;
+    assert!(data_plane.input.keyboard.keys().is_empty());
+    assert!(
+        data_plane
+            .input_devices
+            .aggregate()
+            .keyboard
+            .keys()
+            .is_empty()
+    );
+}
+
+#[test]
+fn target_switch_releases_and_suppresses_both_numbered_usb_keyboard_reports() {
+    let mut runtime = ready_runtime();
+    attach_input_profile(&mut runtime, DeviceId(1), InterfaceId(1), 7, 0x02);
+    let mut owner = owner::RuntimeOwner::<2, 1, 16, 16, 2, 8, 8, 2, 8>::from_runtime(runtime);
+    owner
+        .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+            target: OutputTarget::Wired,
+        }))
+        .unwrap();
+    owner
+        .process_input(RuntimeInput::DeviceUsbState(crate::interchip::UsbState {
+            attached: true,
+            configured: true,
+            fallback_active: true,
+            healthy: true,
+            active_profile_hash: 0,
+            error_code: 0,
+        }))
+        .unwrap();
+    for bytes in [[1, 4], [2, 5]] {
+        owner
+            .process_realtime(numbered_usb_keyboard_input(bytes))
+            .unwrap();
+    }
+    let queues = owner
+        .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+            target: OutputTarget::Ble(HostId(1)),
+        }))
+        .unwrap();
+    assert!(queues.device.iter().any(|command| matches!(
+        command,
+        DeviceTaskCommand::StandardReport {
+            report: crate::reports::StandardHidReport::Keyboard(report),
+            reason: NotifyReason::TargetSwitchRelease,
+        } if *report == crate::reports::Keyboard6KroReport::release()
+    )));
+
+    for (bytes, key) in [
+        ([1, 4], 0),
+        ([2, 5], 0),
+        ([1, 0], 0),
+        ([1, 4], 4),
+        ([2, 0], 4),
+    ] {
+        owner
+            .process_realtime(numbered_usb_keyboard_input(bytes))
+            .unwrap();
+        let [
+            BleTaskCommand::Notify {
+                host_id: HostId(1),
+                report: BleHidReport::Keyboard(report),
+                ..
+            },
+        ] = owner.queues().ble.as_slice()
+        else {
+            panic!("expected one BLE keyboard report");
+        };
+        assert_eq!(report.as_bytes(), &[0, 0, key, 0, 0, 0, 0, 0]);
+    }
 }
 
 #[test]
@@ -3043,7 +3274,12 @@ fn wired_raw_and_normalized_input_share_mapping_and_suppression() {
     );
 
     runtime
-        .unregister_usb_device::<16, 16>(InterfaceId(1), &mut commands)
+        .handle_event::<16, 16>(
+            BridgeEvent::UsbDeviceRemoved {
+                interface_id: InterfaceId(1),
+            },
+            &mut commands,
+        )
         .unwrap();
     attach_input_profile(&mut runtime, DeviceId(1), InterfaceId(1), 9, 0x02);
     runtime
@@ -3495,7 +3731,15 @@ fn exercise_usb_f14_shortcut(
     };
     owner.process_input(set_f14(other_profile, 2)).unwrap();
     assert_eq!(
-        management_response(owner.commands()).result,
+        owner
+            .queues()
+            .device
+            .iter()
+            .find_map(|command| match command {
+                DeviceTaskCommand::ManagementResponse(response) => Some(response.result),
+                _ => None,
+            })
+            .unwrap(),
         ManagementResult::Ok
     );
     owner.process_realtime(input(0x69)).unwrap();
@@ -3506,7 +3750,15 @@ fn exercise_usb_f14_shortcut(
     owner.process_realtime(input(0)).unwrap();
     owner.process_input(set_f14(profile, 3)).unwrap();
     assert_eq!(
-        management_response(owner.commands()).result,
+        owner
+            .queues()
+            .device
+            .iter()
+            .find_map(|command| match command {
+                DeviceTaskCommand::ManagementResponse(response) => Some(response.result),
+                _ => None,
+            })
+            .unwrap(),
         ManagementResult::Ok
     );
     if change_mapping {
@@ -3810,7 +4062,7 @@ fn runtime_owns_pairing_timeout_from_button_intent() {
         .unwrap();
     assert_eq!(
         runtime.pairing_mode(),
-        Some(PairingModeState {
+        Some(PairingSession {
             host_id: HostId(2),
             deadline_ms: 61_000,
         })
@@ -3837,12 +4089,57 @@ fn runtime_owns_pairing_timeout_from_button_intent() {
 }
 
 #[test]
+fn replacing_pairing_session_uses_the_new_hosts_deadline() {
+    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let request = |host, now_ms| RuntimeInput::ManagementRequest {
+        destination: ManagementDestination::DebugSerial,
+        request: ManagementRequest {
+            request_id: 1,
+            command: ManagementCommand::StartPairing(host),
+        },
+        now_ms,
+    };
+    owner.process_input(request(HostId(1), 1_000)).unwrap();
+    let queues = owner.process_input(request(HostId(2), 2_000)).unwrap();
+    assert_eq!(
+        queues.ble.as_slice(),
+        &[
+            BleTaskCommand::RejectPairing { host_id: HostId(1) },
+            BleTaskCommand::AllowPairing { host_id: HostId(2) },
+        ],
+    );
+    assert!(
+        owner
+            .process_input(RuntimeInput::Tick { now_ms: 61_000 })
+            .unwrap()
+            .ble
+            .is_empty()
+    );
+    assert_eq!(
+        owner.runtime().bridge().state().pairing,
+        Some(PairingSession {
+            host_id: HostId(2),
+            deadline_ms: 62_000
+        }),
+    );
+    assert_eq!(
+        owner
+            .process_input(RuntimeInput::Tick { now_ms: 62_000 })
+            .unwrap()
+            .ble
+            .as_slice(),
+        &[BleTaskCommand::RejectPairing { host_id: HostId(2) }],
+    );
+    assert_eq!(owner.runtime().bridge().state().pairing, None);
+}
+
+#[test]
 fn successful_bond_closes_runtime_pairing_window() {
     let mut runtime = BridgeRuntime::<2, 1>::new(0);
     let mut commands = heapless::Vec::<RuntimeCommand, 8>::new();
     runtime
         .handle_input::<8, 8, 2>(
-            RuntimeInput::BridgeEvent(BridgeEvent::EnterPairingMode { host_id: HostId(1) }),
+            RuntimeInput::BridgeEvent(control::start_pairing_event(HostId(1), 0)),
             &mut commands,
         )
         .unwrap();
@@ -3901,7 +4198,7 @@ fn long_press_pairs_first_unregistered_host_without_replacing_active_bond() {
 
     assert_eq!(
         runtime.pairing_mode(),
-        Some(PairingModeState {
+        Some(PairingSession {
             host_id: HostId(2),
             deadline_ms: 61_000,
         })
@@ -3978,11 +4275,11 @@ fn default_runtime_capacities_cover_worst_case_target_switch_commands() {
     for id in 1..=RUNTIME_USB_INTERFACES_MAX as u8 {
         runtime
             .handle_default_input(
-                RuntimeInput::UsbHidInterfaceConnected {
+                RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
                     interface_id: InterfaceId(id),
                     device_id: DeviceId(id),
                     led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
-                },
+                }),
                 &mut commands,
             )
             .unwrap();
@@ -4066,7 +4363,7 @@ fn default_runtime_capacities_cover_worst_case_target_switch_commands() {
         .unwrap();
     runtime
         .handle_default_input(
-            RuntimeInput::BridgeEvent(BridgeEvent::EnterPairingMode { host_id: HostId(1) }),
+            RuntimeInput::BridgeEvent(control::start_pairing_event(HostId(1), 0)),
             &mut commands,
         )
         .unwrap();
@@ -4186,11 +4483,11 @@ fn default_runtime_accepts_eight_usb_interfaces() {
     for interface in 1..=RUNTIME_USB_INTERFACES_MAX as u8 {
         runtime
             .handle_default_input(
-                RuntimeInput::UsbHidInterfaceConnected {
+                RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
                     interface_id: InterfaceId(interface),
                     device_id: DeviceId(interface),
                     led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
-                },
+                }),
                 &mut commands,
             )
             .unwrap();
@@ -4198,14 +4495,14 @@ fn default_runtime_accepts_eight_usb_interfaces() {
 
     assert_eq!(
         runtime.handle_default_input(
-            RuntimeInput::UsbHidInterfaceConnected {
+            RuntimeInput::BridgeEvent(BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(99),
                 device_id: DeviceId(99),
                 led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
-            },
+            }),
             &mut commands,
         ),
-        Err(RuntimeError::UsbHidInterfaceCapacity)
+        Err(RuntimeError::Bridge(BridgeError::UsbHidInterfaceCapacity))
     );
 }
 

@@ -46,3 +46,24 @@ log = "0.4.33"
 portable-atomic = "1.13.1"
 static_cell = "2.1.1"
 trouble-host = { version = "0.6.0", default-features = false, features = ["default-packet-pool", "derive", "gatt", "log", "peripheral", "security"] }
+
+[patch.crates-io]
+# Keep device addresses reserved only after successful USB enumeration.
+embassy-usb-host = { path = "../vendor/embassy-usb-host-0.1.0" }
+embassy-usb-synopsys-otg = { path = "../vendor/embassy-usb-synopsys-otg-0.4.0" }
+# trouble-host 0.6.0 starts the optional Link Layer connection-parameter
+# procedure before its L2CAP fallback. Some Linux centrals reject that LL
+# procedure asynchronously, after the API has already returned success, so the
+# fallback is never reached. The local patch exposes an explicit peripheral
+# L2CAP request used by the low-latency HID connection policy.
+trouble-host = { path = "../vendor/trouble-host-0.6.0" }
+
+[profile.dev]
+debug = true
+opt-level = "z"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+lto = "fat"
+opt-level = "s"

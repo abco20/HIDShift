@@ -1,4 +1,7 @@
 use hidshift::{ManagementHostInfo, MirrorCandidateId, OutputTarget};
+use hidshift_client::{
+    UsbNamePageError, changed_host_slots, host_index, mirror_inventory_changed, usb_name_page_end,
+};
 
 use super::*;
 
@@ -23,7 +26,11 @@ impl AppState {
         let state = self.clone();
         let connection = self.client.connection_id();
         spawn_local(async move {
-            while let Some(mode) = state.pending_refresh.get_untracked() {
+            while state.client.connection_id() == connection {
+                let Some(mode) = state.pending_refresh.get_untracked() else {
+                    state.refreshing.set(false);
+                    return;
+                };
                 state.pending_refresh.set(None);
                 let page = state.page.get_untracked();
                 let result = state.refresh_page(connection, page, mode).await;
@@ -34,7 +41,6 @@ impl AppState {
                     state.finish(result, None);
                 }
             }
-            state.refreshing.set(false);
         });
     }
 
@@ -52,7 +58,7 @@ impl AppState {
                     || self.output_status.with_untracked(Option::is_none),
             );
             self.schema_failed
-                .set(self.schema.with_untracked(Option::is_none));
+                .set(self.cache.with_untracked(|cache| cache.schema().is_none()));
             if self.page.get_untracked() == Page::Inputs
                 && self.usb_state.get_untracked() != SectionState::Loaded
             {
@@ -90,7 +96,7 @@ impl AppState {
         let manual = mode == RefreshMode::Manual;
         match page {
             Page::Destinations => self.load_timings(connection, manual).await?,
-            Page::Inputs => self.load_input_overview(connection, manual).await?,
+            Page::Inputs => self.load_input_overview(connection, mode).await?,
             Page::Support
                 if manual || self.support_state.get_untracked() != SectionState::Loaded =>
             {
@@ -138,7 +144,19 @@ impl AppState {
             };
             self.update_output(output);
         }
-        self.load_schema(connection).await?;
+        if let Err(error) = self
+            .load_schema(connection, mode == RefreshMode::Manual)
+            .await
+        {
+            if self.client.connection_id() != connection {
+                return Err(error);
+            }
+            self.schema_failed
+                .set(self.cache.with_untracked(|cache| cache.schema().is_none()));
+            if self.page.get_untracked() == Page::Settings {
+                return Err(error);
+            }
+        }
         if let Some(status) = self.status.get_untracked() {
             for (index, slot) in status
                 .hosts
@@ -149,19 +167,19 @@ impl AppState {
                 if slot.known
                     && (mode == RefreshMode::Manual
                         || (!crate::transport::is_tauri()
-                            && !self.hosts_loaded.get_untracked()[index]))
+                            && (mode == RefreshMode::Event
+                                || !self.hosts_loaded.get_untracked()[index])))
                 {
+                    let host = HostId(index as u8 + 1);
                     let payload = self
-                        .read(
-                            connection,
-                            ManagementCommand::GetHostInfo(HostId(index as u8 + 1)),
-                            fresh,
-                        )
+                        .read(connection, ManagementCommand::GetHostInfo(host), fresh)
                         .await?;
-                    let ManagementResponsePayload::HostInfo(info) = payload else {
-                        return Err(missing_payload("host info"));
-                    };
-                    self.update_host_info(info);
+                    match payload {
+                        ManagementResponsePayload::HostInfo(info) if info.host_id == host => {
+                            self.update_host_info(info)
+                        }
+                        _ => return Err(missing_payload("host info")),
+                    }
                 }
             }
         }
@@ -174,14 +192,11 @@ impl AppState {
                 return;
             }
             if previous.usb != status.usb {
-                self.usb_stale.set(true);
-                self.mirror_stale.set(true);
+                self.invalidate_input_inventory();
             }
-            for (index, (old, new)) in previous.hosts.iter().zip(status.hosts).enumerate() {
-                if old.connected != new.connected || old.known != new.known {
-                    self.timings.update(|timings| timings[index] = None);
-                }
-                if old.known != new.known {
+            for (index, registration_changed) in changed_host_slots(&previous, &status) {
+                self.timings.update(|timings| timings[index] = None);
+                if registration_changed {
                     self.hosts_loaded.update(|loaded| loaded[index] = false);
                     self.names.update(|names| names[index].clear());
                     self.clear_target(SettingTarget::Destination(OutputTarget::Ble(HostId(
@@ -199,25 +214,20 @@ impl AppState {
         if previous == Some(output) {
             return;
         }
-        if previous.is_some_and(|old| {
-            old.mirror_configured != output.mirror_configured
-                || old.effective_presentation != output.effective_presentation
-                || (output.mirror_configured && old.operation_id != output.operation_id)
-        }) {
+        if previous.is_some_and(|old| mirror_inventory_changed(old, output)) {
             self.mirror_stale.set(true);
         }
         self.summary_failed.set(false);
         self.output_status.set(Some(output));
     }
 
+    pub(super) fn invalidate_input_inventory(&self) {
+        self.usb_stale.set(true);
+        self.mirror_stale.set(true);
+    }
+
     pub(super) fn update_host_info(&self, info: ManagementHostInfo) {
-        if let Some(index) = info
-            .host_id
-            .0
-            .checked_sub(1)
-            .map(usize::from)
-            .filter(|&index| index < 4)
-        {
+        if let Some(index) = host_index(info.host_id) {
             let name = String::from_utf8_lossy(info.name.as_bytes());
             if self.names.with_untracked(|names| names[index] != name) {
                 self.names.update(|names| names[index] = name.into_owned());
@@ -241,15 +251,15 @@ impl AppState {
                     && !slot.connected
                     && (fresh || self.timings.get_untracked()[index].is_none())
                 {
+                    let host = HostId(index as u8 + 1);
                     let payload = self
-                        .read(
-                            connection,
-                            ManagementCommand::GetHostTiming(HostId(index as u8 + 1)),
-                            fresh,
-                        )
+                        .read(connection, ManagementCommand::GetHostTiming(host), fresh)
                         .await?;
-                    if let ManagementResponsePayload::HostTiming(timing) = payload {
-                        self.timings.update(|timings| timings[index] = Some(timing));
+                    match payload {
+                        ManagementResponsePayload::HostTiming(timing) if timing.host_id == host => {
+                            self.timings.update(|timings| timings[index] = Some(timing));
+                        }
+                        _ => return Err(missing_payload("host timing")),
                     }
                 }
             }
@@ -260,23 +270,22 @@ impl AppState {
     async fn load_input_overview(
         &self,
         connection: u64,
-        manual: bool,
+        mode: RefreshMode,
     ) -> Result<(), BrowserClientError> {
+        let manual = mode == RefreshMode::Manual;
+        let fresh = mode >= RefreshMode::Event;
         let mut result = Ok(());
         if manual || self.usb_stale.get_untracked() {
             self.usb_stale.set(false);
             if self.usb_state.get_untracked() == SectionState::Failed {
                 self.usb_state.set(SectionState::Loading);
             }
-            result = self.load_usb_devices(connection, manual).await;
+            result = self.load_usb_devices(connection, fresh).await;
             if self.client.connection_id() == connection && result.is_err() {
                 self.usb_stale.set(true);
-            }
-            if self.client.connection_id() == connection
-                && result.is_err()
-                && self.usb_state.get_untracked() != SectionState::Loaded
-            {
-                self.usb_state.set(SectionState::Failed);
+                if self.usb_state.get_untracked() != SectionState::Loaded {
+                    self.usb_state.set(SectionState::Failed);
+                }
             }
         }
         if self.client.connection_id() == connection
@@ -287,15 +296,12 @@ impl AppState {
             if self.mirror_state.get_untracked() == SectionState::Failed {
                 self.mirror_state.set(SectionState::Loading);
             }
-            let mirror = self.load_mirror_candidates(connection, manual).await;
+            let mirror = self.load_mirror_candidates(connection, fresh).await;
             if self.client.connection_id() == connection && mirror.is_err() {
                 self.mirror_stale.set(true);
-            }
-            if self.client.connection_id() == connection
-                && mirror.is_err()
-                && self.mirror_state.get_untracked() != SectionState::Loaded
-            {
-                self.mirror_state.set(SectionState::Failed);
+                if self.mirror_state.get_untracked() != SectionState::Loaded {
+                    self.mirror_state.set(SectionState::Failed);
+                }
             }
             result = result.and(mirror);
         }
@@ -334,21 +340,23 @@ impl AppState {
                 let ManagementResponsePayload::UsbDevice(device) = payload else {
                     return Err(missing_payload("USB device"));
                 };
+                offset = usb_name_page_end(metadata, device, index, offset).map_err(|error| {
+                    missing_payload(match error {
+                        UsbNamePageError::InconsistentPage => "consistent USB device page",
+                        UsbNamePageError::InvalidChunk => "USB name chunk",
+                    })
+                })?;
                 metadata.get_or_insert(device);
                 name.extend_from_slice(device.name_chunk());
-                offset = offset.saturating_add(device.name_chunk_len);
-                if offset >= device.name_len || device.name_chunk_len == 0 {
+                if offset == device.name_len {
                     break;
                 }
             }
             if let Some(device) = metadata {
                 devices.push(UsbDeviceView {
                     index,
-                    device_id: device.device_id,
-                    vendor_id: device.vendor_id,
-                    product_id: device.product_id,
                     flags: device.flags,
-                    input_profile_id: device.input_profile_id,
+                    identity: device.into(),
                     name: String::from_utf8_lossy(&name).into_owned(),
                 });
             }
@@ -360,9 +368,9 @@ impl AppState {
             for previous in self.usb_devices.get_untracked() {
                 if !devices
                     .iter()
-                    .any(|device| same_input_profile(&previous, device))
+                    .any(|device| previous.identity == device.identity)
                 {
-                    self.clear_target(SettingTarget::Input(previous.input_profile_id));
+                    self.clear_target(SettingTarget::Input(previous.identity.profile));
                 }
             }
             self.usb_devices.set(devices);
@@ -394,9 +402,10 @@ impl AppState {
                 continue;
             }
             ensure_ok(response)?;
-            if let ManagementResponsePayload::MirrorCandidate(candidate) = response.payload {
-                candidates.push(candidate);
-            }
+            let ManagementResponsePayload::MirrorCandidate(candidate) = response.payload else {
+                return Err(missing_payload("mirror candidate"));
+            };
+            candidates.push(candidate);
         }
         if self
             .mirror_candidates
@@ -412,9 +421,10 @@ impl AppState {
         let payload = self
             .read(connection, ManagementCommand::GetDiagnostics, true)
             .await?;
-        if let ManagementResponsePayload::Diagnostics(value) = payload {
-            self.diagnostics.set(Some(value));
-        }
+        let ManagementResponsePayload::Diagnostics(value) = payload else {
+            return Err(missing_payload("diagnostics"));
+        };
+        self.diagnostics.set(Some(value));
         let mut events = Vec::new();
         for index in 0..16 {
             if self.page.get_untracked() != Page::Support {
@@ -428,33 +438,37 @@ impl AppState {
                 break;
             }
             ensure_ok(response)?;
-            if let ManagementResponsePayload::History(event) = response.payload {
-                events.push(event);
-            } else {
-                break;
-            }
+            let ManagementResponsePayload::History(event) = response.payload else {
+                return Err(missing_payload("history event"));
+            };
+            events.push(event);
         }
         self.history.set(events);
         self.support_state.set(SectionState::Loaded);
         Ok(())
     }
 
-    pub(super) async fn load_schema(
-        &self,
-        connection: u64,
-    ) -> Result<ManagementSchema, BrowserClientError> {
-        if let Some(schema) = self.schema.get_untracked() {
-            return Ok(schema);
+    async fn load_schema(&self, connection: u64, fresh: bool) -> Result<(), BrowserClientError> {
+        if !fresh && self.cache.with_untracked(|cache| cache.schema().is_some()) {
+            return Ok(());
         }
-        let payload = self
-            .read(connection, ManagementCommand::GetSchema, false)
+        let response = self
+            .client
+            .request(connection, ManagementCommand::GetSchema, fresh)
             .await?;
-        let ManagementResponsePayload::Schema(schema) = payload else {
+        ensure_ok(response)?;
+        let ManagementResponsePayload::Schema(schema) = response.payload else {
             return Err(missing_payload("schema"));
         };
+        if self
+            .cache
+            .try_update(|cache| cache.store_schema(schema, response.request_id))
+            == Some(true)
+        {
+            self.invalidate_setting_jobs();
+        }
         self.schema_failed.set(false);
-        self.schema.set(Some(schema));
-        Ok(schema)
+        Ok(())
     }
 
     pub(super) async fn read(
@@ -471,12 +485,4 @@ impl AppState {
 
 pub(super) fn missing_payload(name: &str) -> BrowserClientError {
     BrowserClientError::Protocol(format!("{name} payload missing"))
-}
-
-fn same_input_profile(a: &UsbDeviceView, b: &UsbDeviceView) -> bool {
-    // Firmware can recycle the ID of an unplugged profile.
-    a.input_profile_id == b.input_profile_id
-        && a.device_id == b.device_id
-        && a.vendor_id == b.vendor_id
-        && a.product_id == b.product_id
 }

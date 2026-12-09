@@ -54,7 +54,7 @@ fn input_rows(state: AppState, locale: Locale) -> impl IntoView {
         {move || (empty_state.usb_state.get() == SectionState::Loaded && empty_state.usb_devices.with(Vec::is_empty))
             .then(|| view! { <div class="empty-row">{text(locale, "接続中のUSB入力機器はありません", "No connected USB input devices")}</div> })}
         <For each=move || list_state.usb_devices.get()
-            key=|device| (device.index, device.device_id, device.vendor_id, device.product_id, device.flags, device.input_profile_id.get(), device.name.clone())
+            key=|device| (device.index, device.identity, device.flags, device.name.clone())
             children=move |device| {
                 let name = if device.name.is_empty() { format!("USB {}", device.index + 1) } else { device.name };
                 let mut kinds = Vec::new();
@@ -65,10 +65,10 @@ fn input_rows(state: AppState, locale: Locale) -> impl IntoView {
                     <div class="input-device-card">
                         <div class="row">
                             <span class="row-icon active"><InputIcon/></span>
-                            <div class="row-copy"><strong>{name}</strong><small>{format!("{} · {:04x}:{:04x} · ID {}", kinds.join(" / "), device.vendor_id, device.product_id, device.device_id)}</small></div>
+                            <div class="row-copy"><strong>{name}</strong><small>{format!("{} · {:04x}:{:04x} · ID {}", kinds.join(" / "), device.identity.vendor_id, device.identity.product_id, device.identity.device_id)}</small></div>
                             <span class="state connected">{text(locale, "接続中", "Connected")}</span>
                         </div>
-                        <SettingsDisclosure state=children_state.clone() target=SettingTarget::Input(device.input_profile_id) flags=device.flags label=text(locale, "機器の設定", "Device settings").to_string() locale/>
+                        <SettingsDisclosure state=children_state.clone() target=SettingTarget::Input(device.identity.profile) flags=device.flags label=text(locale, "機器の設定", "Device settings").to_string() locale/>
                     </div>
                 }
             }

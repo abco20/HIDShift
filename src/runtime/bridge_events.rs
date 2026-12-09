@@ -1,16 +1,15 @@
+use super::mirror::presentation_activation;
 use super::{
-    BleTaskCommand, BridgeRuntime, DeviceTaskCommand, PAIRING_MODE_TIMEOUT_MS, PairingModeState,
-    RuntimeCommand, RuntimeError, push_command,
+    BleTaskCommand, BridgeRuntime, DeviceTaskCommand, RuntimeCommand, RuntimeError, push_command,
 };
 use crate::ble::{BleHostAdapterEvent, bridge_events_from_ble_host_event};
 use crate::bridge::{BridgeAction, BridgeEvent};
 use crate::ids::HostId;
-use crate::interchip::ActivateProfile;
 use crate::output_target::OutputTarget;
 use crate::storage::StoragePersistPriority;
 
 impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_INTERFACES> {
-    pub fn handle_ble_host_event<
+    pub(super) fn handle_ble_host_event<
         const COMMANDS: usize,
         const ACTIONS: usize,
         const EVENTS: usize,
@@ -20,27 +19,17 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         event: BleHostAdapterEvent<'_>,
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
-        commands.clear();
         let mut events = heapless::Vec::<BridgeEvent, EVENTS>::new();
         bridge_events_from_ble_host_event(host_id, event, &mut events)?;
 
         for event in events {
-            self.handle_bridge_event_append::<COMMANDS, ACTIONS>(event, commands)?;
+            self.apply_bridge_event::<COMMANDS, ACTIONS>(event, commands)?;
         }
 
         Ok(())
     }
 
-    pub(super) fn handle_bridge_event<const COMMANDS: usize, const ACTIONS: usize>(
-        &mut self,
-        event: BridgeEvent,
-        commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
-    ) -> Result<(), RuntimeError> {
-        commands.clear();
-        self.handle_bridge_event_append::<COMMANDS, ACTIONS>(event, commands)
-    }
-
-    pub(super) fn handle_bridge_event_append<const COMMANDS: usize, const ACTIONS: usize>(
+    pub(super) fn apply_bridge_event<const COMMANDS: usize, const ACTIONS: usize>(
         &mut self,
         event: BridgeEvent,
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
@@ -53,7 +42,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             return Err(RuntimeError::CommandCapacity);
         }
         self.observe_bridge_event(&event);
-        self.bridge.handle_event_in_place(event, &mut actions)?;
+        self.bridge.handle_control_event(event, &mut actions)?;
 
         for action in actions {
             self.dispatch_bridge_action(action, persist_priority, commands)?;
@@ -84,33 +73,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 }
                 self.record_history(2, host_id.0, 0, 0, 0);
             }
-            BridgeEvent::EnterPairingMode { host_id } => self.record_history(6, host_id.0, 0, 0, 0),
-            _ => {}
-        }
-        match event {
-            BridgeEvent::EnterPairingMode { host_id }
-                if self.pairing_mode.map(|state| state.host_id) != Some(*host_id) =>
-            {
-                self.pairing_mode = Some(PairingModeState {
-                    host_id: *host_id,
-                    deadline_ms: self
-                        .pairing_mode
-                        .map(|state| state.deadline_ms)
-                        .unwrap_or(PAIRING_MODE_TIMEOUT_MS),
-                });
-            }
-            BridgeEvent::EnterPairingMode { .. } => {}
-            BridgeEvent::PairingModeExpired { host_id } | BridgeEvent::ClearHost { host_id }
-                if self.pairing_mode.map(|state| state.host_id) == Some(*host_id) =>
-            {
-                self.pairing_mode = None;
-            }
-            BridgeEvent::HostSecurityChanged {
-                host_id,
-                bonded: true,
-                ..
-            } if self.pairing_mode.map(|state| state.host_id) == Some(*host_id) => {
-                self.pairing_mode = None;
+            BridgeEvent::EnterPairingMode { session } => {
+                self.record_history(6, session.host_id.0, 0, 0, 0)
             }
             _ => {}
         }
@@ -173,13 +137,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 self.bridge.hold_wired_presentation_transition();
                 push_command(
                     commands,
-                    RuntimeCommand::DeviceCommand(match mirror {
-                        Some(profile_hash) => DeviceTaskCommand::ActivateMirror(ActivateProfile {
-                            operation_id,
-                            profile_hash,
-                        }),
-                        None => DeviceTaskCommand::ActivateFallback { operation_id },
-                    }),
+                    RuntimeCommand::DeviceCommand(presentation_activation(operation_id, mirror)),
                 )
             }
             BridgeAction::EnsureFallback { operation_id } => {
@@ -196,14 +154,9 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             BridgeAction::UsbSetKeyboardLeds {
                 interface_id,
                 device_id,
+                led_output,
                 leds,
             } => {
-                let keyboard = self
-                    .usb_hid_interface(interface_id)
-                    .ok_or(RuntimeError::UsbHidInterfaceNotRegistered { interface_id })?;
-                let led_output = keyboard
-                    .led_output
-                    .ok_or(RuntimeError::UsbHidInterfaceNotRegistered { interface_id })?;
                 let bytes = led_output.build(leds)?;
                 push_command(
                     commands,
@@ -219,9 +172,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 persist_priority.unwrap_or(StoragePersistPriority::Normal),
             ),
             BridgeAction::StatusChanged(status) => {
-                if status.pairable_host.is_none() {
-                    self.pairing_mode = None;
-                }
                 let snapshot = self.next_status_snapshot(status);
                 push_command(commands, RuntimeCommand::StatusChanged(snapshot))
             }

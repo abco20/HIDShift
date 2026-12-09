@@ -1,12 +1,13 @@
 use super::{
-    Bridge, BridgeAction, BridgeError, BridgeEvent, BridgeStatus, NotifyReason, push_action,
+    Bridge, BridgeAction, BridgeError, BridgeEvent, BridgeStatus, NotifyReason, PairingSession,
+    push_action,
 };
 use crate::ids::HostId;
 use crate::input::KeyboardLedState;
 use crate::output_target::OutputTarget;
 
-impl<const HOSTS: usize> Bridge<HOSTS> {
-    pub(super) fn handle_control_event<const ACTIONS: usize>(
+impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
+    pub(crate) fn handle_control_event<const ACTIONS: usize>(
         &mut self,
         event: BridgeEvent,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
@@ -41,8 +42,8 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
                 if persist {
                     push_action(out, BridgeAction::PersistProfiles)?;
                 }
-                if bonded && self.state.pairable_host == Some(host_id) {
-                    self.state.pairable_host = None;
+                if bonded && self.state.pairable_host() == Some(host_id) {
+                    self.state.pairing = None;
                     push_action(out, BridgeAction::RejectPairing { host_id })?;
                 }
                 self.refresh_selected_target_availability();
@@ -63,10 +64,10 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id,
                 device_id,
-                keyboard_led_sink,
+                led_output,
             } => {
                 self.state
-                    .upsert_usb_hid_interface(interface_id, device_id, keyboard_led_sink)?;
+                    .upsert_usb_hid_interface(interface_id, device_id, led_output)?;
                 self.apply_active_host_leds(out)
             }
             BridgeEvent::HostKeyboardLedChanged { host_id, leds } => {
@@ -91,7 +92,7 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
                 }
                 self.push_status(out)
             }
-            BridgeEvent::EnterPairingMode { host_id } => self.enter_pairing_mode(host_id, out),
+            BridgeEvent::EnterPairingMode { session } => self.enter_pairing_mode(session, out),
             BridgeEvent::PairingModeExpired { host_id } => self.expire_pairing_mode(host_id, out),
             BridgeEvent::ClearHost { host_id } => self.clear_host(host_id, out),
             BridgeEvent::SelectOutputTarget { target } => self.select_output_target(target, out),
@@ -109,15 +110,25 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
 
     fn enter_pairing_mode<const ACTIONS: usize>(
         &mut self,
-        host_id: HostId,
+        session: PairingSession,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
-        if let Some(previous) = self.state.pairable_host.replace(host_id)
-            && previous != host_id
+        if let Some(previous) = self.state.pairing.replace(session)
+            && previous.host_id != session.host_id
         {
-            push_action(out, BridgeAction::RejectPairing { host_id: previous })?;
+            push_action(
+                out,
+                BridgeAction::RejectPairing {
+                    host_id: previous.host_id,
+                },
+            )?;
         }
-        push_action(out, BridgeAction::AllowPairing { host_id })?;
+        push_action(
+            out,
+            BridgeAction::AllowPairing {
+                host_id: session.host_id,
+            },
+        )?;
         self.push_status(out)
     }
 
@@ -126,8 +137,8 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         host_id: HostId,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
-        if self.state.pairable_host == Some(host_id) {
-            self.state.pairable_host = None;
+        if self.state.pairable_host() == Some(host_id) {
+            self.state.pairing = None;
             push_action(out, BridgeAction::RejectPairing { host_id })?;
             self.push_status(out)?;
         }
@@ -142,10 +153,14 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         let was_active = self.state.hosts.active_target() == Some(host_id);
         let bond = self.state.hosts.host(host_id).and_then(|host| host.bond);
         if was_active {
-            self.push_release_reports(host_id, NotifyReason::SafetyRelease, out)?;
+            self.push_neutral_reports(
+                OutputTarget::Ble(host_id),
+                NotifyReason::SafetyRelease,
+                out,
+            )?;
         }
-        if self.state.pairable_host == Some(host_id) {
-            self.state.pairable_host = None;
+        if self.state.pairable_host() == Some(host_id) {
+            self.state.pairing = None;
             push_action(out, BridgeAction::RejectPairing { host_id })?;
         }
         let removed = self.state.hosts.clear_host(host_id);
@@ -173,7 +188,7 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
     pub(super) fn status(&self) -> BridgeStatus {
         BridgeStatus {
             active_target: self.state.hosts.active_target(),
-            pairable_host: self.state.pairable_host,
+            pairable_host: self.state.pairable_host(),
         }
     }
 }

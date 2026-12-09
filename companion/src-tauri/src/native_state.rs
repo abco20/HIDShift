@@ -4,6 +4,7 @@ use hidshift::{
     HostId, HostPlatform, ManagementOutputTarget, ManagementOutputTargetStatus, ManagementStatus,
     ManagementUsbPresentationKind, OutputTarget, OutputTargetAvailability,
 };
+use hidshift_client::host_index;
 use hidshift_manager_ui::{
     DestinationRoute, LocalComputer, LocalComputerIdentity, LocalComputerMetadata,
 };
@@ -47,6 +48,7 @@ impl From<&LocalComputer> for LocalComputerSnapshot {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CompanionSnapshot {
     pub revision: u64,
+    pub management_revision: u64,
     pub connection_revision: u64,
     pub status: Option<[u8; hidshift::MANAGEMENT_RESPONSE_LEN]>,
     pub output_status: Option<[u8; hidshift::MANAGEMENT_RESPONSE_LEN]>,
@@ -80,10 +82,12 @@ impl ComputerMetadataRegistration {
         let mut pending_index = 0;
         for target in computer.destination_targets().into_iter().flatten() {
             let registration = (target, computer.metadata.platform);
-            if !self.platform_targets.contains(&Some(registration)) {
-                if let Some(slot) = self.platform_targets.iter_mut().find(|slot| slot.is_none()) {
-                    *slot = Some(registration);
-                }
+            let slot = match target {
+                OutputTarget::Wired => &mut self.platform_targets[0],
+                OutputTarget::Ble(_) => &mut self.platform_targets[1],
+            };
+            if *slot != Some(registration) {
+                *slot = Some(registration);
                 pending[pending_index] = Some(target);
                 pending_index += 1;
             }
@@ -140,10 +144,8 @@ pub fn retain_registered_local_host(
     local_host: Option<HostId>,
 ) -> Option<HostId> {
     local_host.filter(|host| {
-        host.0
-            .checked_sub(1)
-            .map(usize::from)
-            .filter(|index| *index < status.host_count.min(4) as usize)
+        host_index(*host)
+            .filter(|&index| index < usize::from(status.host_count))
             .is_some_and(|index| status.hosts[index].known)
     })
 }
@@ -200,7 +202,9 @@ impl LocalRoutePolicy {
                 })
             }
             ManagementOutputTarget::Ble(_) => {
-                self.select_other();
+                if local.ble_host.is_some() {
+                    self.select_other();
+                }
                 None
             }
         }
@@ -409,6 +413,31 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_with_unknown_ble_identity_preserves_local_route_preference() {
+        let mut policy = LocalRoutePolicy::default();
+        policy.select_this_computer();
+        let host = HostId(1);
+        let output = output_status(
+            ManagementOutputTarget::Ble(host),
+            OutputTargetAvailability::Ready,
+            true,
+        );
+        let mut local = LocalComputerIdentity {
+            ble_host: None,
+            wired: true,
+        };
+        assert_eq!(policy.reconcile(output, local), None);
+        local.ble_host = Some(host);
+        assert_eq!(
+            policy.reconcile(output, local),
+            Some(AutomaticRouteSwitch {
+                route: DestinationRoute::Wired,
+                notify_fallback: false,
+            })
+        );
+    }
+
+    #[test]
     fn selecting_another_computer_stops_automatic_routing() {
         let mut policy = LocalRoutePolicy::default();
         policy.select_this_computer();
@@ -534,6 +563,36 @@ mod tests {
                 Some(OutputTarget::Wired),
                 Some(OutputTarget::Ble(HostId(2)))
             ]
+        );
+    }
+
+    #[test]
+    fn metadata_registration_tracks_a_replacement_ble_slot() {
+        let mut registration = ComputerMetadataRegistration::default();
+        let mut computer = LocalComputer {
+            metadata: LocalComputerMetadata {
+                name: "workstation".into(),
+                platform: HostPlatform::Linux,
+            },
+            identity: LocalComputerIdentity {
+                ble_host: Some(HostId(1)),
+                wired: true,
+            },
+        };
+        assert_eq!(
+            registration
+                .pending_platform_targets(&computer)
+                .into_iter()
+                .flatten()
+                .count(),
+            2
+        );
+        computer.identity.ble_host = Some(HostId(2));
+        let pending = registration.pending_platform_targets(&computer);
+        assert_eq!(pending, [Some(OutputTarget::Ble(HostId(2))), None]);
+        assert_eq!(
+            registration.pending_platform_targets(&computer),
+            [None, None]
         );
     }
 

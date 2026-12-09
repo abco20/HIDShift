@@ -31,6 +31,24 @@ jobs:
   firmware:
     needs: [validate, licenses]
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: firmware
+            workspace: firmware
+            manifest: firmware/Cargo.toml
+            bin: firmware
+            image: hidshift
+            build_std: core,alloc
+            license: FIRMWARE
+          - artifact: device-firmware
+            workspace: device-firmware
+            manifest: device-firmware/Cargo.toml
+            bin: hidshift-device
+            image: hidshift-device
+            build_std: core
+            license: DEVICE_FIRMWARE
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,15 +61,16 @@ jobs:
           ldproxy: false
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-esp32s3
+          key: release-esp32s3-${{ matrix.artifact }}
+          workspaces: ${{ matrix.workspace }}
       - uses: actions/download-artifact@v4
         with:
           name: licenses
           path: licenses
       - name: Build production firmware
         run: >-
-          cargo +esp build --locked -Zbuild-std=core,alloc --release
-          --manifest-path firmware/Cargo.toml --bin firmware
+          cargo +esp build --locked -Zbuild-std=${{ matrix.build_std }} --release
+          --manifest-path ${{ matrix.manifest }} --bin ${{ matrix.bin }}
           --target xtensa-esp32s3-none-elf
       - name: Install espflash
         uses: taiki-e/install-action@v2
@@ -62,19 +81,21 @@ jobs:
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
-          package="hidshift-firmware-${version}-esp32s3"
+          package="hidshift-${{ matrix.artifact }}-${version}-esp32s3"
+          image="${{ matrix.image }}"
           mkdir -p "dist/${package}"
-          cp target/xtensa-esp32s3-none-elf/release/firmware "dist/${package}/hidshift.elf"
+          cp "${{ matrix.workspace }}/target/xtensa-esp32s3-none-elf/release/${{ matrix.bin }}" "dist/${package}/${image}.elf"
           cp partitions/bridge.csv README.md LICENSE THIRD_PARTY_NOTICES.md "dist/${package}/"
-          cp licenses/THIRD_PARTY_LICENSES_FIRMWARE.html "dist/${package}/THIRD_PARTY_LICENSES.html"
+          cp "licenses/THIRD_PARTY_LICENSES_${{ matrix.license }}.html" "dist/${package}/THIRD_PARTY_LICENSES.html"
           espflash save-image --chip esp32s3 --merge --skip-padding \
-            --flash-size 4mb --partition-table partitions/bridge.csv \
+            --flash-mode dio --flash-freq 80mhz --flash-size 4mb \
+            --partition-table partitions/bridge.csv \
             --target-app-partition ota_0 \
-            "dist/${package}/hidshift.elf" "dist/${package}/hidshift-factory.bin"
+            "dist/${package}/${image}.elf" "dist/${package}/${image}-factory.bin"
           tar -C dist -czf "dist/${package}.tar.gz" "${package}"
       - uses: actions/upload-artifact@v4
         with:
-          name: firmware
+          name: ${{ matrix.artifact }}
           path: dist/*.tar.gz
           if-no-files-found: error
 
@@ -92,6 +113,7 @@ jobs:
         run: |
           mkdir -p dist
           cargo about generate --locked --manifest-path firmware/Cargo.toml --target xtensa-esp32s3-none-elf about.hbs -o dist/THIRD_PARTY_LICENSES_FIRMWARE.html
+          cargo about generate --locked --manifest-path device-firmware/Cargo.toml --target xtensa-esp32s3-none-elf about.hbs -o dist/THIRD_PARTY_LICENSES_DEVICE_FIRMWARE.html
           cargo about generate --locked --manifest-path tools/hidshiftctl/Cargo.toml about.hbs -o dist/THIRD_PARTY_LICENSES_HIDSHIFTCTL.html
       - uses: actions/upload-artifact@v4
         with:
@@ -128,7 +150,6 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: tools/hidshiftctl
           key: release-${{ matrix.target }}
       - uses: actions/download-artifact@v4
         with:
@@ -138,11 +159,11 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --yes libdbus-1-dev pkg-config
       - name: Build hidshiftctl
-        run: cargo build --locked --release --manifest-path tools/hidshiftctl/Cargo.toml --target ${{ matrix.target }}
+        run: cargo build --locked --release -p hidshiftctl --target ${{ matrix.target }}
       - name: Verify hidshiftctl version
         shell: bash
         run: |
-          executable="tools/hidshiftctl/target/${{ matrix.target }}/release/hidshiftctl"
+          executable="target/${{ matrix.target }}/release/hidshiftctl"
           if [[ "${{ runner.os }}" == "Windows" ]]; then executable="${executable}.exe"; fi
           version="${RELEASE_TAG#v}"
           "${executable}" --version | grep -F "${version%%-*}"
@@ -153,7 +174,7 @@ jobs:
           version="${RELEASE_TAG#v}"
           package="hidshiftctl-${version}-${{ matrix.target }}"
           mkdir -p "dist/${package}"
-          executable="tools/hidshiftctl/target/${{ matrix.target }}/release/hidshiftctl"
+          executable="target/${{ matrix.target }}/release/hidshiftctl"
           if [[ "${{ runner.os }}" == "Windows" ]]; then executable="${executable}.exe"; fi
           cp "${executable}" README.md LICENSE THIRD_PARTY_NOTICES.md "dist/${package}/"
           cp licenses/THIRD_PARTY_LICENSES_HIDSHIFTCTL.html "dist/${package}/THIRD_PARTY_LICENSES.html"

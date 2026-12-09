@@ -1,12 +1,12 @@
 use super::DeviceTaskCommand;
 use super::message::RealtimeInput;
 use super::{
-    BridgeRuntime, DEFAULT_RUNTIME_CAPACITIES, DefaultRuntimeCommandQueues,
-    RUNTIME_BLE_COMMAND_QUEUE_CAPACITY, RUNTIME_BLE_EVENT_CAPACITY, RUNTIME_BRIDGE_ACTION_CAPACITY,
-    RUNTIME_COMMAND_CAPACITY, RUNTIME_HOSTS_MAX, RUNTIME_STATUS_COMMAND_QUEUE_CAPACITY,
-    RUNTIME_STORAGE_COMMAND_QUEUE_CAPACITY, RUNTIME_USB_COMMAND_QUEUE_CAPACITY,
-    RUNTIME_USB_INTERFACES_MAX, RuntimeCapacities, RuntimeCommand, RuntimeCommandQueues,
-    RuntimeDispatchError, RuntimeError, RuntimeInput, message::RuntimeInputMessage,
+    BridgeRuntime, RUNTIME_BLE_COMMAND_QUEUE_CAPACITY, RUNTIME_BLE_EVENT_CAPACITY,
+    RUNTIME_BRIDGE_ACTION_CAPACITY, RUNTIME_COMMAND_CAPACITY, RUNTIME_HOSTS_MAX,
+    RUNTIME_STATUS_COMMAND_QUEUE_CAPACITY, RUNTIME_STORAGE_COMMAND_QUEUE_CAPACITY,
+    RUNTIME_USB_COMMAND_QUEUE_CAPACITY, RUNTIME_USB_INTERFACES_MAX, RuntimeCommand,
+    RuntimeCommandQueues, RuntimeDispatchError, RuntimeError, RuntimeInput,
+    message::RuntimeInputMessage,
 };
 use crate::bridge::ControlDemand;
 use crate::dataplane::{ActiveRoute, DataPlaneOutput, PreparedInput};
@@ -38,7 +38,7 @@ pub(super) struct PreparedRealtime {
 #[derive(Debug, Eq, PartialEq)]
 pub struct RuntimeOwner<
     const HOSTS: usize,
-    const USB_KEYBOARDS: usize,
+    const USB_INTERFACES: usize,
     const COMMANDS: usize,
     const ACTIONS: usize,
     const EVENTS: usize,
@@ -47,14 +47,14 @@ pub struct RuntimeOwner<
     const STORAGE: usize,
     const STATUS: usize,
 > {
-    runtime: BridgeRuntime<HOSTS, USB_KEYBOARDS>,
-    commands: heapless::Vec<RuntimeCommand, COMMANDS>,
+    runtime: BridgeRuntime<HOSTS, USB_INTERFACES>,
+    control_commands: heapless::Vec<RuntimeCommand, COMMANDS>,
     queues: RuntimeCommandQueues<BLE, USB, STORAGE, STATUS>,
 }
 
 impl<
     const HOSTS: usize,
-    const USB_KEYBOARDS: usize,
+    const USB_INTERFACES: usize,
     const COMMANDS: usize,
     const ACTIONS: usize,
     const EVENTS: usize,
@@ -62,30 +62,22 @@ impl<
     const USB: usize,
     const STORAGE: usize,
     const STATUS: usize,
-> RuntimeOwner<HOSTS, USB_KEYBOARDS, COMMANDS, ACTIONS, EVENTS, BLE, USB, STORAGE, STATUS>
+> RuntimeOwner<HOSTS, USB_INTERFACES, COMMANDS, ACTIONS, EVENTS, BLE, USB, STORAGE, STATUS>
 {
     pub const fn new(storage_generation: u32) -> Self {
-        Self {
-            runtime: BridgeRuntime::new(storage_generation),
-            commands: heapless::Vec::new(),
-            queues: RuntimeCommandQueues::new(),
-        }
+        Self::from_runtime(BridgeRuntime::new(storage_generation))
     }
 
-    pub const fn from_runtime(runtime: BridgeRuntime<HOSTS, USB_KEYBOARDS>) -> Self {
+    pub const fn from_runtime(runtime: BridgeRuntime<HOSTS, USB_INTERFACES>) -> Self {
         Self {
             runtime,
-            commands: heapless::Vec::new(),
+            control_commands: heapless::Vec::new(),
             queues: RuntimeCommandQueues::new(),
         }
     }
 
-    pub const fn runtime(&self) -> &BridgeRuntime<HOSTS, USB_KEYBOARDS> {
+    pub const fn runtime(&self) -> &BridgeRuntime<HOSTS, USB_INTERFACES> {
         &self.runtime
-    }
-
-    pub const fn commands(&self) -> &heapless::Vec<RuntimeCommand, COMMANDS> {
-        &self.commands
     }
 
     pub const fn queues(&self) -> &RuntimeCommandQueues<BLE, USB, STORAGE, STATUS> {
@@ -119,8 +111,12 @@ impl<
         input: RuntimeInput<'_>,
     ) -> Result<&RuntimeCommandQueues<BLE, USB, STORAGE, STATUS>, RuntimeOwnerError> {
         self.runtime
-            .handle_validated_input::<COMMANDS, ACTIONS, EVENTS>(input, &mut self.commands)?;
-        self.queues.dispatch_from(self.commands.as_slice())?;
+            .handle_validated_input::<COMMANDS, ACTIONS, EVENTS>(
+                input,
+                &mut self.control_commands,
+            )?;
+        self.queues
+            .dispatch_from(self.control_commands.as_slice())?;
         Ok(&self.queues)
     }
 
@@ -140,12 +136,7 @@ impl<
         &mut self,
         message: &RuntimeInputMessage,
     ) -> Result<&RuntimeCommandQueues<BLE, USB, STORAGE, STATUS>, RuntimeOwnerError> {
-        if let Some(input) = message.realtime() {
-            self.process_realtime(input)?;
-            Ok(&self.queues)
-        } else {
-            self.process_input(message.as_runtime_input())
-        }
+        self.process_input(message.as_runtime_input())
     }
 
     #[inline(never)]
@@ -182,7 +173,6 @@ impl<
         prepared: PreparedRealtime,
     ) -> Result<(), RuntimeOwnerError> {
         let output = self.runtime.commit_data_plane(prepared.input);
-        self.commands.clear();
         self.queues.clear();
         match output {
             DataPlaneOutput::Standard { route, reports, .. } => {
@@ -223,20 +213,15 @@ impl<
     #[cold]
     #[inline(never)]
     fn dispatch_shortcut(&mut self, target: crate::OutputTarget) -> Result<(), RuntimeOwnerError> {
+        self.control_commands.clear();
         self.runtime
-            .handle_shortcut_target_switch::<COMMANDS, ACTIONS>(target, &mut self.commands)?;
-        for command in &self.commands {
+            .handle_shortcut_target_switch::<COMMANDS, ACTIONS>(
+                target,
+                &mut self.control_commands,
+            )?;
+        for command in &self.control_commands {
             self.queues.dispatch_one(command)?;
         }
-        Ok(())
-    }
-
-    pub fn mark_host_disconnected_for_quiesce(&mut self, host_id: crate::ids::HostId) {
-        self.runtime.mark_host_disconnected_for_quiesce(host_id);
-    }
-
-    pub fn prepare_for_quiesce(&mut self) -> Result<(), RuntimeOwnerError> {
-        self.runtime.prepare_for_quiesce()?;
         Ok(())
     }
 
@@ -244,24 +229,15 @@ impl<
         self.runtime.observe_transport_metrics(metrics);
     }
 
-    pub fn into_inner(self) -> BridgeRuntime<HOSTS, USB_KEYBOARDS> {
+    #[cfg(test)]
+    fn into_inner(self) -> BridgeRuntime<HOSTS, USB_INTERFACES> {
         self.runtime
-    }
-}
-
-impl DefaultRuntimeOwner {
-    pub fn default_capacities(&self) -> RuntimeCapacities {
-        DEFAULT_RUNTIME_CAPACITIES
-    }
-
-    pub fn default_queues(&self) -> &DefaultRuntimeCommandQueues {
-        &self.queues
     }
 }
 
 impl<
     const HOSTS: usize,
-    const USB_KEYBOARDS: usize,
+    const USB_INTERFACES: usize,
     const COMMANDS: usize,
     const ACTIONS: usize,
     const EVENTS: usize,
@@ -270,7 +246,7 @@ impl<
     const STORAGE: usize,
     const STATUS: usize,
 > Default
-    for RuntimeOwner<HOSTS, USB_KEYBOARDS, COMMANDS, ACTIONS, EVENTS, BLE, USB, STORAGE, STATUS>
+    for RuntimeOwner<HOSTS, USB_INTERFACES, COMMANDS, ACTIONS, EVENTS, BLE, USB, STORAGE, STATUS>
 {
     fn default() -> Self {
         Self::new(0)
@@ -300,7 +276,7 @@ mod tests {
     #[test]
     fn task_messages_and_owner_have_bounded_inline_storage() {
         use super::*;
-        use crate::runtime::StorageTaskCommand;
+        use crate::runtime::{DefaultRuntimeCommandQueues, StorageTaskCommand};
 
         let sizes = [
             (
@@ -345,11 +321,13 @@ mod tests {
         let mut owner = ready_owner();
 
         let queues = owner
-            .process_input(RuntimeInput::UsbHidInterfaceConnected {
-                interface_id: InterfaceId(1),
-                device_id: DeviceId(7),
-                led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
-            })
+            .process_input(RuntimeInput::BridgeEvent(
+                BridgeEvent::UsbHidInterfaceConnected {
+                    interface_id: InterfaceId(1),
+                    device_id: DeviceId(7),
+                    led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
+                },
+            ))
             .unwrap();
 
         assert_eq!(queues.usb_host.len(), 1);
@@ -413,7 +391,6 @@ mod tests {
 
         assert_eq!(actual.runtime(), expected.runtime());
         assert_eq!(actual.queues(), expected.queues());
-        assert!(actual.commands().is_empty());
     }
 
     #[test]
@@ -575,11 +552,13 @@ mod tests {
             .unwrap();
         let before = usb_limited.clone();
         assert!(matches!(
-            usb_limited.process_input(RuntimeInput::UsbHidInterfaceConnected {
-                interface_id: InterfaceId(1),
-                device_id: DeviceId(7),
-                led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
-            }),
+            usb_limited.process_input(RuntimeInput::BridgeEvent(
+                BridgeEvent::UsbHidInterfaceConnected {
+                    interface_id: InterfaceId(1),
+                    device_id: DeviceId(7),
+                    led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
+                }
+            )),
             Err(RuntimeOwnerError::Dispatch(
                 RuntimeDispatchError::UsbQueueCapacity
             ))
@@ -628,43 +607,6 @@ mod tests {
             ))
         ));
         assert_eq!(ble_limited, before);
-    }
-
-    #[test]
-    fn quiesce_disconnect_only_clears_ble_session_state() {
-        let mut owner = TestOwner::new(0);
-
-        owner
-            .process_input(RuntimeInput::BridgeEvent(BridgeEvent::HostConnected {
-                host_id: HostId(1),
-            }))
-            .unwrap();
-        assert!(
-            owner
-                .runtime()
-                .bridge()
-                .state()
-                .hosts
-                .host(HostId(1))
-                .unwrap()
-                .connected
-        );
-        let commands = owner.commands().clone();
-        let queues = owner.queues().clone();
-
-        owner.mark_host_disconnected_for_quiesce(HostId(1));
-        assert!(
-            !owner
-                .runtime()
-                .bridge()
-                .state()
-                .hosts
-                .host(HostId(1))
-                .unwrap()
-                .connected
-        );
-        assert_eq!(owner.commands(), &commands);
-        assert_eq!(owner.queues(), &queues);
     }
 
     #[test]
@@ -775,11 +717,13 @@ mod tests {
     fn ready_owner_with_usb() -> TestOwner {
         let mut owner = ready_owner();
         owner
-            .process_input(RuntimeInput::UsbHidInterfaceConnected {
-                interface_id: InterfaceId(1),
-                device_id: DeviceId(7),
-                led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
-            })
+            .process_input(RuntimeInput::BridgeEvent(
+                BridgeEvent::UsbHidInterfaceConnected {
+                    interface_id: InterfaceId(1),
+                    device_id: DeviceId(7),
+                    led_output: Some(KeyboardLedOutputReport::boot_keyboard()),
+                },
+            ))
             .unwrap();
         owner
     }

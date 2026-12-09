@@ -174,6 +174,8 @@ where
         let result = telemetry::run_ble(&mut runner).await;
         if let Err(err) = result {
             log::error!("firmware: ble runner failed: {:?}", err);
+            // A persistent controller failure can return synchronously on every retry.
+            Timer::after_millis(50).await;
         }
     }
 }

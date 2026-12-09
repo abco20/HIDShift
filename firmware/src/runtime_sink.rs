@@ -6,10 +6,11 @@ use hidshift::DefaultRuntimeOwner;
 use hidshift::ble::notify_queue::BleInputNotification;
 use hidshift::reports::BleHidReport;
 use hidshift::runtime::{
-    BleCommandLane, BleTaskCommand, DeviceTaskCommand, ManagementTaskResponse,
-    RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY, RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY,
-    RUNTIME_STATUS_COMMAND_QUEUE_CAPACITY, RUNTIME_USB_COMMAND_QUEUE_CAPACITY,
-    RuntimeTransportMetrics, StatusSnapshot, UsbHostTaskCommand,
+    BleCommandLane, BleTaskCommand, DefaultRuntimeCommandQueues, DeviceTaskCommand,
+    ManagementTaskResponse, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY,
+    RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY, RUNTIME_STATUS_COMMAND_QUEUE_CAPACITY,
+    RUNTIME_USB_COMMAND_QUEUE_CAPACITY, RuntimeTransportMetrics, StatusSnapshot,
+    UsbHostTaskCommand,
 };
 use static_cell::{ConstStaticCell, StaticCell};
 
@@ -147,7 +148,7 @@ impl ChannelTaskSink {
 
     #[inline(never)]
     pub(crate) async fn dispatch(&mut self, owner: &DefaultRuntimeOwner, trace: InputTrace) {
-        let queues = owner.default_queues();
+        let queues = owner.queues();
         for command in queues.ble.iter().copied() {
             if let Err(error) = self.send_ble_with_policy(command).await {
                 log::debug!("firmware: BLE queue {:?}", error);
@@ -179,7 +180,7 @@ impl ChannelTaskSink {
             || !queues.status.is_empty()
             || !queues.effects.is_empty()
         {
-            self.dispatch_control(owner).await;
+            self.dispatch_control(owner, queues).await;
         }
     }
 
@@ -189,8 +190,11 @@ impl ChannelTaskSink {
     }
 
     #[inline(never)]
-    async fn dispatch_control(&mut self, owner: &DefaultRuntimeOwner) {
-        let queues = owner.default_queues();
+    async fn dispatch_control(
+        &mut self,
+        owner: &DefaultRuntimeOwner,
+        queues: &DefaultRuntimeCommandQueues,
+    ) {
         for command in queues.usb_host.iter().copied() {
             if let Err(error) = self.send_usb_with_policy(command).await {
                 log::debug!("firmware: USB queue {:?}", error);

@@ -1,5 +1,7 @@
 use crate::input::KeyboardLedState;
-use crate::usb_hid::report::USAGE_PAGE_LED;
+use crate::usb_hid::report::{
+    FIELD_FLAG_CONSTANT, FIELD_FLAG_VARIABLE, USAGE_PAGE_GENERIC_DESKTOP, USAGE_PAGE_LED,
+};
 
 pub const MAX_KEYBOARD_LED_OUTPUT_REPORT_LEN: usize = 8;
 
@@ -11,6 +13,8 @@ pub const LED_USAGE_SCROLL_LOCK: u16 = 0x03;
 pub enum KeyboardLedOutputError {
     ReportTooLong,
     MissingLedUsages,
+    InvalidDescriptor,
+    InvalidLayout,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,7 +39,7 @@ impl KeyboardLedOutputReport {
 
     pub fn from_report_descriptor(descriptor: &[u8]) -> Result<Self, KeyboardLedOutputError> {
         let mut parser = OutputReportParser::new();
-        parser.parse(descriptor);
+        parser.parse(descriptor)?;
         parser.keyboard_led_report()
     }
 
@@ -53,117 +57,90 @@ impl KeyboardLedOutputReport {
             bytes: [0; MAX_KEYBOARD_LED_OUTPUT_REPORT_LEN],
         };
 
-        let data_offset = if let Some(report_id) = self.report_id {
+        let data_offset = usize::from(self.report_id.is_some());
+        if self.byte_len <= data_offset || self.report_id == Some(0) {
+            return Err(KeyboardLedOutputError::InvalidLayout);
+        }
+        if let Some(report_id) = self.report_id {
             bytes.bytes[0] = report_id;
-            1
-        } else {
-            0
-        };
-
-        set_led_bit(
-            &mut bytes.bytes,
-            data_offset,
-            self.num_lock_bit,
-            leds.contains(KeyboardLedState::NUM_LOCK),
-        );
-        set_led_bit(
-            &mut bytes.bytes,
-            data_offset,
-            self.caps_lock_bit,
-            leds.contains(KeyboardLedState::CAPS_LOCK),
-        );
-        set_led_bit(
-            &mut bytes.bytes,
-            data_offset,
-            self.scroll_lock_bit,
-            leds.contains(KeyboardLedState::SCROLL_LOCK),
-        );
+        }
+        let payload = &mut bytes.bytes[data_offset..self.byte_len];
+        for (position, led) in [
+            (self.num_lock_bit, KeyboardLedState::NUM_LOCK),
+            (self.caps_lock_bit, KeyboardLedState::CAPS_LOCK),
+            (self.scroll_lock_bit, KeyboardLedState::SCROLL_LOCK),
+        ] {
+            if let Some(position) = position {
+                let byte = payload
+                    .get_mut(position.byte_index)
+                    .ok_or(KeyboardLedOutputError::InvalidLayout)?;
+                let mask = 1u8
+                    .checked_shl(u32::from(position.bit_index))
+                    .ok_or(KeyboardLedOutputError::InvalidLayout)?;
+                if leds.contains(led) {
+                    *byte |= mask;
+                }
+            }
+        }
 
         Ok(bytes)
     }
 }
 
-const MAX_OUTPUT_REPORTS: usize = 16;
-const MAX_LOCAL_USAGES: usize = 16;
-const MAX_GLOBAL_STACK_DEPTH: usize = 4;
+const MAX_OUTPUT_BITS: u8 = (MAX_KEYBOARD_LED_OUTPUT_REPORT_LEN * 8) as u8;
+const MAX_LOCAL_USAGES: usize = MAX_OUTPUT_BITS as usize;
+const MAX_GLOBAL_STACK_DEPTH: usize = 16;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct GlobalState {
     usage_page: u16,
-    report_size: u8,
-    report_count: u16,
+    report_size: u32,
+    report_count: u32,
     report_id: u8,
 }
 
-impl GlobalState {
-    const EMPTY: Self = Self {
-        usage_page: 0,
-        report_size: 0,
-        report_count: 0,
-        report_id: 0,
-    };
-}
-
-#[derive(Clone, Copy)]
 struct LocalState {
-    usages: [u16; MAX_LOCAL_USAGES],
-    usage_count: usize,
-    usage_min: u16,
-    usage_max: u16,
-    has_usage_range: bool,
+    usages: heapless::Vec<u32, MAX_LOCAL_USAGES>,
+    usage_min: Option<u32>,
 }
 
 impl LocalState {
     const EMPTY: Self = Self {
-        usages: [0; MAX_LOCAL_USAGES],
-        usage_count: 0,
-        usage_min: 0,
-        usage_max: 0,
-        has_usage_range: false,
+        usages: heapless::Vec::new(),
+        usage_min: None,
     };
 
-    fn usage_at(self, index: usize) -> Option<u16> {
-        if self.has_usage_range {
-            let usage = self.usage_min.checked_add(index as u16)?;
-            return (usage <= self.usage_max).then_some(usage);
+    fn push_range(&mut self, max: u32) -> Result<(), KeyboardLedOutputError> {
+        let min = self
+            .usage_min
+            .take()
+            .ok_or(KeyboardLedOutputError::InvalidDescriptor)?;
+        if min > max || min >> 16 != max >> 16 {
+            return Err(KeyboardLedOutputError::InvalidDescriptor);
         }
-        (index < self.usage_count).then_some(self.usages[index])
+        let remaining = MAX_LOCAL_USAGES - self.usages.len();
+        for usage in (min..=max).take(remaining) {
+            let _ = self.usages.push(usage);
+        }
+        Ok(())
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct OutputReportState {
-    report_id: u8,
-    bit_len: usize,
-    num_lock_bit: Option<BitPos>,
-    caps_lock_bit: Option<BitPos>,
-    scroll_lock_bit: Option<BitPos>,
-}
-
-impl OutputReportState {
-    const EMPTY: Self = Self {
-        report_id: 0,
-        bit_len: 0,
-        num_lock_bit: None,
-        caps_lock_bit: None,
-        scroll_lock_bit: None,
-    };
-
-    const fn has_keyboard_leds(self) -> bool {
-        self.num_lock_bit.is_some()
-            || self.caps_lock_bit.is_some()
-            || self.scroll_lock_bit.is_some()
-    }
+    bit_len: u8,
+    order: u8,
+    led_bits: [Option<u8>; 3],
 }
 
 struct OutputReportParser {
     global: GlobalState,
     local: LocalState,
-    global_stack: [GlobalState; MAX_GLOBAL_STACK_DEPTH],
-    global_stack_len: usize,
-    reports: [OutputReportState; MAX_OUTPUT_REPORTS],
-    report_count: usize,
+    global_stack: heapless::Vec<GlobalState, MAX_GLOBAL_STACK_DEPTH>,
+    reports: [OutputReportState; 256],
+    report_count: u16,
     has_report_ids: bool,
+    has_unnumbered_reports: bool,
     collection_depth: usize,
     keyboard_application_depth: Option<usize>,
 }
@@ -171,183 +148,199 @@ struct OutputReportParser {
 impl OutputReportParser {
     fn new() -> Self {
         Self {
-            global: GlobalState::EMPTY,
+            global: GlobalState::default(),
             local: LocalState::EMPTY,
-            global_stack: [GlobalState::EMPTY; MAX_GLOBAL_STACK_DEPTH],
-            global_stack_len: 0,
-            reports: [OutputReportState::EMPTY; MAX_OUTPUT_REPORTS],
+            global_stack: heapless::Vec::new(),
+            reports: [OutputReportState::default(); 256],
             report_count: 0,
             has_report_ids: false,
+            has_unnumbered_reports: false,
             collection_depth: 0,
             keyboard_application_depth: None,
         }
     }
 
-    fn parse(&mut self, descriptor: &[u8]) {
-        let mut offset = 0usize;
-        while offset < descriptor.len() {
-            let prefix = descriptor[offset];
-            offset += 1;
+    fn parse(&mut self, mut descriptor: &[u8]) -> Result<(), KeyboardLedOutputError> {
+        use KeyboardLedOutputError::InvalidDescriptor;
+
+        // HID descriptors encode their report descriptor length in two bytes.
+        if descriptor.len() > usize::from(u16::MAX) {
+            return Err(InvalidDescriptor);
+        }
+        while let Some((&prefix, rest)) = descriptor.split_first() {
             if prefix == 0xfe {
-                if offset + 2 > descriptor.len() {
-                    break;
-                }
-                let len = descriptor[offset] as usize;
-                offset += 2;
-                let Some(next) = offset.checked_add(len) else {
-                    break;
+                let &[length, _, ..] = rest else {
+                    return Err(InvalidDescriptor);
                 };
-                if next > descriptor.len() {
-                    break;
-                }
-                offset = next;
+                descriptor = rest
+                    .get(2 + usize::from(length)..)
+                    .ok_or(InvalidDescriptor)?;
                 continue;
             }
 
-            let size = match prefix & 0x03 {
+            let size = match prefix & 3 {
                 3 => 4,
-                size => size as usize,
+                size => usize::from(size),
             };
-            if offset + size > descriptor.len() {
-                break;
-            }
-            let mut data = 0u32;
-            for (index, byte) in descriptor[offset..offset + size].iter().enumerate() {
-                data |= (*byte as u32) << (index * 8);
-            }
-            offset += size;
-
-            let item_type = (prefix >> 2) & 0x03;
+            let (item, rest) = rest.split_at_checked(size).ok_or(InvalidDescriptor)?;
+            descriptor = rest;
+            let mut data = [0; 4];
+            data[..size].copy_from_slice(item);
+            let data = u32::from_le_bytes(data);
+            let usage = if size == 4 {
+                data
+            } else {
+                (u32::from(self.global.usage_page) << 16) | data
+            };
+            let item_type = (prefix >> 2) & 3;
             let tag = prefix >> 4;
             match (item_type, tag) {
-                (1, 0) => self.global.usage_page = data as u16,
-                (1, 7) => self.global.report_size = data as u8,
+                (1, 0) => {
+                    self.global.usage_page = u16::try_from(data).map_err(|_| InvalidDescriptor)?
+                }
+                (1, 7) => self.global.report_size = data,
                 (1, 8) => {
-                    self.global.report_id = data as u8;
+                    self.global.report_id = u8::try_from(data)
+                        .ok()
+                        .filter(|id| *id != 0)
+                        .ok_or(InvalidDescriptor)?;
                     self.has_report_ids = true;
                 }
-                (1, 9) => self.global.report_count = data as u16,
-                (1, 10) if self.global_stack_len < MAX_GLOBAL_STACK_DEPTH => {
-                    self.global_stack[self.global_stack_len] = self.global;
-                    self.global_stack_len += 1;
+                (1, 9) => self.global.report_count = data,
+                (1, 10) => self
+                    .global_stack
+                    .push(self.global)
+                    .map_err(|_| InvalidDescriptor)?,
+                (1, 11) => self.global = self.global_stack.pop().ok_or(InvalidDescriptor)?,
+                (2, 0) => {
+                    let _ = self.local.usages.push(usage);
                 }
-                (1, 11) if self.global_stack_len > 0 => {
-                    self.global_stack_len -= 1;
-                    self.global = self.global_stack[self.global_stack_len];
-                }
-                (2, 0) if self.local.usage_count < MAX_LOCAL_USAGES => {
-                    self.local.usages[self.local.usage_count] = data as u16;
-                    self.local.usage_count += 1;
-                }
-                (2, 1) => {
-                    self.local.usage_min = data as u16;
-                    self.local.has_usage_range = true;
-                }
-                (2, 2) => {
-                    self.local.usage_max = data as u16;
-                    self.local.has_usage_range = true;
-                }
-                (0, 9) => self.parse_output(data as u8),
-                (0, 10) => self.begin_collection(data as u8),
-                (0, 12) => self.end_collection(),
-                (0, 8) | (0, 11) => {
+                (2, 1) => self.local.usage_min = Some(usage),
+                (2, 2) => self.local.push_range(usage)?,
+                (0, _) => {
+                    if self.local.usage_min.is_some() {
+                        return Err(InvalidDescriptor);
+                    }
+                    match tag {
+                        8 | 9 | 11 => {
+                            if self.global.report_size == 0 || self.global.report_count == 0 {
+                                return Err(InvalidDescriptor);
+                            }
+                            self.has_unnumbered_reports |= self.global.report_id == 0;
+                            if tag == 9 {
+                                self.parse_output(data as u8);
+                            }
+                        }
+                        10 => self.begin_collection(data),
+                        12 => self.end_collection()?,
+                        _ => {}
+                    }
                     self.local = LocalState::EMPTY;
                 }
                 _ => {}
             }
         }
+        if self.collection_depth != 0
+            || !self.global_stack.is_empty()
+            || self.local.usage_min.is_some()
+            || self.has_report_ids && self.has_unnumbered_reports
+        {
+            return Err(InvalidDescriptor);
+        }
+        Ok(())
     }
 
     fn parse_output(&mut self, flags: u8) {
-        let report_size = self.global.report_size as usize;
-        let report_count = self.global.report_count as usize;
-        let Some(report_index) = self.report_index(self.global.report_id) else {
-            self.local = LocalState::EMPTY;
-            return;
-        };
-        let bit_offset = self.reports[report_index].bit_len;
-        self.reports[report_index].bit_len =
-            bit_offset.saturating_add(report_size.saturating_mul(report_count));
+        let report = &mut self.reports[usize::from(self.global.report_id)];
+        let bit_offset = report.bit_len;
+        if bit_offset == 0 {
+            report.order = self.report_count as u8;
+            self.report_count += 1;
+        }
 
-        let is_constant = flags & 0x01 != 0;
-        let is_variable = flags & 0x02 != 0;
-        if !is_constant
-            && is_variable
-            && report_size == 1
-            && self.global.usage_page == USAGE_PAGE_LED
+        // An oversized report only needs to remain distinguishable from a report that fits.
+        report.bit_len = u32::from(bit_offset)
+            .saturating_add(
+                self.global
+                    .report_size
+                    .saturating_mul(self.global.report_count),
+            )
+            .min(u32::from(MAX_OUTPUT_BITS) + 1) as u8;
+
+        if flags & (FIELD_FLAG_CONSTANT | FIELD_FLAG_VARIABLE) == FIELD_FLAG_VARIABLE
+            && self.global.report_size == 1
             && self.keyboard_application_depth.is_some()
         {
-            for index in 0..report_count {
-                let Some(usage) = self.local.usage_at(index) else {
-                    continue;
-                };
-                let bit = Some(BitPos::from_bit_offset(bit_offset + index));
-                match usage {
-                    LED_USAGE_NUM_LOCK => self.reports[report_index].num_lock_bit = bit,
-                    LED_USAGE_CAPS_LOCK => self.reports[report_index].caps_lock_bit = bit,
-                    LED_USAGE_SCROLL_LOCK => self.reports[report_index].scroll_lock_bit = bit,
-                    _ => {}
+            for (index, &usage) in self.local.usages.iter().enumerate() {
+                if index as u32 >= self.global.report_count {
+                    break;
+                }
+                let page = (usage >> 16) as u16;
+                let id = usage as u16;
+                if page == USAGE_PAGE_LED
+                    && (LED_USAGE_NUM_LOCK..=LED_USAGE_SCROLL_LOCK).contains(&id)
+                {
+                    report.led_bits[usize::from(id - LED_USAGE_NUM_LOCK)]
+                        .get_or_insert(bit_offset + index as u8);
                 }
             }
         }
-        self.local = LocalState::EMPTY;
     }
 
-    fn begin_collection(&mut self, collection_type: u8) {
-        self.collection_depth = self.collection_depth.saturating_add(1);
-        if collection_type == 0x01 {
-            let usage = self.local.usage_at(0);
-            if self.global.usage_page == 0x01 && matches!(usage, Some(0x06) | Some(0x07)) {
-                self.keyboard_application_depth = Some(self.collection_depth);
-            }
+    fn begin_collection(&mut self, collection_type: u32) {
+        self.collection_depth += 1;
+        if collection_type == 1
+            && let Some(&usage) = self.local.usages.first()
+            && (usage >> 16) as u16 == USAGE_PAGE_GENERIC_DESKTOP
+            && matches!(usage as u16, 0x06 | 0x07)
+        {
+            self.keyboard_application_depth
+                .get_or_insert(self.collection_depth);
         }
-        self.local = LocalState::EMPTY;
     }
 
-    fn end_collection(&mut self) {
+    fn end_collection(&mut self) -> Result<(), KeyboardLedOutputError> {
         if self.keyboard_application_depth == Some(self.collection_depth) {
             self.keyboard_application_depth = None;
         }
-        self.collection_depth = self.collection_depth.saturating_sub(1);
-        self.local = LocalState::EMPTY;
+        self.collection_depth = self
+            .collection_depth
+            .checked_sub(1)
+            .ok_or(KeyboardLedOutputError::InvalidDescriptor)?;
+        Ok(())
     }
 
-    fn report_index(&mut self, report_id: u8) -> Option<usize> {
-        if let Some(index) = self.reports[..self.report_count]
+    fn keyboard_led_report(&self) -> Result<KeyboardLedOutputReport, KeyboardLedOutputError> {
+        let id_len = usize::from(self.has_report_ids);
+        let byte_len =
+            |report: &OutputReportState| usize::from(report.bit_len).div_ceil(8) + id_len;
+        let (report_id, report) = self
+            .reports
             .iter()
-            .position(|report| report.report_id == report_id)
-        {
-            return Some(index);
-        }
-        if self.report_count == MAX_OUTPUT_REPORTS {
-            return None;
-        }
-        let index = self.report_count;
-        self.report_count += 1;
-        self.reports[index].report_id = report_id;
-        Some(index)
-    }
+            .enumerate()
+            .filter(|(_, report)| report.led_bits.iter().any(Option::is_some))
+            .min_by_key(|(_, report)| {
+                (
+                    byte_len(report) > MAX_KEYBOARD_LED_OUTPUT_REPORT_LEN,
+                    report.order,
+                )
+            })
+            .ok_or(KeyboardLedOutputError::MissingLedUsages)?;
 
-    fn keyboard_led_report(self) -> Result<KeyboardLedOutputReport, KeyboardLedOutputError> {
-        let Some(report) = self.reports[..self.report_count]
-            .iter()
-            .copied()
-            .find(|report| report.has_keyboard_leds())
-        else {
-            return Err(KeyboardLedOutputError::MissingLedUsages);
-        };
-        let payload_len = report.bit_len.div_ceil(8);
-        let byte_len = payload_len + usize::from(self.has_report_ids);
+        let byte_len = byte_len(report);
         if byte_len > MAX_KEYBOARD_LED_OUTPUT_REPORT_LEN {
             return Err(KeyboardLedOutputError::ReportTooLong);
         }
 
+        let [num_lock_bit, caps_lock_bit, scroll_lock_bit] = report
+            .led_bits
+            .map(|offset| offset.map(|offset| BitPos::from_bit_offset(usize::from(offset))));
         Ok(KeyboardLedOutputReport {
-            report_id: self.has_report_ids.then_some(report.report_id),
+            report_id: self.has_report_ids.then_some(report_id as u8),
             byte_len,
-            num_lock_bit: report.num_lock_bit,
-            caps_lock_bit: report.caps_lock_bit,
-            scroll_lock_bit: report.scroll_lock_bit,
+            num_lock_bit,
+            caps_lock_bit,
+            scroll_lock_bit,
         })
     }
 }
@@ -394,26 +387,141 @@ impl BitPos {
     }
 }
 
-fn set_led_bit(
-    bytes: &mut [u8; MAX_KEYBOARD_LED_OUTPUT_REPORT_LEN],
-    data_offset: usize,
-    bit_pos: Option<BitPos>,
-    enabled: bool,
-) {
-    let Some(bit_pos) = bit_pos else {
-        return;
-    };
-    let byte_index = data_offset + bit_pos.byte_index;
-    if enabled {
-        bytes[byte_index] |= 1 << bit_pos.bit_index;
-    } else {
-        bytes[byte_index] &= !(1 << bit_pos.bit_index);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_usage_list_with_large_report_count_stays_in_bounds() {
+        let descriptor = [
+            0x05, 1, 0x09, 6, 0xa1, 1, 0x05, 8, 0x09, 2, 0x75, 1, 0x95, 17, 0x91, 2, 0xc0,
+        ];
+        let layout = KeyboardLedOutputReport::from_report_descriptor(&descriptor).unwrap();
+        assert_eq!(
+            layout
+                .build(KeyboardLedState::CAPS_LOCK)
+                .unwrap()
+                .as_slice(),
+            &[1, 0, 0]
+        );
+    }
+
+    #[test]
+    fn malformed_descriptors_cannot_return_a_partial_led_layout() {
+        let descriptor = [
+            0x05, 1, 0x09, 6, 0xa1, 1, 0x05, 8, 0x19, 1, 0x29, 3, 0x75, 1, 0x95, 3, 0x91, 2, 0xc0,
+        ];
+        for tail in [
+            &[0x75][..],
+            &[0xfe, 2, 0xff, 0],
+            &[0xb4],
+            &[0xa4; MAX_GLOBAL_STACK_DEPTH + 1],
+            &[0x85, 0],
+        ] {
+            let mut bytes = descriptor.to_vec();
+            bytes.extend_from_slice(tail);
+            assert!(
+                KeyboardLedOutputReport::from_report_descriptor(&bytes).is_err(),
+                "{tail:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn manual_led_layout_rejects_out_of_bounds_bit_positions() {
+        for bit in [
+            BitPos::new(1, 0),
+            BitPos::new(0, 8),
+            BitPos::new(usize::MAX, 0),
+        ] {
+            let report = KeyboardLedOutputReport {
+                caps_lock_bit: Some(bit),
+                ..KeyboardLedOutputReport::boot_keyboard()
+            };
+            assert!(report.build(KeyboardLedState::CAPS_LOCK).is_err());
+        }
+    }
+
+    #[test]
+    fn extended_led_usage_resolves_its_own_page() {
+        let descriptor = [
+            0x05, 1, 0x09, 6, 0xa1, 1, 0x0b, 2, 0, 8, 0, 0x75, 1, 0x95, 1, 0x91, 2, 0xc0,
+        ];
+        let layout = KeyboardLedOutputReport::from_report_descriptor(&descriptor).unwrap();
+        assert_eq!(
+            layout
+                .build(KeyboardLedState::CAPS_LOCK)
+                .unwrap()
+                .as_slice(),
+            &[1]
+        );
+    }
+
+    #[test]
+    fn output_offsets_are_independent_of_input_features_and_other_report_ids() {
+        let mut descriptor = vec![0x05, 1, 0x09, 6, 0xa1, 1, 0x75, 1, 0x95, 1];
+        for id in 1..=17 {
+            descriptor.extend_from_slice(&[0x85, id, 0x91, 1]);
+        }
+        descriptor.extend_from_slice(&[
+            0x85, 0xff, 0x91, 1, // One output padding bit.
+            0xa4, 0x75, 32, 0x95, 50, 0xb1, 1, 0x81, 1, 0xb4, // Feature and Input.
+            0x05, 8, 0x09, 2, 0x91, 2, 0xc0,
+        ]);
+        let layout = KeyboardLedOutputReport::from_report_descriptor(&descriptor).unwrap();
+        let bytes = layout.build(KeyboardLedState::CAPS_LOCK).unwrap();
+        assert_eq!(bytes.control_set_report(), (0xff, &[0xff, 2][..]));
+    }
+
+    #[test]
+    fn huge_sizes_and_counts_cannot_wrap_back_into_a_short_led_report() {
+        for global in [[0x77, 1, 0xff, 0xff, 0xff], [0x97, 1, 0xff, 0xff, 0xff]] {
+            let mut descriptor = vec![0x05, 1, 0x09, 6, 0xa1, 1, 0x75, 1, 0x95, 1];
+            descriptor.extend_from_slice(&global);
+            descriptor
+                .extend_from_slice(&[0x91, 1, 0x75, 1, 0x95, 1, 0x05, 8, 0x09, 2, 0x91, 2, 0xc0]);
+            assert_eq!(
+                KeyboardLedOutputReport::from_report_descriptor(&descriptor),
+                Err(KeyboardLedOutputError::ReportTooLong)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_zero_dimensions_and_mixed_numbered_main_items() {
+        let base = [
+            0x05, 1, 0x09, 6, 0xa1, 1, 0x75, 1, 0x95, 1, 0x05, 8, 0x09, 2,
+        ];
+        for tail in [
+            &[0x75, 0, 0x91, 2, 0xc0][..],
+            &[0x95, 0, 0x91, 2, 0xc0],
+            &[0x91, 2, 0x85, 7, 0xb1, 1, 0xc0],
+            &[0x86, 1, 1, 0x91, 2, 0xc0],
+        ] {
+            let mut descriptor = base.to_vec();
+            descriptor.extend_from_slice(tail);
+            assert_eq!(
+                KeyboardLedOutputReport::from_report_descriptor(&descriptor),
+                Err(KeyboardLedOutputError::InvalidDescriptor)
+            );
+        }
+    }
+
+    #[test]
+    fn a_supported_led_report_remains_usable_after_an_oversized_one() {
+        let descriptor = [
+            0x05, 1, 0x09, 6, 0xa1, 1, 0x85, 4, 0x05, 8, 0x09, 2, 0x75, 1, 0x95, 1, 0x91, 2, 0x75,
+            8, 0x95, 8, 0x91, 1, 0x85, 5, 0x09, 2, 0x75, 1, 0x95, 1, 0x91, 2, 0xc0,
+        ];
+        let report = KeyboardLedOutputReport::from_report_descriptor(&descriptor).unwrap();
+        assert_eq!(
+            report
+                .build(KeyboardLedState::CAPS_LOCK)
+                .unwrap()
+                .control_set_report(),
+            (5, &[5, 1][..])
+        );
+    }
 
     #[test]
     fn boot_keyboard_led_output_uses_expected_byte_layout() {

@@ -3,6 +3,7 @@
 //! A batch is classified and validated before any queue is mutated, so a
 //! capacity error leaves the previous batch intact for retry or diagnostics.
 
+use crate::bridge::ControlDemand;
 use crate::management::ManagementDestination;
 use crate::management::ManagementResponsePayload;
 use crate::storage::StoragePersistPriority;
@@ -81,7 +82,7 @@ impl<const BLE: usize, const USB_HOST: usize, const STORAGE: usize, const STATUS
 
     pub(super) fn validate_demand(
         &self,
-        demand: crate::bridge::ControlDemand,
+        demand: ControlDemand,
     ) -> Result<(), RuntimeDispatchError> {
         if demand.ble > BLE {
             return Err(RuntimeDispatchError::BleQueueCapacity);
@@ -105,51 +106,28 @@ impl<const BLE: usize, const USB_HOST: usize, const STORAGE: usize, const STATUS
     }
 
     fn validate_capacity(&self, commands: &[RuntimeCommand]) -> Result<(), RuntimeDispatchError> {
-        let mut ble = 0usize;
-        let mut device = 0usize;
-        let mut usb = 0usize;
-        let mut storage = 0usize;
-        let mut status = 0usize;
-        let mut effects = 0usize;
+        let mut demand = ControlDemand::default();
         for command in commands {
             match command {
-                RuntimeCommand::BleCommand(_) => ble += 1,
-                RuntimeCommand::DeviceCommand(_) => device += 1,
+                RuntimeCommand::BleCommand(_) => demand.ble += 1,
+                RuntimeCommand::DeviceCommand(_) => demand.device += 1,
                 RuntimeCommand::UsbKeyboardLedWrite { .. }
-                | RuntimeCommand::SetUsbHostBusState(_) => usb += 1,
+                | RuntimeCommand::SetUsbHostBusState(_) => demand.usb += 1,
                 RuntimeCommand::UsbMirrorEndpointOut { .. }
-                | RuntimeCommand::UsbMirrorControlRequest { .. } => usb += 1,
-                RuntimeCommand::PersistStorage { .. } => storage += 1,
-                RuntimeCommand::StatusChanged(_) => status += 1,
+                | RuntimeCommand::UsbMirrorControlRequest { .. } => demand.usb += 1,
+                RuntimeCommand::PersistStorage { .. } => demand.storage += 1,
+                RuntimeCommand::StatusChanged(_) => demand.status += 1,
                 RuntimeCommand::ManagementResponse { destination, .. } => {
                     if matches!(destination, ManagementDestination::WiredHid) {
-                        device += 1;
+                        demand.device += 1;
                     } else {
-                        status += 1;
+                        demand.status += 1;
                     }
                 }
-                RuntimeCommand::ApplyEffect(_) => effects += 1,
+                RuntimeCommand::ApplyEffect(_) => demand.effects += 1,
             }
         }
-        if ble > BLE {
-            return Err(RuntimeDispatchError::BleQueueCapacity);
-        }
-        if device > RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY {
-            return Err(RuntimeDispatchError::DeviceQueueCapacity);
-        }
-        if usb > USB_HOST {
-            return Err(RuntimeDispatchError::UsbQueueCapacity);
-        }
-        if storage > STORAGE {
-            return Err(RuntimeDispatchError::StorageQueueCapacity);
-        }
-        if status > STATUS {
-            return Err(RuntimeDispatchError::StatusQueueCapacity);
-        }
-        if effects > STATUS {
-            return Err(RuntimeDispatchError::EffectQueueCapacity);
-        }
-        Ok(())
+        self.validate_demand(demand)
     }
 
     pub(super) fn dispatch_one(

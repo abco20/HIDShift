@@ -3,20 +3,32 @@ use super::{
 };
 use crate::ids::{DeviceId, HostId, InterfaceId};
 use crate::input::{KeyboardLedState, MouseMovement, PhysicalInputState};
+use crate::input_profile::InputProfileId;
 use crate::output_target::OutputTarget;
 use crate::reports::{
     BleKeyboardLedOutputReport, BleKeyboardOutputError, ConsumerReport, Keyboard6KroReport,
     MouseReport, ReportKind, StandardHidReport,
 };
+use crate::storage::FixedName;
+use crate::usb_hid::output::KeyboardLedOutputReport;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct UsbHidInterfaceRegistration {
+pub struct UsbHidInterfaceState {
     pub interface_id: InterfaceId,
     pub device_id: DeviceId,
-    pub keyboard_led_sink: bool,
+    pub led_output: Option<KeyboardLedOutputReport>,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub name: FixedName,
+    pub flags: u8,
+    pub input_profile_id: Option<InputProfileId>,
 }
 
-impl<const HOSTS: usize> Bridge<HOSTS> {
+impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
+    pub(crate) fn usb_interfaces_mut(&mut self) -> &mut [Option<UsbHidInterfaceState>; USB] {
+        &mut self.state.usb_hid_interfaces
+    }
+
     pub(super) fn usb_device_removed<const ACTIONS: usize>(
         &mut self,
         interface_id: InterfaceId,
@@ -76,18 +88,16 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
         leds: KeyboardLedState,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
-        for sink in self
-            .state
-            .usb_hid_interfaces
-            .iter()
-            .copied()
-            .filter(|sink| sink.keyboard_led_sink)
-        {
+        for sink in self.state.usb_hid_interfaces.iter().flatten() {
+            let Some(led_output) = sink.led_output else {
+                continue;
+            };
             push_action(
                 out,
                 BridgeAction::UsbSetKeyboardLeds {
                     interface_id: sink.interface_id,
                     device_id: sink.device_id,
+                    led_output,
                     leds,
                 },
             )?;
@@ -184,41 +194,49 @@ impl<const HOSTS: usize> Bridge<HOSTS> {
     }
 }
 
-impl<const HOSTS: usize> BridgeState<HOSTS> {
+impl<const HOSTS: usize, const USB: usize> BridgeState<HOSTS, USB> {
+    pub(crate) fn usb_hid_interface(
+        &self,
+        interface_id: InterfaceId,
+    ) -> Option<&UsbHidInterfaceState> {
+        self.usb_hid_interfaces
+            .iter()
+            .flatten()
+            .find(|interface| interface.interface_id == interface_id)
+    }
+
     pub(super) fn upsert_usb_hid_interface(
         &mut self,
         interface_id: InterfaceId,
         device_id: DeviceId,
-        keyboard_led_sink: bool,
+        led_output: Option<KeyboardLedOutputReport>,
     ) -> Result<(), BridgeError> {
-        if let Some(index) = self
-            .usb_hid_interfaces
-            .iter()
-            .position(|sink| sink.interface_id == interface_id)
-        {
-            self.usb_hid_interfaces[index] = UsbHidInterfaceRegistration {
-                interface_id,
-                device_id,
-                keyboard_led_sink,
-            };
-            return Ok(());
-        }
+        let index = self
+            .usb_interface_index(interface_id)
+            .or_else(|| self.usb_hid_interfaces.iter().position(Option::is_none))
+            .ok_or(BridgeError::UsbHidInterfaceCapacity)?;
+        self.usb_hid_interfaces[index] = Some(UsbHidInterfaceState {
+            interface_id,
+            device_id,
+            led_output,
+            vendor_id: 0,
+            product_id: 0,
+            name: FixedName::empty(),
+            flags: if led_output.is_some() { 0x02 } else { 0 },
+            input_profile_id: None,
+        });
+        Ok(())
+    }
+
+    fn usb_interface_index(&self, interface_id: InterfaceId) -> Option<usize> {
         self.usb_hid_interfaces
-            .push(UsbHidInterfaceRegistration {
-                interface_id,
-                device_id,
-                keyboard_led_sink,
-            })
-            .map_err(|_| BridgeError::UsbHidInterfaceCapacity)
+            .iter()
+            .position(|entry| entry.is_some_and(|interface| interface.interface_id == interface_id))
     }
 
     fn remove_usb_hid_interface(&mut self, interface_id: InterfaceId) {
-        if let Some(index) = self
-            .usb_hid_interfaces
-            .iter()
-            .position(|sink| sink.interface_id == interface_id)
-        {
-            self.usb_hid_interfaces.swap_remove(index);
+        if let Some(index) = self.usb_interface_index(interface_id) {
+            self.usb_hid_interfaces[index] = None;
         }
     }
 }

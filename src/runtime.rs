@@ -1,7 +1,9 @@
 use crate::ble::{BleHostAdapterError, BleHostAdapterEvent};
-use crate::bridge::{Bridge, BridgeError, BridgeEvent, BridgeStatus, ControlDemand};
-use crate::dataplane::{ActiveRoute, DataPlaneOutput, PreparedInput, StandardReportReady};
-use crate::ids::{DeviceId, HostId, InterfaceId};
+use crate::bridge::{
+    Bridge, BridgeError, BridgeEvent, BridgeStatus, ControlDemand, PairingSession,
+};
+use crate::dataplane::{ActiveRoute, DataPlaneOutput, PreparedInput, StandardInputContext};
+use crate::ids::{DeviceId, HostId};
 use crate::input_profile::{InputIdentity, InputProfileId, InputProfileRegistry};
 use crate::interchip::{
     ActivateProfile, MirrorControlRequest, MirrorControlResponse, ProfileResult,
@@ -19,7 +21,7 @@ use crate::runtime::message::RealtimeInput;
 use crate::settings::GlobalSettings;
 use crate::storage::{FixedName, STORED_HOSTS_MAX, StorageError, StorageHealth, StorageState};
 use crate::target_control::ButtonIntent;
-use crate::usb_hid::output::{KeyboardLedOutputError, KeyboardLedOutputReport};
+use crate::usb_hid::output::KeyboardLedOutputError;
 use crate::usb_hid::power::UsbHostPowerPolicy;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -38,6 +40,7 @@ mod persistence;
 mod queues;
 mod usb;
 
+pub use crate::bridge::UsbHidInterfaceState;
 pub use command::DeviceTaskCommand;
 pub use command::{
     BleCommandLane, BleTaskCommand, CommandClass, ManagementTaskResponse, RuntimeCommand,
@@ -46,10 +49,9 @@ pub use command::{
 use diagnostics::RuntimeDiagnosticsState;
 pub use diagnostics::{RuntimeCounters, RuntimeDiagnosticsEvent, RuntimeTransportMetrics};
 pub use queues::{RuntimeCommandQueues, RuntimeDispatchError};
-pub use usb::UsbHidInterfaceRuntimeState;
 
 pub const RUNTIME_HOSTS_MAX: usize = STORED_HOSTS_MAX;
-pub const RUNTIME_USB_INTERFACES_MAX: usize = 8;
+pub const RUNTIME_USB_INTERFACES_MAX: usize = crate::bridge::BRIDGE_USB_HID_INTERFACES_MAX;
 pub const RUNTIME_HISTORY_CAPACITY: usize = 16;
 pub const RELEASE_REPORTS_MAX: usize = 3;
 pub const USB_LED_ACTIONS_MAX: usize = RUNTIME_USB_INTERFACES_MAX;
@@ -69,7 +71,8 @@ pub const RUNTIME_STORAGE_COMMAND_QUEUE_CAPACITY: usize = RUNTIME_COMMAND_CAPACI
 pub const RUNTIME_STATUS_COMMAND_QUEUE_CAPACITY: usize = RUNTIME_COMMAND_CAPACITY;
 
 pub type DefaultBridgeRuntime = BridgeRuntime<RUNTIME_HOSTS_MAX, RUNTIME_USB_INTERFACES_MAX>;
-pub type RuntimeCommandVec = heapless::Vec<RuntimeCommand, RUNTIME_COMMAND_CAPACITY>;
+#[cfg(test)]
+type RuntimeCommandVec = heapless::Vec<RuntimeCommand, RUNTIME_COMMAND_CAPACITY>;
 pub type BleTaskCommandVec = heapless::Vec<BleTaskCommand, RUNTIME_BLE_COMMAND_QUEUE_CAPACITY>;
 pub type UsbHostTaskCommandVec =
     heapless::Vec<UsbHostTaskCommand, RUNTIME_USB_COMMAND_QUEUE_CAPACITY>;
@@ -159,14 +162,6 @@ pub enum RuntimeInput<'a> {
         host_id: HostId,
         event: BleHostAdapterEvent<'a>,
     },
-    UsbHidInterfaceConnected {
-        interface_id: InterfaceId,
-        device_id: DeviceId,
-        led_output: Option<KeyboardLedOutputReport>,
-    },
-    UsbHidInterfaceDisconnected {
-        interface_id: InterfaceId,
-    },
     UsbDeviceMetadataUpdated {
         device_id: DeviceId,
         vendor_id: u16,
@@ -218,10 +213,8 @@ impl RuntimeInput<'_> {
 #[cfg_attr(test, derive(Clone))]
 #[derive(Debug, Eq, PartialEq)]
 pub struct BridgeRuntime<const HOSTS: usize, const USB_INTERFACES: usize> {
-    bridge: Bridge<HOSTS>,
-    usb_interfaces: [Option<UsbHidInterfaceRuntimeState>; USB_INTERFACES],
+    bridge: Bridge<HOSTS, USB_INTERFACES>,
     storage_generation: u32,
-    pairing_mode: Option<PairingModeState>,
     global_settings: GlobalSettings,
     input_profiles: InputProfileRegistry,
     wired_mapping: DestinationMappingSettings,
@@ -236,9 +229,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     pub const fn new(storage_generation: u32) -> Self {
         Self {
             bridge: Bridge::new(),
-            usb_interfaces: [None; USB_INTERFACES],
             storage_generation,
-            pairing_mode: None,
             global_settings: GlobalSettings::DEFAULT,
             input_profiles: InputProfileRegistry::new(),
             wired_mapping: DestinationMappingSettings::DEFAULT,
@@ -250,7 +241,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         }
     }
 
-    pub const fn bridge(&self) -> &Bridge<HOSTS> {
+    pub const fn bridge(&self) -> &Bridge<HOSTS, USB_INTERFACES> {
         &self.bridge
     }
 
@@ -258,17 +249,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         self.storage_generation
     }
 
-    pub const fn pairing_mode(&self) -> Option<PairingModeState> {
-        self.pairing_mode
-    }
-
-    pub fn mark_host_disconnected_for_quiesce(&mut self, host_id: HostId) {
-        self.bridge.mark_host_disconnected_for_quiesce(host_id);
-    }
-
-    pub fn prepare_for_quiesce(&mut self) -> Result<(), RuntimeError> {
-        self.bridge.prepare_for_quiesce()?;
-        Ok(())
+    pub const fn pairing_mode(&self) -> Option<PairingSession> {
+        self.bridge.state().pairing
     }
 
     pub const fn counters(&self) -> RuntimeCounters {
@@ -279,7 +261,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         self.storage_health
     }
 
-    pub fn handle_input<const COMMANDS: usize, const ACTIONS: usize, const EVENTS: usize>(
+    #[cfg(test)]
+    pub(crate) fn handle_input<const COMMANDS: usize, const ACTIONS: usize, const EVENTS: usize>(
         &mut self,
         input: RuntimeInput<'_>,
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
@@ -295,25 +278,17 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     }
 
     fn sync_data_plane(&mut self) {
-        self.bridge.refresh_data_route();
-        let active = self.bridge.state().output_target.active;
         let selected = self.bridge.state().output_target.selected;
         let route = if let Some(device) = self.active_physical_mirror_source() {
             Some(ActiveRoute::Mirror(device))
         } else if (self.mirror.presentation_transition_pending && selected == OutputTarget::Wired)
-            || (active == Some(OutputTarget::Wired) && self.mirror.active_mirror_target.is_some())
+            || self.active_mirror_candidate().is_some()
         {
             Some(ActiveRoute::Transitioning)
         } else {
             None
         };
-        let mapping = self.active_destination_mapping();
-        let data_plane = self.bridge.data_plane_mut();
-        if let Some(route) = route {
-            data_plane.set_route(route, StandardReportReady::NONE, mapping);
-        } else {
-            data_plane.set_destination(mapping);
-        }
+        self.bridge.configure_data_route(self.wired_mapping, route);
     }
 
     #[cfg(test)]
@@ -344,15 +319,27 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             _ => device_capacity,
         };
         match input {
-            RealtimeInput::Standard(frame) => {
-                data_plane.prepare_standard_frame(frame, profile, capacity)
-            }
+            RealtimeInput::Standard(frame) => data_plane.prepare_standard_frame(
+                frame,
+                Some(StandardInputContext {
+                    report_id: None,
+                    profile,
+                }),
+                capacity,
+            ),
             RealtimeInput::RawEndpoint {
                 device_id,
+                report_id,
                 report,
                 standard,
                 ..
-            } => data_plane.prepare_raw_endpoint_in(device_id, report, standard, profile, capacity),
+            } => data_plane.prepare_raw_endpoint_in(
+                device_id,
+                report,
+                standard,
+                StandardInputContext { report_id, profile },
+                capacity,
+            ),
         }
         .map_err(|error| match error {
             BridgeError::ActionCapacity => RuntimeError::CommandCapacity,
@@ -407,7 +394,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         Ok((Some(target), demand))
     }
 
-    pub(crate) fn handle_realtime_input<const COMMANDS: usize, const ACTIONS: usize>(
+    #[cfg(test)]
+    fn handle_realtime_input<const COMMANDS: usize, const ACTIONS: usize>(
         &mut self,
         input: RealtimeInput,
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
@@ -455,21 +443,16 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         Ok(())
     }
 
-    pub fn handle_event<const COMMANDS: usize, const ACTIONS: usize>(
+    #[cfg(test)]
+    fn handle_event<const COMMANDS: usize, const ACTIONS: usize>(
         &mut self,
         event: BridgeEvent,
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
-        if let BridgeEvent::InputFrame(crate::input::InputFrame::Standard(frame)) = event {
-            return self.handle_realtime_input::<COMMANDS, ACTIONS>(
-                RealtimeInput::Standard(frame),
-                commands,
-            );
-        }
-        commands.clear();
-        let result = self.handle_bridge_event_append::<COMMANDS, ACTIONS>(event, commands);
-        self.sync_data_plane();
-        result
+        self.handle_input::<COMMANDS, ACTIONS, RUNTIME_BLE_EVENT_CAPACITY>(
+            RuntimeInput::BridgeEvent(event),
+            commands,
+        )
     }
 
     fn handle_shortcut_target_switch<const COMMANDS: usize, const ACTIONS: usize>(
@@ -477,7 +460,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         target: OutputTarget,
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
-        self.handle_bridge_event_append::<COMMANDS, ACTIONS>(
+        self.apply_bridge_event::<COMMANDS, ACTIONS>(
             BridgeEvent::SelectOutputTarget { target },
             commands,
         )?;
@@ -486,19 +469,13 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     }
 
     fn input_profile_for_device(&self, device_id: DeviceId) -> Option<InputProfileId> {
-        self.usb_interfaces
+        self.bridge
+            .state()
+            .usb_hid_interfaces
             .iter()
             .flatten()
             .find(|interface| interface.device_id == device_id)
             .and_then(|interface| interface.input_profile_id)
-    }
-
-    fn active_destination_mapping(&self) -> DestinationMappingSettings {
-        let target = self.bridge.state().output_target.active;
-
-        target
-            .and_then(|target| self.destination_mapping(target))
-            .unwrap_or(DestinationMappingSettings::DEFAULT)
     }
 
     fn destination_mapping(&self, target: OutputTarget) -> Option<DestinationMappingSettings> {
@@ -514,8 +491,9 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     }
 }
 
+#[cfg(test)]
 impl DefaultBridgeRuntime {
-    pub fn handle_default_input(
+    fn handle_default_input(
         &mut self,
         input: RuntimeInput<'_>,
         commands: &mut RuntimeCommandVec,
@@ -580,12 +558,6 @@ impl StatusSnapshot {
 
 pub const PAIRING_MODE_TIMEOUT_MS: u64 = 60_000;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PairingModeState {
-    pub host_id: HostId,
-    pub deadline_ms: u64,
-}
-
 pub type DefaultRuntimeCommandQueues = RuntimeCommandQueues<
     RUNTIME_BLE_COMMAND_QUEUE_CAPACITY,
     RUNTIME_USB_COMMAND_QUEUE_CAPACITY,
@@ -600,8 +572,6 @@ pub enum RuntimeError {
     Storage(StorageError),
     UsbLed(KeyboardLedOutputError),
     BleHostAdapter(BleHostAdapterError),
-    UsbHidInterfaceCapacity,
-    UsbHidInterfaceNotRegistered { interface_id: InterfaceId },
     CommandCapacity,
     StorageUnavailable,
     MirrorCandidateUnavailable,

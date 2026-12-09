@@ -6,7 +6,9 @@ use hidshift::{
     ManagementResponse, ManagementResponsePayload, ManagementResult, ManagementStatus, SettingId,
     SettingTarget,
 };
-use hidshift_client::{ActiveTargetChange, ClientSessionTracker, ManagementClient};
+use hidshift_client::{
+    ActiveTargetChange, ClientSessionTracker, ManagementCache, ManagementClient, host_index,
+};
 use hidshift_manager_ui::{
     DestinationRoute, LocalComputer, LocalComputerIdentity, LocalComputerMetadata,
     select_destination_command, target_belongs_to_local_computer,
@@ -25,13 +27,10 @@ use crate::native_state::{
     standard_wired_present, standard_wired_ready,
 };
 
-mod cache;
 mod management;
 
-use cache::ManagementCache;
-
 pub enum ActorCommand {
-    Connect(oneshot::Sender<Result<String, String>>),
+    Connect(oneshot::Sender<Result<ConnectedTransport, String>>),
     Snapshot(oneshot::Sender<CompanionSnapshot>),
     SetNotifications {
         enabled: bool,
@@ -40,12 +39,19 @@ pub enum ActorCommand {
     SetAutostartState(bool),
     SelectThisComputer,
     SelectDestination(DestinationRoute),
-    Request(
-        ManagementCommand,
-        bool,
-        oneshot::Sender<Result<ManagementResponse, String>>,
-    ),
+    Request {
+        command: ManagementCommand,
+        fresh: bool,
+        connection_revision: u64,
+        reply: Reply,
+    },
     Shutdown,
+}
+
+#[derive(serde::Serialize)]
+pub struct ConnectedTransport {
+    label: String,
+    revision: u64,
 }
 
 enum Connection {
@@ -67,6 +73,7 @@ type Reply = oneshot::Sender<Result<ManagementResponse, String>>;
 struct QueuedRequest {
     command: ManagementCommand,
     fresh: bool,
+    internal: bool,
     reply: Reply,
     automatic_route: Option<AutomaticRouteSwitch>,
 }
@@ -96,7 +103,9 @@ pub struct CompanionActor {
     reconnect_deadline: Option<tokio::time::Instant>,
     reconnect_backoff: ReconnectBackoff,
     request_deadline: Option<tokio::time::Instant>,
+    request_write: Option<tokio::task::JoinHandle<Result<(), String>>>,
     response_read_deadline: Option<tokio::time::Instant>,
+    response_read: Option<tokio::task::JoinHandle<Result<Vec<u8>, String>>>,
     status: Option<ManagementStatus>,
     output_status: Option<ManagementOutputTargetStatus>,
     host_name_sources: [u8; 4],
@@ -112,8 +121,10 @@ pub struct CompanionActor {
     preferences: NativePreferences,
     autostart_enabled: bool,
     snapshot_revision: u64,
+    management_revision: u64,
     connection_revision: u64,
     usb_probe: Option<tokio::task::JoinHandle<Result<NativeHid, String>>>,
+    pending_usb: Option<NativeHid>,
     wired_probe: Option<tokio::task::JoinHandle<Result<bool, hidapi::HidError>>>,
     ble_identity_probe: Option<tokio::task::JoinHandle<Result<Option<HostId>, String>>>,
     identity_probe_due: tokio::time::Instant,
@@ -174,7 +185,9 @@ impl CompanionActor {
             reconnect_deadline: None,
             reconnect_backoff: ReconnectBackoff::new(),
             request_deadline: None,
+            request_write: None,
             response_read_deadline: None,
+            response_read: None,
             status: None,
             output_status: None,
             host_name_sources: [0; 4],
@@ -190,8 +203,10 @@ impl CompanionActor {
             preferences,
             autostart_enabled,
             snapshot_revision: 0,
+            management_revision: 0,
             connection_revision: 0,
             usb_probe: None,
+            pending_usb: None,
             wired_probe: None,
             ble_identity_probe: None,
             identity_probe_due: tokio::time::Instant::now(),
@@ -207,6 +222,11 @@ impl CompanionActor {
         );
         reconciliation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if self.current_request.is_none()
+                && let Some(connection) = self.pending_usb.take()
+            {
+                self.promote_usb(connection).await;
+            }
             tokio::select! {
                 command = self.commands.recv() => match command {
                     Some(ActorCommand::Connect(reply)) => { let _ = reply.send(self.connect().await); }
@@ -227,9 +247,13 @@ impl CompanionActor {
                     }
                     Some(ActorCommand::SelectThisComputer) => self.select_this_computer().await,
                     Some(ActorCommand::SelectDestination(route)) => self.select_destination(route).await,
-                    Some(ActorCommand::Request(command, fresh, reply)) => {
-                        self.observe_requested_selection(command);
-                        self.queued.push_back(QueuedRequest { command, fresh, reply, automatic_route: None });
+                    Some(ActorCommand::Request { command, fresh, connection_revision, reply }) => {
+                        if self.connection.is_none() || self.connection_revision != connection_revision {
+                            let _ = reply.send(Err("management transport changed".into()));
+                            continue;
+                        }
+                        self.cancel_queued_automatic_selection(command);
+                        self.queued.push_back(QueuedRequest { command, fresh, internal: false, reply, automatic_route: None });
                         self.start_next().await;
                     }
                     Some(ActorCommand::Shutdown) | None => break,
@@ -247,12 +271,23 @@ impl CompanionActor {
                     let _ = self.connect().await;
                 },
                 _ = async { tokio::time::sleep_until(self.request_deadline.expect("guarded")).await }, if self.request_deadline.is_some() => {
-                    self.complete_request(Err("management request timed out".into())).await;
+                    if let Some(request) = self.current_request.take() {
+                        let _ = request.reply.send(Err("management request timed out".into()));
+                    }
+                    self.disconnect();
+                }
+                result = async { self.request_write.as_mut().expect("guarded").await }, if self.request_write.is_some() => {
+                    self.request_write = None;
+                    self.finish_request_write(result).await;
                 }
                 _ = async { tokio::time::sleep_until(self.response_read_deadline.expect("guarded")).await }, if self.response_read_deadline.is_some() => {
-                    self.read_response_fallback().await;
+                    self.start_response_read();
                 }
-                _ = reconciliation.tick(), if self.usb_connected() && self.current_request.is_none() => {
+                result = async { self.response_read.as_mut().expect("guarded").await }, if self.response_read.is_some() => {
+                    self.response_read = None;
+                    self.finish_response_read(result.ok()).await;
+                }
+                _ = reconciliation.tick(), if self.connection.is_some() && self.current_request.is_none() => {
                     self.queue_summary().await;
                 }
                 _ = maintenance.tick() => {
@@ -266,7 +301,7 @@ impl CompanionActor {
                 result = async { self.usb_probe.as_mut().expect("guarded").await }, if self.usb_probe.is_some() => {
                     self.usb_probe = None;
                     if let Ok(Ok(connection)) = result {
-                        self.promote_usb(connection).await;
+                        self.pending_usb = Some(connection);
                     }
                 }
                 result = async { self.wired_probe.as_mut().expect("guarded").await }, if self.wired_probe.is_some() => {
@@ -294,9 +329,18 @@ impl CompanionActor {
         }
     }
 
-    async fn connect(&mut self) -> Result<String, String> {
-        if let Some(connection) = self.connection.as_ref() {
-            return Ok(connection.label());
+    fn connected_transport(&self) -> Option<ConnectedTransport> {
+        self.connection
+            .as_ref()
+            .map(|connection| ConnectedTransport {
+                label: connection.label(),
+                revision: self.connection_revision,
+            })
+    }
+
+    async fn connect(&mut self) -> Result<ConnectedTransport, String> {
+        if let Some(connection) = self.connected_transport() {
+            return Ok(connection);
         }
         self.reconnect_deadline = None;
         let usb_result = match tokio::task::spawn_blocking(NativeHid::connect).await {
@@ -309,13 +353,14 @@ impl CompanionActor {
         };
         let usb_error = match usb_result {
             Ok(mut connection) => {
-                let label = connection.label().to_string();
                 self.hid_events = connection.take_events();
                 self.connection = Some(Connection::Usb(connection));
                 self.connection_established();
                 self.initialize_connection().await;
                 self.publish_snapshot();
-                return Ok(label);
+                return self
+                    .connected_transport()
+                    .ok_or_else(|| "USB management disconnected".into());
             }
             Err(error) => error,
         };
@@ -326,11 +371,8 @@ impl CompanionActor {
         }
         self.initialize_connection().await;
         self.publish_snapshot();
-        Ok(self
-            .connection
-            .as_ref()
-            .map(Connection::label)
-            .unwrap_or_else(|| "HIDShift".into()))
+        self.connected_transport()
+            .ok_or_else(|| "Bluetooth management disconnected".into())
     }
 
     async fn connect_bluetooth(&mut self) -> Result<(), String> {
@@ -392,6 +434,7 @@ impl CompanionActor {
         };
         CompanionSnapshot {
             revision: self.snapshot_revision,
+            management_revision: self.management_revision,
             connection_revision: self.connection_revision,
             status: self
                 .status
@@ -445,7 +488,10 @@ impl CompanionActor {
     }
 
     fn start_maintenance_probes(&mut self) {
-        if matches!(self.connection, Some(Connection::Bluetooth(_))) && self.usb_probe.is_none() {
+        if matches!(self.connection, Some(Connection::Bluetooth(_)))
+            && self.usb_probe.is_none()
+            && self.pending_usb.is_none()
+        {
             self.usb_probe = Some(tokio::task::spawn_blocking(NativeHid::connect));
         }
         if self.wired_probe.is_none() {
@@ -465,12 +511,10 @@ impl CompanionActor {
     }
 
     async fn promote_usb(&mut self, mut connection: NativeHid) {
-        if !matches!(self.connection, Some(Connection::Bluetooth(_)))
-            || self.current_request.is_some()
-            || !self.queued.is_empty()
-        {
+        if self.usb_connected() {
             return;
         }
+        reject_requests(&mut self.queued, "management transport changed");
         self.hid_events = connection.take_events();
         self.connection = Some(Connection::Usb(connection));
         self.notifications = None;
@@ -502,12 +546,7 @@ impl CompanionActor {
         self.host_name_write_attempted = None;
         self.wired_host_link.reset();
         self.computer_metadata_registration.reset();
-        if let Some(index) = forgotten
-            .0
-            .checked_sub(1)
-            .map(usize::from)
-            .filter(|index| *index < self.host_names.len())
-        {
+        if let Some(index) = host_index(forgotten) {
             self.host_names[index] = None;
             self.host_name_sources[index] = 0;
             self.host_info_loaded[index] = false;
@@ -515,7 +554,15 @@ impl CompanionActor {
         self.identity_probe_due = tokio::time::Instant::now();
     }
 
-    fn observe_requested_selection(&mut self, command: ManagementCommand) {
+    fn cancel_queued_automatic_selection(&mut self, command: ManagementCommand) {
+        if matches!(command, ManagementCommand::SelectOutputTarget(_)) {
+            self.queued
+                .retain(|request| request.automatic_route.is_none());
+            self.auto_notification = None;
+        }
+    }
+
+    fn observe_successful_selection(&mut self, command: ManagementCommand) {
         let ManagementCommand::SelectOutputTarget(target) = command else {
             return;
         };
@@ -546,12 +593,7 @@ impl CompanionActor {
         let Some(host) = self.local_ble_host else {
             return;
         };
-        let Some(index) = host
-            .0
-            .checked_sub(1)
-            .map(usize::from)
-            .filter(|index| *index < self.host_name_sources.len())
-        else {
+        let Some(index) = host_index(host) else {
             return;
         };
         if !self.host_info_loaded[index]
@@ -583,6 +625,9 @@ impl CompanionActor {
     }
 
     fn maybe_sync_local_computer_metadata(&mut self) {
+        if !self.cache.settings_schema_matches() {
+            return;
+        }
         let computer = self.local_computer();
         for target in self
             .computer_metadata_registration
@@ -603,7 +648,7 @@ impl CompanionActor {
             .current_request
             .iter()
             .chain(&self.queued)
-            .any(|request| request.automatic_route.is_some())
+            .any(|request| matches!(request.command, ManagementCommand::SelectOutputTarget(_)))
         {
             return;
         }
@@ -646,11 +691,8 @@ impl CompanionActor {
     }
 
     fn host_label(&self, host: HostId) -> String {
-        host.0
-            .checked_sub(1)
-            .map(usize::from)
-            .and_then(|index| self.host_names.get(index))
-            .and_then(|name| name.clone())
+        host_index(host)
+            .and_then(|index| self.host_names[index].clone())
             .unwrap_or_else(|| format!("スロット {}", host.0))
     }
 
@@ -662,7 +704,7 @@ impl CompanionActor {
         self.session.disconnected();
         self.client.cancel();
         self.request_deadline = None;
-        self.response_read_deadline = None;
+        self.cancel_exchange_io();
         if let Some(request) = self.current_request.take() {
             let _ = request.reply.send(Err("disconnected".into()));
         }
@@ -739,6 +781,7 @@ mod tests {
             queued.push_back(QueuedRequest {
                 command,
                 fresh: false,
+                internal: false,
                 reply,
                 automatic_route: None,
             });

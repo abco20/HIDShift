@@ -18,6 +18,21 @@ use crate::settings::{GlobalSettings, InputSettings};
 
 pub fn encode_storage_image(state: &StorageState) -> Result<[u8; STORAGE_IMAGE_LEN], StorageError> {
     state.validate()?;
+    validate_global_settings(state.global_settings)?;
+    validate_destination_mapping(state.wired_mapping)?;
+    for host in state.hosts() {
+        validate_destination_mapping(host.mapping)?;
+    }
+    for profile in state.input_profiles.profiles() {
+        validate_input_settings(profile.settings)?;
+        if crate::settings::KeyboardShortcut::from_packed(
+            profile.settings.target_switch_shortcut.packed(),
+        )
+        .is_none()
+        {
+            return Err(StorageError::InvalidLength);
+        }
+    }
     let mut image = [0u8; STORAGE_IMAGE_LEN];
     image[0..4].copy_from_slice(&STORAGE_MAGIC);
     write_u16(&mut image[4..6], STORAGE_SCHEMA_VERSION);
@@ -73,6 +88,15 @@ pub fn decode_storage_image(image: &[u8]) -> Result<StorageState, StorageError> 
     let actual_crc32 = crc32_without_header_crc(&image[..total_len]);
     if expected_crc32 != actual_crc32 {
         return Err(StorageError::CrcMismatch);
+    }
+
+    // All v1 writers program the entire fixed-size record, including its zero padding.
+    // Without this check a torn write of only the CRC-covered prefix can look committed.
+    if image[total_len..STORAGE_IMAGE_LEN]
+        .iter()
+        .any(|&byte| byte != 0)
+    {
+        return Err(StorageError::InvalidLength);
     }
 
     let host_count = image[16] as usize;
@@ -223,6 +247,16 @@ fn encode_destination_mapping(settings: DestinationMappingSettings, out: &mut [u
     }
 }
 
+fn validate_destination_mapping(settings: DestinationMappingSettings) -> Result<(), StorageError> {
+    if settings.chord_remaps.iter().any(|mapping| {
+        KeyChord::try_from_packed(mapping.from.packed()).is_none()
+            || KeyChord::try_from_packed(mapping.to.packed()).is_none()
+    }) {
+        return Err(StorageError::InvalidLength);
+    }
+    Ok(())
+}
+
 fn decode_destination_mapping(bytes: &[u8]) -> Result<DestinationMappingSettings, StorageError> {
     let mut settings = DestinationMappingSettings::DEFAULT;
     settings.platform = HostPlatform::from_u8(bytes[0]).ok_or(StorageError::InvalidLength)?;
@@ -280,6 +314,11 @@ fn decode_global_settings(bytes: &[u8]) -> Result<GlobalSettings, StorageError> 
         button_very_long_action: bytes[7],
         log_level: bytes[8],
     };
+    validate_global_settings(settings)?;
+    Ok(settings)
+}
+
+fn validate_global_settings(settings: GlobalSettings) -> Result<(), StorageError> {
     if settings.boot_target > 4
         || settings.switch_release_delay_ms > 1000
         || settings.button_short_action > 3
@@ -289,7 +328,7 @@ fn decode_global_settings(bytes: &[u8]) -> Result<GlobalSettings, StorageError> 
     {
         return Err(StorageError::InvalidLength);
     }
-    Ok(settings)
+    Ok(())
 }
 
 fn encode_input_settings(settings: InputSettings, out: &mut [u8]) {
@@ -336,6 +375,11 @@ fn decode_input_settings(bytes: &[u8]) -> Result<InputSettings, StorageError> {
         };
         offset += 4;
     }
+    validate_input_settings(settings)?;
+    Ok(settings)
+}
+
+fn validate_input_settings(settings: InputSettings) -> Result<(), StorageError> {
     if !(10..=400).contains(&settings.mouse_sensitivity_percent)
         || !(10..=400).contains(&settings.scroll_multiplier_percent)
         || settings
@@ -345,7 +389,7 @@ fn decode_input_settings(bytes: &[u8]) -> Result<InputSettings, StorageError> {
     {
         return Err(StorageError::InvalidLength);
     }
-    Ok(settings)
+    Ok(())
 }
 
 fn encode_input_profile(profile: &InputProfile, out: &mut [u8]) {
@@ -517,6 +561,35 @@ fn read_u64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_version_is_rejected_even_with_a_matching_crc() {
+        let mut image = encode_storage_image(&StorageState::new(u32::MAX)).unwrap();
+        write_u16(&mut image[4..6], 2);
+        let crc = crc32_without_header_crc(&image[..STORAGE_HEADER_LEN + STORAGE_BODY_PREFIX_LEN]);
+        write_u32(&mut image[12..16], crc);
+        assert_eq!(
+            decode_storage_image(&image),
+            Err(StorageError::UnsupportedVersion)
+        );
+    }
+
+    #[test]
+    fn codec_rejects_an_invalid_snapshot_before_it_can_be_written() {
+        let mut state = StorageState::new(2);
+        state.global_settings.log_level = u8::MAX;
+        assert_eq!(
+            encode_storage_image(&state),
+            Err(StorageError::InvalidLength)
+        );
+    }
+
+    #[test]
+    fn v1_record_checks_the_zero_padding_written_by_the_encoder() {
+        let mut image = encode_storage_image(&StorageState::new(2)).unwrap();
+        image[STORAGE_IMAGE_LEN - 1] = 0xff;
+        assert!(decode_storage_image(&image).is_err());
+    }
 
     #[test]
     fn storage_image_round_trips_profiles_cccd_and_last_active_host() {

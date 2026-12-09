@@ -32,6 +32,17 @@ class ReleaseVersionValidationTests(unittest.TestCase):
         errors = validate(root, "v1.2.3")
         self.assertEqual(len(errors), len(MANIFESTS) + 1)
 
+    def test_reports_device_firmware_version_mismatch(self) -> None:
+        root = self.make_repository()
+        (root / "device-firmware/Cargo.toml").write_text(
+            '[package]\nname = "hidshift-device-firmware"\nversion = "1.2.2"\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            validate(root, "v1.2.3"),
+            ["device-firmware/Cargo.toml: expected 1.2.3, found 1.2.2"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

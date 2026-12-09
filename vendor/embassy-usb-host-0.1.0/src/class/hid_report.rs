@@ -102,11 +102,11 @@ pub mod flags {
 
 /// A single logical field decoded from a HID report descriptor.
 ///
-/// Fields that share a usage page / page range but represent a **single control**
-/// (axes, single-bit buttons with individual usages) have `count == 1`.
-/// Fields that cover a **range** of usages (e.g., buttons 1–16) have `count > 1`
-/// and sequential `usage_min..=usage_max`; use [`extract_u32`] / [`extract_bool`]
-/// with the appropriate element index.
+/// A Variable field (e.g., buttons 1–16) assigns usages from
+/// `usage_min..=usage_max` to consecutive elements. A Variable with equal
+/// bounds can hold multiple elements of the same usage. An Array's range
+/// describes the usages its elements select. Use [`extract_u32`] or
+/// [`extract_bool`] with the appropriate element index.
 ///
 /// [`extract_u32`]: ReportField::extract_u32
 /// [`extract_bool`]: ReportField::extract_bool
@@ -130,7 +130,7 @@ pub struct ReportField {
     pub count: u16,
     /// Logical minimum (signed).
     pub logical_min: i32,
-    /// Logical maximum (signed).
+    /// Logical maximum. When the minimum is nonnegative, read these bits as `u32`.
     pub logical_max: i32,
     /// Input item flags — see the [`flags`] module.
     pub flags: u8,
@@ -154,11 +154,12 @@ impl ReportField {
         self.logical_min < 0
     }
 
-    /// For a range field, return the element index (0-based) corresponding to `usage`.
-    /// Returns `None` if `usage` is outside `usage_min..=usage_max`.
+    /// Return the first element index (0-based) corresponding to `usage`.
+    /// Returns `None` if the usage is outside the range or has no element.
     pub fn index_of_usage(&self, usage: u16) -> Option<usize> {
         if usage >= self.usage_min && usage <= self.usage_max {
-            Some((usage - self.usage_min) as usize)
+            let index = usize::from(usage - self.usage_min);
+            (index < usize::from(self.count)).then_some(index)
         } else {
             None
         }
@@ -167,27 +168,29 @@ impl ReportField {
     /// Extract the `index`-th element as an unsigned integer from `report_payload`.
     ///
     /// `report_payload` is the raw report bytes **without** any leading report-ID byte.
-    /// Returns `None` if `index >= count` or the buffer is too short.
+    /// Returns `None` if the index, field width, or buffer length is out of bounds.
     pub fn extract_u32(&self, report_payload: &[u8], index: usize) -> Option<u32> {
-        if index >= self.count as usize {
+        if index >= usize::from(self.count) {
             return None;
         }
-        let bit_start = self.bit_offset as usize + index * (self.bit_size as usize);
-        extract_bits(report_payload, bit_start, self.bit_size as usize)
+        let width = usize::from(self.bit_size);
+        let bit_start = usize::try_from(self.bit_offset)
+            .ok()?
+            .checked_add(index.checked_mul(width)?)?;
+        extract_bits(report_payload, bit_start, width)
     }
 
     /// Extract the `index`-th element as a **signed** integer.
     ///
     /// Sign-extends from `bit_size` bits when `logical_min < 0`.
+    /// Returns `None` if an unsigned value exceeds `i32::MAX`.
     pub fn extract_i32(&self, report_payload: &[u8], index: usize) -> Option<i32> {
         let raw = self.extract_u32(report_payload, index)?;
-        if self.is_signed() && self.bit_size < 32 {
-            let sign_bit = 1u32 << (self.bit_size - 1);
-            if raw & sign_bit != 0 {
-                return Some((raw | !((sign_bit << 1).wrapping_sub(1))) as i32);
-            }
+        if self.is_signed() {
+            let shift = 32 - self.bit_size;
+            return Some(((raw << shift) as i32) >> shift);
         }
-        Some(raw as i32)
+        i32::try_from(raw).ok()
     }
 
     /// Extract the `index`-th element as a `bool` (non-zero ⇒ true).
@@ -202,14 +205,11 @@ fn extract_bits(data: &[u8], bit_offset: usize, bit_count: usize) -> Option<u32>
         return None;
     }
     let byte_start = bit_offset / 8;
-    let byte_end = (bit_offset + bit_count + 7) / 8;
-    if byte_end > data.len() {
-        return None;
-    }
+    let byte_end = bit_offset.checked_add(bit_count)?.div_ceil(8);
     // Accumulate up to 5 bytes into a u64 (a 32-bit field can span 5 bytes).
     let mut val = 0u64;
-    for i in 0..(byte_end - byte_start) {
-        val |= (data[byte_start + i] as u64) << (i * 8);
+    for (i, &byte) in data.get(byte_start..byte_end)?.iter().enumerate() {
+        val |= u64::from(byte) << (i * 8);
     }
     val >>= bit_offset % 8;
     val &= (1u64 << bit_count) - 1;
@@ -217,6 +217,26 @@ fn extract_bits(data: &[u8], bit_offset: usize, bit_count: usize) -> Option<u32>
 }
 
 // ── Parsed descriptor ─────────────────────────────────────────────────────────
+
+/// Why an Input report layout could not be parsed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ParseError {
+    /// The descriptor ends within a short or long item.
+    TruncatedItem,
+    /// An item value, collection, or usage range is malformed.
+    InvalidItem,
+    /// A Report ID is zero or out of range, or numbered and unnumbered reports are mixed.
+    InvalidReportId,
+    /// Global Push/Pop items are unbalanced or exceed the four-entry stack.
+    GlobalStack,
+    /// The Input size, count, or end offset exceeds the field representation.
+    ReportLayoutOverflow,
+    /// The Input layout requires more than the requested number of fields.
+    TooManyFields,
+    /// An Input uses alternate usage sets or an Array with a noncontiguous usage mapping.
+    UnsupportedUsages,
+}
 
 /// Parsed HID report descriptor.
 ///
@@ -236,179 +256,202 @@ pub struct ReportDescriptor<const N: usize> {
 impl<const N: usize> ReportDescriptor<N> {
     /// Parse a raw HID report descriptor byte slice.
     ///
-    /// Fields beyond the `N`-th are silently dropped — increase `N` if needed.
+    /// Returns an empty layout on error. Use [`Self::try_parse`] to diagnose
+    /// malformed descriptors, unsupported layouts, or insufficient field capacity.
     pub fn parse(descriptor: &[u8]) -> Self {
+        Self::try_parse(descriptor).unwrap_or_else(|_| Self::empty())
+    }
+
+    /// Parse a complete descriptor, returning an error if its Input layout cannot be represented.
+    pub fn try_parse(descriptor: &[u8]) -> Result<Self, ParseError> {
         let mut global = GlobalState::default();
-        let mut local = LocalState::default();
-        let mut stack = [GlobalState::DEFAULT; 4];
-        let mut stack_depth: usize = 0;
+        let mut stack = [GlobalState::default(); 4];
+        let mut stack_depth = 0usize;
+        let mut collection_depth = 0usize;
+        let mut saw_unnumbered_report = false;
+        let mut result = Self::empty();
+        let mut offsets = [0u32; 256];
 
-        // Per-report-ID bit offsets for Input fields.
-        // Index 0 is always for report_id = 0 (no report IDs used).
-        let mut offsets: [(u8, u32); 16] = [(0, 0); 16];
-        let mut offset_count: usize = 1;
-
-        let mut result = ReportDescriptor {
-            fields: [const { None }; N],
-            count: 0,
-            has_report_ids: false,
-        };
-
-        for item in ItemIter::new(descriptor) {
+        let mut items = ItemIter::new(descriptor);
+        let mut locals = descriptor;
+        while let Some(item) = items.next()? {
             match (item.item_type, item.tag) {
-                // ── Global items ──────────────────────────────────────────
-                (1, 0) => global.usage_page = item.data as u16,
-                (1, 1) => global.logical_min = item.data_signed,
-                (1, 2) => global.logical_max = item.data_signed,
-                (1, 7) => global.report_size = item.data as u8,
-                (1, 8) => {
-                    global.report_id = item.data as u8;
-                    result.has_report_ids = true;
-                    let id = global.report_id;
-                    if !offsets[..offset_count].iter().any(|(i, _)| *i == id) && offset_count < 16 {
-                        offsets[offset_count] = (id, 0);
-                        offset_count += 1;
-                    }
+                (1, 0) => {
+                    global.usage_page =
+                        u16::try_from(item.value.data).map_err(|_| ParseError::InvalidItem)?
                 }
-                (1, 9) => global.report_count = item.data as u16,
-                (1, 10) => {
-                    // Push
-                    if stack_depth < stack.len() {
-                        stack[stack_depth] = global.clone();
-                        stack_depth += 1;
+                (1, 1) => global.logical_min = item.value.signed(),
+                (1, 2) => global.logical_max = item.value,
+                (1, 7) => global.report_size = item.value.data,
+                (1, 8) => {
+                    global.report_id =
+                        u8::try_from(item.value.data).map_err(|_| ParseError::InvalidReportId)?;
+                    if global.report_id == 0 || saw_unnumbered_report {
+                        return Err(ParseError::InvalidReportId);
                     }
+                    result.has_report_ids = true;
+                }
+                (1, 9) => global.report_count = Some(item.value.data),
+                (1, 10) => {
+                    if item.value.size != 0 {
+                        return Err(ParseError::InvalidItem);
+                    }
+                    *stack.get_mut(stack_depth).ok_or(ParseError::GlobalStack)? = global;
+                    stack_depth += 1;
                 }
                 (1, 11) => {
-                    // Pop
-                    if stack_depth > 0 {
-                        stack_depth -= 1;
-                        global = stack[stack_depth].clone();
+                    if item.value.size != 0 {
+                        return Err(ParseError::InvalidItem);
                     }
+                    stack_depth = stack_depth.checked_sub(1).ok_or(ParseError::GlobalStack)?;
+                    global = stack[stack_depth];
                 }
-
-                // ── Local items ───────────────────────────────────────────
-                (2, 0) => {
-                    // Usage (may encode page in high 16 bits for extended usages)
-                    let (page, u) = if item.size > 2 {
-                        ((item.data >> 16) as u16, (item.data & 0xFFFF) as u16)
-                    } else {
-                        (0, item.data as u16)
-                    };
-                    if local.usage_count < local.usages.len() {
-                        // Pack page into high 16 bits (0 means "use global page")
-                        local.usages[local.usage_count] = ((page as u32) << 16) | u as u32;
-                        local.usage_count += 1;
-                    }
-                }
-                (2, 1) => {
-                    local.usage_min = item.data as u16;
-                    local.has_usage_range = true;
-                }
-                (2, 2) => {
-                    local.usage_max = item.data as u16;
-                    local.has_usage_range = true;
-                }
-
-                // ── Main: Input ───────────────────────────────────────────
-                (0, 8) => {
-                    let item_flags = item.data as u8;
-                    let rc = global.report_count as usize;
-                    let rs = global.report_size;
-
-                    if rc > 0 && rs > 0 {
-                        // Advance the bit offset for this report_id, get the starting offset.
-                        let bit_offset = offsets[..offset_count]
-                            .iter_mut()
-                            .find(|(id, _)| *id == global.report_id)
-                            .map(|(_, off)| {
-                                let start = *off;
-                                *off += rc as u32 * rs as u32;
-                                start
-                            })
-                            .unwrap_or(0);
-
-                        // Decide how to emit fields.
-                        // Rule: expand a Variable field into per-usage individual fields when
-                        // we have an explicit usage list that exactly matches the count.
-                        // This correctly handles non-sequential usages (e.g. X/Y/Z/Rz axes).
-                        let expand = (item_flags & flags::VARIABLE != 0)
-                            && local.usage_count > 0
-                            && local.usage_count == rc
-                            && local.usage_count <= local.usages.len();
-
-                        if expand {
-                            for (i, &packed) in local.usages[..local.usage_count].iter().enumerate() {
-                                if result.count >= N {
-                                    break;
-                                }
-                                let page = {
-                                    let p = (packed >> 16) as u16;
-                                    if p != 0 { p } else { global.usage_page }
-                                };
-                                let u = (packed & 0xFFFF) as u16;
-                                result.fields[result.count] = Some(ReportField {
-                                    report_id: global.report_id,
-                                    usage_page: page,
-                                    usage_min: u,
-                                    usage_max: u,
-                                    bit_offset: bit_offset + i as u32 * rs as u32,
-                                    bit_size: rs,
-                                    count: 1,
-                                    logical_min: global.logical_min,
-                                    logical_max: global.logical_max,
-                                    flags: item_flags,
-                                });
-                                result.count += 1;
-                            }
-                        } else if result.count < N {
-                            // Emit one field group (range-based or constant/array).
-                            let (page, umin, umax) = if local.has_usage_range {
-                                (global.usage_page, local.usage_min, local.usage_max)
-                            } else if local.usage_count > 0 {
-                                let first = local.usages[0];
-                                let last = local.usages[local.usage_count - 1];
-                                let p = {
-                                    let hp = (first >> 16) as u16;
-                                    if hp != 0 { hp } else { global.usage_page }
-                                };
-                                (p, (first & 0xFFFF) as u16, (last & 0xFFFF) as u16)
-                            } else {
-                                (global.usage_page, 0, 0)
-                            };
-                            result.fields[result.count] = Some(ReportField {
-                                report_id: global.report_id,
-                                usage_page: page,
-                                usage_min: umin,
-                                usage_max: umax,
-                                bit_offset,
-                                bit_size: rs,
-                                count: rc as u16,
-                                logical_min: global.logical_min,
-                                logical_max: global.logical_max,
-                                flags: item_flags,
-                            });
-                            result.count += 1;
+                (0, 8..=9 | 11) if global.report_count != Some(0) => {
+                    if global.report_id == 0 {
+                        if result.has_report_ids {
+                            return Err(ParseError::InvalidReportId);
                         }
+                        saw_unnumbered_report = true;
                     }
-                    local = LocalState::default();
+                    if item.tag == 8 {
+                        let offset = &mut offsets[usize::from(global.report_id)];
+                        let local_items = &locals[..locals.len() - items.remaining.len()];
+                        result.add_input(global, item.value.data as u8, local_items, offset)?;
+                    }
                 }
-
-                // ── Main: Output / Feature — advance offsets, ignore ──────
-                // (We only care about Input fields for device→host reading.)
-                (0, 9) | (0, 11) => {
-                    local = LocalState::default();
+                (0, 10) => collection_depth += 1,
+                (0, 12) => {
+                    if item.value.size != 0 {
+                        return Err(ParseError::InvalidItem);
+                    }
+                    collection_depth = collection_depth
+                        .checked_sub(1)
+                        .ok_or(ParseError::InvalidItem)?;
                 }
-
-                // ── Main: Collection / End Collection ─────────────────────
-                (0, 10) | (0, 12) => {
-                    local = LocalState::default();
-                }
-
                 _ => {}
+            }
+
+            if item.item_type == 0 {
+                // Every Main item consumes the preceding Local items.
+                locals = items.remaining;
             }
         }
 
-        result
+        if stack_depth != 0 {
+            return Err(ParseError::GlobalStack);
+        }
+        if collection_depth != 0 {
+            return Err(ParseError::InvalidItem);
+        }
+        Ok(result)
+    }
+
+    fn empty() -> Self {
+        Self {
+            fields: [const { None }; N],
+            count: 0,
+            has_report_ids: false,
+        }
+    }
+
+    fn add_input(
+        &mut self,
+        global: GlobalState,
+        flags: u8,
+        local_items: &[u8],
+        offset: &mut u32,
+    ) -> Result<(), ParseError> {
+        let bit_size =
+            u8::try_from(global.report_size).map_err(|_| ParseError::ReportLayoutOverflow)?;
+        let count = global.report_count.ok_or(ParseError::InvalidItem)?;
+        let count = u16::try_from(count).map_err(|_| ParseError::ReportLayoutOverflow)?;
+        if bit_size == 0 {
+            return Err(ParseError::InvalidItem);
+        }
+        let width = u32::from(bit_size);
+        let mut field = ReportField {
+            report_id: global.report_id,
+            usage_page: global.usage_page,
+            usage_min: 0,
+            usage_max: 0,
+            bit_offset: *offset,
+            bit_size,
+            count,
+            logical_min: global.logical_min,
+            logical_max: global.logical_max(),
+            flags,
+        };
+        *offset = offset
+            .checked_add(width * u32::from(count))
+            .ok_or(ParseError::ReportLayoutOverflow)?;
+
+        if field.is_constant() {
+            return self.push_field(field);
+        }
+
+        // Local usages take the effective Usage Page at the Main item. Rescan
+        // this item's descriptor bytes to avoid a separate usage-list capacity.
+        let mut usages = UsageIter {
+            items: ItemIter::new(local_items),
+            page: global.usage_page,
+        };
+        let Some(mut range) = usages.next()? else {
+            return self.push_field(field);
+        };
+        if !field.is_variable() {
+            // Each array selector indexes the usage list. A single field can
+            // express only a contiguous range on one page.
+            while let Some(next) = usages.next()? {
+                if range.page != next.page || range.max.checked_add(1) != Some(next.min) {
+                    return Err(ParseError::UnsupportedUsages);
+                }
+                range.max = next.max;
+            }
+            field.usage_page = range.page;
+            field.usage_min = range.min;
+            field.usage_max = range.max;
+            return self.push_field(field);
+        }
+
+        let mut remaining = count;
+        loop {
+            let next = usages.next()?;
+            let range_len = u32::from(range.max) - u32::from(range.min) + 1;
+            let used = range_len.min(u32::from(remaining)) as u16;
+            if used != 0 {
+                field.usage_page = range.page;
+                field.usage_min = range.min;
+                field.usage_max = range.min + (used - 1);
+                // The final usage repeats when it has more elements than usages.
+                field.count = if next.is_none() && used == 1 {
+                    remaining
+                } else {
+                    used
+                };
+                self.push_field(field.clone())?;
+                // Each advance stays within the checked end offset above.
+                field.bit_offset += width * u32::from(field.count);
+                remaining -= field.count;
+            }
+            let Some(next) = next else { break };
+            range = next;
+        }
+
+        if remaining != 0 {
+            field.usage_min = field.usage_max;
+            field.count = remaining;
+            self.push_field(field)?;
+        }
+        Ok(())
+    }
+
+    fn push_field(&mut self, field: ReportField) -> Result<(), ParseError> {
+        *self
+            .fields
+            .get_mut(self.count)
+            .ok_or(ParseError::TooManyFields)? = Some(field);
+        self.count += 1;
+        Ok(())
     }
 
     /// Iterate over all parsed Input fields (skips empty slots).
@@ -416,13 +459,13 @@ impl<const N: usize> ReportDescriptor<N> {
         self.fields[..self.count].iter().filter_map(|f| f.as_ref())
     }
 
-    /// Find the Input field whose usage range contains `usage` on the given
+    /// Find the non-padding Input field whose usage range contains `usage` on the given
     /// `usage_page`, for the given `report_id`.
     ///
     /// Returns a reference to the field and the element index within it.
     pub fn find(&self, report_id: u8, page: u16, usage: u16) -> Option<(&ReportField, usize)> {
         self.fields().find_map(|f| {
-            if f.report_id == report_id && f.usage_page == page {
+            if !f.is_constant() && f.report_id == report_id && f.usage_page == page {
                 f.index_of_usage(usage).map(|idx| (f, idx))
             } else {
                 None
@@ -456,7 +499,13 @@ impl<const N: usize> ReportDescriptor<N> {
 
     /// Extract a **boolean** value for the given usage (non-zero ⇒ `true`).
     /// Convenient for button fields.
-    pub fn extract_bool(&self, report: &[u8], report_id: u8, page: u16, usage: u16) -> Option<bool> {
+    pub fn extract_bool(
+        &self,
+        report: &[u8],
+        report_id: u8,
+        page: u16,
+        usage: u16,
+    ) -> Option<bool> {
         let payload = self.payload(report, report_id)?;
         let (field, idx) = self.find(report_id, page, usage)?;
         field.extract_bool(payload, idx)
@@ -477,137 +526,476 @@ impl<const N: usize> ReportDescriptor<N> {
 
 // ── Internal parsing state ────────────────────────────────────────────────────
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Default)]
 struct GlobalState {
     usage_page: u16,
     logical_min: i32,
-    logical_max: i32,
-    report_size: u8,
+    logical_max: ItemValue,
+    report_size: u32,
     report_id: u8,
-    report_count: u16,
+    report_count: Option<u32>,
 }
 
 impl GlobalState {
-    const DEFAULT: Self = Self {
-        usage_page: 0,
-        logical_min: 0,
-        logical_max: 0,
-        report_size: 0,
-        report_id: 0,
-        report_count: 0,
-    };
-}
-
-impl Default for GlobalState {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-struct LocalState {
-    /// Packed usages: high 16 bits = page (0 ⇒ use global page), low 16 bits = usage.
-    usages: [u32; 16],
-    usage_count: usize,
-    usage_min: u16,
-    usage_max: u16,
-    has_usage_range: bool,
-}
-
-impl Default for LocalState {
-    fn default() -> Self {
-        Self {
-            usages: [0; 16],
-            usage_count: 0,
-            usage_min: 0,
-            usage_max: 0,
-            has_usage_range: false,
+    fn logical_max(self) -> i32 {
+        if self.logical_min < 0 {
+            self.logical_max.signed()
+        } else {
+            self.logical_max.data as i32
         }
     }
 }
 
-// ── HID descriptor item iterator ──────────────────────────────────────────────
+struct Usage {
+    page: u16,
+    id: u16,
+    extended: bool,
+}
+
+struct UsageRange {
+    page: u16,
+    min: u16,
+    max: u16,
+}
+
+struct UsageIter<'a> {
+    items: ItemIter<'a>,
+    page: u16,
+}
+
+impl UsageIter<'_> {
+    fn next(&mut self) -> Result<Option<UsageRange>, ParseError> {
+        let mut minimum: Option<Usage> = None;
+        while let Some(item) = self.items.next()? {
+            if item.item_type != 2 {
+                continue;
+            }
+            match item.tag {
+                0 if minimum.is_none() => {
+                    let usage = item.value.usage(self.page);
+                    return Ok(Some(UsageRange {
+                        page: usage.page,
+                        min: usage.id,
+                        max: usage.id,
+                    }));
+                }
+                1 if minimum.is_none() => minimum = Some(item.value.usage(self.page)),
+                2 => {
+                    let min = minimum.ok_or(ParseError::InvalidItem)?;
+                    let max = item.value.usage(self.page);
+                    if min.page != max.page || min.id > max.id || min.extended != max.extended {
+                        return Err(ParseError::InvalidItem);
+                    }
+                    return Ok(Some(UsageRange {
+                        page: min.page,
+                        min: min.id,
+                        max: max.id,
+                    }));
+                }
+                0 | 1 => return Err(ParseError::InvalidItem),
+                10 => return Err(ParseError::UnsupportedUsages),
+                _ => {}
+            }
+        }
+        if minimum.is_some() {
+            return Err(ParseError::InvalidItem);
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ItemValue {
+    data: u32,
+    size: usize,
+}
+
+impl ItemValue {
+    fn signed(self) -> i32 {
+        match self.size {
+            1 => self.data as i8 as i32,
+            2 => self.data as i16 as i32,
+            _ => self.data as i32,
+        }
+    }
+
+    fn usage(self, default_page: u16) -> Usage {
+        let extended = self.size == 4;
+        Usage {
+            page: if extended {
+                (self.data >> 16) as u16
+            } else {
+                default_page
+            },
+            id: self.data as u16,
+            extended,
+        }
+    }
+}
 
 struct Item {
     item_type: u8, // 0 = Main, 1 = Global, 2 = Local
     tag: u8,
-    data: u32,        // unsigned interpretation
-    data_signed: i32, // sign-extended interpretation
-    size: u8,         // data byte count (0, 1, 2, or 4)
+    value: ItemValue,
 }
 
 struct ItemIter<'a> {
-    bytes: &'a [u8],
-    pos: usize,
+    remaining: &'a [u8],
 }
 
 impl<'a> ItemIter<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+        Self { remaining: bytes }
     }
-}
 
-impl<'a> Iterator for ItemIter<'a> {
-    type Item = Item;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.pos >= self.bytes.len() {
-                return None;
-            }
-            let prefix = self.bytes[self.pos];
-            self.pos += 1;
-
-            // Long item (prefix == 0xFE): skip entirely.
-            if prefix == 0xFE {
-                if self.pos >= self.bytes.len() {
-                    return None;
-                }
-                let data_size = self.bytes[self.pos] as usize;
-                self.pos += 2 + data_size; // skip bDataSize + bLongItemTag + data
+    fn next(&mut self) -> Result<Option<Item>, ParseError> {
+        while let Some((&prefix, tail)) = self.remaining.split_first() {
+            if prefix == 0xfe {
+                let size = usize::from(*tail.first().ok_or(ParseError::TruncatedItem)?);
+                self.remaining = tail.get(2 + size..).ok_or(ParseError::TruncatedItem)?;
                 continue;
             }
 
-            let size: usize = match prefix & 0x03 {
-                0 => 0,
-                1 => 1,
-                2 => 2,
-                3 => 4,
-                _ => unreachable!(),
-            };
-            let item_type = (prefix >> 2) & 0x03;
-            let tag = (prefix >> 4) & 0x0F;
-
-            if self.pos + size > self.bytes.len() {
-                return None;
-            }
-
-            let (data, data_signed) = match size {
-                0 => (0u32, 0i32),
-                1 => (self.bytes[self.pos] as u32, self.bytes[self.pos] as i8 as i32),
-                2 => {
-                    let v = u16::from_le_bytes([self.bytes[self.pos], self.bytes[self.pos + 1]]);
-                    (v as u32, v as i16 as i32)
-                }
-                4 => {
-                    let v = u32::from_le_bytes([
-                        self.bytes[self.pos],
-                        self.bytes[self.pos + 1],
-                        self.bytes[self.pos + 2],
-                        self.bytes[self.pos + 3],
-                    ]);
-                    (v, v as i32)
-                }
-                _ => unreachable!(),
-            };
-            self.pos += size;
-
-            return Some(Item {
-                item_type,
-                tag,
-                data,
-                data_signed,
-                size: size as u8,
-            });
+            let size = [0, 1, 2, 4][usize::from(prefix & 3)];
+            let (value, remaining) = tail
+                .split_at_checked(size)
+                .ok_or(ParseError::TruncatedItem)?;
+            let mut bytes = [0; 4];
+            bytes[..size].copy_from_slice(value);
+            self.remaining = remaining;
+            return Ok(Some(Item {
+                item_type: (prefix >> 2) & 3,
+                tag: prefix >> 4,
+                value: ItemValue {
+                    data: u32::from_le_bytes(bytes),
+                    size,
+                },
+            }));
         }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE_BYTE_FIELD: [u8; 10] = [0x05, 1, 0x75, 8, 0x95, 1, 0x09, 0x30, 0x81, 2];
+
+    fn rejects<const N: usize>(descriptor: &[u8], error: ParseError) {
+        assert_eq!(
+            ReportDescriptor::<N>::try_parse(descriptor).unwrap_err(),
+            error
+        );
+        let layout = ReportDescriptor::<N>::parse(descriptor);
+        assert_eq!(layout.fields().count(), 0);
+        assert!(!layout.has_report_ids);
+    }
+
+    #[test]
+    fn field_capacity_is_checked_for_groups_and_explicit_usages() {
+        rejects::<0>(&ONE_BYTE_FIELD, ParseError::TooManyFields);
+        let bytes = [
+            0x75, 8, 0x95, 2, 0x09, 1, 0x09, 3, 0x81, 2, // Two discrete variables
+            0x81, 1, // Padding consumes another stored field
+        ];
+        rejects::<1>(&bytes, ParseError::TooManyFields);
+        rejects::<2>(&bytes, ParseError::TooManyFields);
+        assert_eq!(
+            ReportDescriptor::<3>::try_parse(&bytes)
+                .unwrap()
+                .fields()
+                .count(),
+            3
+        );
+        assert_eq!(
+            ReportDescriptor::<0>::try_parse(&[])
+                .unwrap()
+                .fields()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn full_report_id_space_keeps_independent_offsets() {
+        let mut bytes = [0; 4 + 8 * 255];
+        bytes[..4].copy_from_slice(&[0x75, 8, 0x95, 1]);
+        let (first, second) = bytes[4..].split_at_mut(4 * 255);
+        for (index, (a, b)) in first
+            .chunks_exact_mut(4)
+            .zip(second.chunks_exact_mut(4))
+            .enumerate()
+        {
+            let id = (index + 1) as u8;
+            a.copy_from_slice(&[0x85, id, 0x81, 1]);
+            b.copy_from_slice(&[0x85, id, 0x81, 2]);
+        }
+
+        let layout = ReportDescriptor::<510>::try_parse(&bytes).unwrap();
+        assert!(layout.has_report_ids);
+        for (index, field) in layout.fields().enumerate() {
+            assert_eq!(field.report_id, (index % 255 + 1) as u8);
+            assert_eq!(field.bit_offset, if index < 255 { 0 } else { 8 });
+        }
+        assert_eq!(layout.fields().count(), 510);
+        assert_eq!(layout.extract_u32(&[255, 0, 42], 255, 0, 0), Some(42));
+        assert_eq!(layout.extract_u32(&[254, 0, 42], 255, 0, 0), None);
+        assert_eq!(layout.extract_u32(&[255, 0], 255, 0, 0), None);
+        assert_eq!(layout.extract_u32(&[], 255, 0, 0), None);
+    }
+
+    #[test]
+    fn invalid_or_mixed_report_ids_are_rejected() {
+        for bytes in [
+            &[0x85, 0][..],
+            &[0x86, 1, 1], // Would have aliased ID 1
+            &[0x87, 0xff, 0xff, 0xff, 0xff],
+            &[0x75, 8, 0x95, 1, 0x81, 2, 0x85, 1],
+            &[0x75, 8, 0x95, 1, 0xa4, 0x85, 1, 0xb4, 0x81, 2],
+            &[0x75, 8, 0x95, 1, 0x91, 2, 0x85, 1],
+        ] {
+            rejects::<4>(bytes, ParseError::InvalidReportId);
+        }
+    }
+
+    #[test]
+    fn push_pop_restores_globals_without_rewinding_offsets() {
+        let bytes = [
+            0x05, 1, 0x75, 8, 0x95, 1, 0x85, 1, 0x15, 0x80, 0x25, 0x7f, 0x09, 0x30, 0x81, 2, 0xa4,
+            0xa4, 0xa4, 0xa4, // Fill the stack
+            0x05, 9, 0x75, 1, 0x95, 2, 0x85, 2, 0x15, 0, 0x25, 1, 0x19, 1, 0x29, 2, 0x81,
+            2, // Two numbered buttons
+            0xb4, 0xb4, 0xb4, 0xb4, 0x09, 0x31, 0x81, 2, // Y follows X on report 1
+        ];
+        let layout = ReportDescriptor::<3>::try_parse(&bytes).unwrap();
+        let (y, _) = layout.find(1, 1, 0x31).unwrap();
+        assert_eq!((y.bit_offset, y.bit_size, y.count), (8, 8, 1));
+        assert_eq!((y.logical_min, y.logical_max), (-128, 127));
+        assert_eq!(layout.extract_i32(&[1, 0, 0x80], 1, 1, 0x31), Some(-128));
+        assert_eq!(layout.extract_bool(&[2, 0b10], 2, 9, 2), Some(true));
+        rejects::<3>(&[0xa4; 5], ParseError::GlobalStack);
+        rejects::<3>(&[0xa4, 0xb4, 0xb4], ParseError::GlobalStack);
+        rejects::<3>(&[0xa4], ParseError::GlobalStack);
+        rejects::<3>(&[0xa5, 0], ParseError::InvalidItem);
+        rejects::<3>(&[0xa4, 0xb5, 0], ParseError::InvalidItem);
+    }
+
+    #[test]
+    fn truncation_is_an_error_even_after_a_complete_input() {
+        for suffix in [
+            &[0x75][..],
+            &[0x76, 1],
+            &[0x77, 1, 2, 3],
+            &[0xfe],
+            &[0xfe, 0],
+            &[0xfe, 2, 0x22, 1],
+            &[0xfe, 0xff, 0x22],
+        ] {
+            let mut bytes = [0; 14];
+            bytes[..10].copy_from_slice(&ONE_BYTE_FIELD);
+            bytes[10..10 + suffix.len()].copy_from_slice(suffix);
+            rejects::<1>(&bytes[..10 + suffix.len()], ParseError::TruncatedItem);
+        }
+
+        let bytes = [
+            0x75, 8, 0x95, 1, 0xfe, 2, 0x22, 0x85, 0, 0xfe, 0, 0x22, 0x80,
+        ];
+        let layout = ReportDescriptor::<1>::try_parse(&bytes).unwrap();
+        assert!(!layout.has_report_ids);
+        assert_eq!(layout.fields().count(), 1); // Input with a zero-byte flag payload
+    }
+
+    #[test]
+    fn collections_and_main_items_consume_local_usages() {
+        let bytes = [
+            0x05, 1, 0x75, 8, 0x95, 1, 0x09, 0x02, 0xa1, 1, // Collection
+            0x09, 0x31, 0x91, 2, // Output
+            0x09, 0x32, 0xb1, 2, // Feature
+            0x09, 0x33, 0xd0, // Reserved Main tag
+            0x09, 0x30, 0x81, 2, 0xc0,
+        ];
+        let layout = ReportDescriptor::<1>::try_parse(&bytes).unwrap();
+        assert_eq!(layout.extract_u32(&[17], 0, 1, 0x30), Some(17));
+        rejects::<1>(&bytes[..bytes.len() - 1], ParseError::InvalidItem);
+        rejects::<1>(&[0xc0], ParseError::InvalidItem);
+        rejects::<1>(&[0xa1, 1, 0xc1, 0], ParseError::InvalidItem);
+    }
+
+    #[test]
+    fn report_dimensions_are_checked_before_narrowing() {
+        for bytes in [
+            &[0x76, 1, 1, 0x95, 1, 0x81, 2][..],
+            &[0x75, 8, 0x97, 1, 0, 1, 0, 0x81, 2],
+            &[
+                0x77, 0xff, 0xff, 0xff, 0xff, 0x97, 0xff, 0xff, 0xff, 0xff, 0x81, 2,
+            ],
+        ] {
+            rejects::<2>(bytes, ParseError::ReportLayoutOverflow);
+        }
+        rejects::<1>(&[0x75, 0, 0x95, 1, 0x81, 2], ParseError::InvalidItem);
+        rejects::<1>(&[0x75, 8, 0x81, 2], ParseError::InvalidItem);
+        rejects::<1>(&[0x07, 1, 0, 1, 0], ParseError::InvalidItem);
+        let bytes = [
+            0x75, 8, 0x95, 0, 0x09, 0x31, 0x81, 2, 0x95, 1, 0x09, 0x30, 0x81, 2,
+        ];
+        let layout = ReportDescriptor::<1>::try_parse(&bytes).unwrap();
+        assert_eq!(layout.extract_u32(&[23], 0, 0, 0x30), Some(23));
+    }
+
+    #[test]
+    fn accumulated_report_end_accepts_the_limit_and_rejects_overflow() {
+        let mut bytes = [0; 5 + 257 * 2 + 7 + 2];
+        bytes[..5].copy_from_slice(&[0x75, 255, 0x96, 255, 255]);
+        for input in bytes[5..519].chunks_exact_mut(2) {
+            input.copy_from_slice(&[0x81, 1]);
+        }
+        // 255 * (257 * 65535 + 514) equals u32::MAX.
+        bytes[519..].copy_from_slice(&[0x96, 2, 2, 0x81, 1, 0x75, 1, 0x81, 1]);
+        let layout = ReportDescriptor::<258>::try_parse(&bytes[..526]).unwrap();
+        let last = layout.fields().last().unwrap();
+        assert_eq!(
+            last.bit_offset + u32::from(last.bit_size) * u32::from(last.count),
+            u32::MAX
+        );
+        rejects::<259>(&bytes, ParseError::ReportLayoutOverflow);
+    }
+
+    #[test]
+    fn explicit_usages_beyond_sixteen_and_repeated_last_usage_keep_offsets() {
+        let mut bytes = [0; 4 + 18 * 2 + 2];
+        bytes[..4].copy_from_slice(&[0x75, 1, 0x95, 19]);
+        for (index, usage) in bytes[4..40].chunks_exact_mut(2).enumerate() {
+            usage.copy_from_slice(&[0x09, (index * 2 + 1) as u8]);
+        }
+        bytes[40..].copy_from_slice(&[0x81, 2]);
+        let layout = ReportDescriptor::<18>::try_parse(&bytes).unwrap();
+        for (index, field) in layout.fields().enumerate() {
+            assert_eq!(field.bit_offset, index as u32);
+            assert_eq!(field.usage_min, (index * 2 + 1) as u16);
+        }
+        assert_eq!(layout.fields().count(), 18);
+        let last = layout.fields().last().unwrap();
+        assert_eq!((last.usage_min, last.usage_max, last.count), (35, 35, 2));
+        assert_eq!(last.extract_bool(&[0, 0, 4], 1), Some(true));
+        rejects::<17>(&bytes, ParseError::TooManyFields);
+    }
+
+    #[test]
+    fn final_range_usage_repeats_in_one_group() {
+        let bytes = [0x75, 1, 0x95, 255, 0x19, 1, 0x29, 2, 0x81, 2];
+        let layout = ReportDescriptor::<2>::try_parse(&bytes).unwrap();
+        let repeated = layout.fields().last().unwrap();
+        assert_eq!(
+            (
+                repeated.bit_offset,
+                repeated.usage_min,
+                repeated.usage_max,
+                repeated.count
+            ),
+            (2, 2, 2, 253)
+        );
+    }
+
+    #[test]
+    fn range_usages_preserve_pages_and_stop_at_actual_element_count() {
+        let bytes = [
+            0x05, 1, 0x09, 4, 0x05,
+            9, // The short usage above takes this page at the Main item.
+            0x1b, 0xfe, 0xff, 0x0c, 0, 0x2b, 0xff, 0xff, 0x0c, 0, // Extended range
+            0x0b, 0x05, 0, 0, 0, // Explicit page zero
+            0x75, 1, 0x95, 4, 0x81, 2,
+        ];
+        let layout = ReportDescriptor::<3>::try_parse(&bytes).unwrap();
+        assert_eq!(layout.find(0, 9, 4).unwrap().0.bit_offset, 0);
+        let (consumer, index) = layout.find(0, 0x0c, 0xffff).unwrap();
+        assert_eq!((consumer.bit_offset, consumer.count, index), (1, 2, 1));
+        assert_eq!(layout.find(0, 0, 5).unwrap().0.bit_offset, 3);
+        let full_range = [0x75, 1, 0x95, 1, 0x19, 0, 0x2a, 255, 255, 0x81, 2];
+        let layout = ReportDescriptor::<1>::try_parse(&full_range).unwrap();
+        assert_eq!(layout.find(0, 0, 0).unwrap().0.usage_max, 0);
+        assert!(layout.find(0, 0, 1).is_none());
+    }
+
+    #[test]
+    fn malformed_ranges_and_unrepresentable_array_mappings_are_rejected() {
+        let prefix = [0x75, 8, 0x95, 1];
+        for (usages, error) in [
+            (&[0x19, 1][..], ParseError::InvalidItem),
+            (&[0x29, 1][..], ParseError::InvalidItem),
+            (&[0x19, 3, 0x29, 2][..], ParseError::InvalidItem),
+            (
+                &[0x1b, 1, 0, 1, 0, 0x2b, 3, 0, 2, 0][..],
+                ParseError::InvalidItem,
+            ),
+            (&[0x09, 1, 0x09, 3][..], ParseError::UnsupportedUsages),
+            (
+                &[0xa9, 1, 0x09, 1, 0xa9, 0][..],
+                ParseError::UnsupportedUsages,
+            ),
+        ] {
+            let mut bytes = [0; 16];
+            bytes[..4].copy_from_slice(&prefix);
+            bytes[4..4 + usages.len()].copy_from_slice(usages);
+            bytes[4 + usages.len()] = 0x80; // Array
+            rejects::<1>(&bytes[..5 + usages.len()], error);
+        }
+        let bytes = [0x75, 8, 0x95, 2, 0x09, 1, 0x19, 2, 0x29, 4, 0x80];
+        let layout = ReportDescriptor::<1>::try_parse(&bytes).unwrap();
+        let field = layout.fields().next().unwrap();
+        assert_eq!((field.usage_min, field.usage_max, field.count), (1, 4, 2));
+        assert_eq!(field.index_of_usage(2), Some(1));
+        assert_eq!(field.index_of_usage(3), None);
+    }
+
+    #[test]
+    fn unsigned_logical_maxima_and_signed_extraction_follow_the_minimum() {
+        let bytes = [
+            0x75, 8, 0x95, 1, 0x25, 0xff, 0x09, 1, 0x81, 2, // Unsigned 8-bit max
+            0x15, 0x80, 0x09, 2, 0x81, 2, // Same maximum item now interpreted as signed
+            0x15, 0, 0x26, 0xff, 0xff, 0x75, 16, 0x09, 3, 0x81, 2, 0x27, 0xff, 0xff, 0xff, 0xff,
+            0x75, 32, 0x09, 4, 0x81, 2,
+        ];
+        let layout = ReportDescriptor::<4>::try_parse(&bytes).unwrap();
+        for (field, expected) in layout.fields().zip([255, -1, 65535, u32::MAX as i32]) {
+            assert_eq!(field.logical_max, expected);
+        }
+        let report = [255; 8];
+        assert_eq!(layout.extract_i32(&report, 0, 0, 1), Some(255));
+        assert_eq!(layout.extract_i32(&report, 0, 0, 2), Some(-1));
+        assert_eq!(layout.extract_i32(&report, 0, 0, 3), Some(65535));
+        assert_eq!(layout.extract_i32(&report, 0, 0, 4), None);
+        assert_eq!(layout.extract_u32(&report, 0, 0, 4), Some(u32::MAX));
+    }
+
+    #[test]
+    fn extraction_handles_unaligned_values_and_out_of_bounds_fields() {
+        let mut field = ReportField {
+            report_id: 0,
+            usage_page: 0,
+            usage_min: 0,
+            usage_max: 1,
+            bit_offset: 7,
+            bit_size: 32,
+            count: 2,
+            logical_min: i32::MIN,
+            logical_max: i32::MAX,
+            flags: flags::VARIABLE,
+        };
+        assert_eq!(field.extract_i32(&[0, 0, 0, 0, 0x40], 0), Some(i32::MIN));
+        assert_eq!(field.extract_i32(&[0, 0, 0, 0], 0), None);
+        assert_eq!(field.extract_u32(&[0; 10], usize::MAX), None);
+        assert_eq!(extract_bits(&[0; 5], usize::MAX, 1), None);
+
+        field.bit_offset = u32::MAX;
+        assert_eq!(field.extract_u32(&[0; 10], 1), None);
+        for width in [0, 33, 255] {
+            field.bit_offset = 0;
+            field.bit_size = width;
+            assert_eq!(field.extract_i32(&[0; 40], 0), None);
+        }
+        field.bit_size = 1;
+        assert_eq!(field.extract_i32(&[1], 0), Some(-1));
+        assert_eq!(field.extract_i32(&[1], 1), Some(0));
     }
 }

@@ -1,37 +1,34 @@
 use super::connection::BleControlState;
-use super::gatt::Server;
 use super::{BLE_DEVICE_NAME, MANAGEMENT_SERVICE_UUID_LE};
 use crate::telemetry;
 use bt_hci::cmd::le::{LeAddDeviceToFilterAcceptList, LeClearFilterAcceptList};
 use bt_hci::controller::ControllerCmdSync;
 use core::future::pending;
-use hidshift::ble::connection::resolve_bonded_host;
 use hidshift::ids::HostId;
 use hidshift::storage::{StorageState, StoredAddressKind, StoredHostProfile};
 use hidshift::{BlePeerIdentity, bonded_peers_fit_accept_list};
 use trouble_host::prelude::*;
 
-fn connection_peer_identity<P>(conn: &GattConnection<'_, '_, P>) -> BlePeerIdentity
+fn connection_peer_identity<P>(conn: &Connection<'_, P>) -> BlePeerIdentity
 where
     P: PacketPool,
 {
-    let identity = conn.raw().peer_identity();
+    let identity = conn.peer_identity();
     BlePeerIdentity {
         peer_address: identity.bd_addr.into_inner(),
-        peer_address_kind: if conn.raw().peer_addr_kind() == AddrKind::RANDOM {
-            StoredAddressKind::Random
-        } else {
-            StoredAddressKind::Public
+        peer_address_kind: match conn.peer_addr_kind() {
+            AddrKind::RANDOM | AddrKind::RESOLVABLE_PRIVATE_OR_RANDOM => StoredAddressKind::Random,
+            _ => StoredAddressKind::Public,
         },
         peer_irk: identity.irk.map(|irk| irk.to_le_bytes()),
     }
 }
 
-pub(super) enum BleConnectionAdmission<'storage> {
+pub(super) enum BleConnectionAdmission {
     Accept {
         host_id: HostId,
         peer: BlePeerIdentity,
-        restored_host: Option<&'storage StoredHostProfile>,
+        restored_host: Option<StoredHostProfile>,
     },
     RejectUnknown,
     RejectBackoff {
@@ -39,29 +36,28 @@ pub(super) enum BleConnectionAdmission<'storage> {
     },
 }
 
-pub(super) fn admit_ble_connection<'storage, P>(
-    conn: &GattConnection<'_, '_, P>,
-    restored_state: Option<&'storage StorageState>,
+pub(super) fn admit_ble_connection<P>(
+    conn: &Connection<'_, P>,
     control: &BleControlState<'_>,
     now_ms: u64,
-) -> BleConnectionAdmission<'storage>
+) -> BleConnectionAdmission
 where
     P: PacketPool,
 {
     let peer = connection_peer_identity(conn);
-    if control.pairing_host() == Some(HostId(1))
-        && !telemetry::primary_pairing_peer_allowed(|| conn.raw().peer_address().into_inner())
-    {
-        return BleConnectionAdmission::RejectUnknown;
-    }
-
     // A live trouble-host runner owns its security-manager `RefCell`. Removing
     // a bond from that table concurrently can panic. Wait for the updated
     // storage snapshot to rebuild the stack before admitting a revoked peer.
     if control.peer_is_revoked(peer) {
         return BleConnectionAdmission::RejectUnknown;
     }
-    let restored_host = resolve_bonded_host(restored_state, peer);
+    let restored_host = control.bonded_host(peer);
+    if restored_host.is_none()
+        && control.pairing_host() == Some(HostId(1))
+        && !telemetry::primary_pairing_peer_allowed(|| conn.peer_address().into_inner())
+    {
+        return BleConnectionAdmission::RejectUnknown;
+    }
     if control.pairing_host().is_some()
         && restored_host.is_none()
         && let Some(remaining_ms) = control.pairing_backoff_remaining_ms(peer, now_ms)
@@ -75,10 +71,7 @@ where
     let Some(host_id) = resolved_host else {
         return BleConnectionAdmission::RejectUnknown;
     };
-    let reconnect_enabled = restored_state
-        .map(|state| state.global_settings.auto_reconnect)
-        .unwrap_or(true);
-    if control.pairing_allowed(host_id) || reconnect_enabled {
+    if control.pairing_allowed(host_id) || control.auto_reconnect() {
         let peer = restored_host
             .and_then(|host| host.bond)
             .map_or(peer, |bond| BlePeerIdentity {
@@ -96,12 +89,12 @@ where
     }
 }
 
-pub(super) fn reject_ble_connection<P>(conn: &GattConnection<'_, '_, P>)
+pub(super) fn reject_ble_connection<P>(conn: &Connection<'_, P>)
 where
     P: PacketPool,
 {
-    let _ = conn.raw().set_bondable(false);
-    conn.raw().disconnect();
+    let _ = conn.set_bondable(false);
+    conn.disconnect();
 }
 
 pub(super) async fn configure_ble_accept_list<C, P>(
@@ -153,27 +146,25 @@ where
     true
 }
 
-pub(super) async fn advertise_if_slot_available<'values, 'server, C>(
+pub(super) async fn advertise_if_slot_available<'values, C>(
     peripheral: &mut Peripheral<'values, C, DefaultPacketPool>,
-    server: &'server Server<'server>,
     should_advertise: bool,
     restrict_to_accept_list: bool,
-) -> Result<GattConnection<'values, 'server, DefaultPacketPool>, BleHostError<C::Error>>
+) -> Result<Connection<'values, DefaultPacketPool>, BleHostError<C::Error>>
 where
     C: Controller,
 {
     if should_advertise {
-        advertise_ble(peripheral, server, restrict_to_accept_list).await
+        advertise_ble(peripheral, restrict_to_accept_list).await
     } else {
         pending().await
     }
 }
 
-pub(super) async fn advertise_ble<'values, 'server, C>(
+pub(super) async fn advertise_ble<'values, C>(
     peripheral: &mut Peripheral<'values, C, DefaultPacketPool>,
-    server: &'server Server<'server>,
     restrict_to_accept_list: bool,
-) -> Result<GattConnection<'values, 'server, DefaultPacketPool>, BleHostError<C::Error>>
+) -> Result<Connection<'values, DefaultPacketPool>, BleHostError<C::Error>>
 where
     C: Controller,
 {
@@ -211,5 +202,5 @@ where
         .await?;
 
     log::debug!("firmware: waiting for BLE connection");
-    Ok(advertiser.accept().await?.with_attribute_server(server)?)
+    Ok(advertiser.accept().await?)
 }

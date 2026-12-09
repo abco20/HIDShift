@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use btleplug::api::{
     Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
@@ -52,57 +53,81 @@ pub struct NativeBluetooth {
 
 impl NativeBluetooth {
     pub async fn connect(manager: &BluetoothManager) -> Result<(Self, NotificationStream), String> {
-        let connection = Self::connect_transport(manager).await?;
-        let event = characteristic(&connection.peripheral, MANAGEMENT_EVENT_UUID)?;
-        let notifications = connection
-            .peripheral
-            .notifications()
-            .await
-            .map_err(|error| error.to_string())?;
-        connection
-            .peripheral
-            .subscribe(&connection.response)
-            .await
-            .map_err(|error| error.to_string())?;
-        connection
-            .peripheral
-            .subscribe(&event)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok((connection, Box::pin(notifications)))
-    }
-
-    async fn connect_transport(manager: &BluetoothManager) -> Result<Self, String> {
-        let adapter = first_adapter(manager).await?;
+        let adapter =
+            with_ble_timeout("Bluetooth adapter discovery", first_adapter(manager)).await?;
         let service = parse_uuid(MANAGEMENT_SERVICE_UUID)?;
-        let peripheral = if let Some(peripheral) = find_peripheral(&adapter, service, true).await? {
-            peripheral
-        } else {
+        let connected = with_ble_timeout(
+            "connected Bluetooth device discovery",
+            find_peripherals(&adapter, service, true),
+        )
+        .await?;
+        if let Ok(connection) = first_usable(connected, Self::open).await {
+            return Ok(connection);
+        }
+
+        with_ble_timeout("Bluetooth scan start", async {
             adapter
                 .start_scan(ScanFilter {
                     services: vec![service],
                 })
                 .await
-                .map_err(|error| error.to_string())?;
-            tokio::time::sleep(core::time::Duration::from_secs(2)).await;
-            let selected = find_peripheral(&adapter, service, false).await;
-            adapter
-                .stop_scan()
+                .map_err(|error| error.to_string())
+        })
+        .await?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let candidates = with_ble_timeout(
+            "Bluetooth scan results",
+            find_peripherals(&adapter, service, false),
+        )
+        .await;
+        let stop = with_ble_timeout("Bluetooth scan stop", async {
+            adapter.stop_scan().await.map_err(|error| error.to_string())
+        })
+        .await;
+        let candidates = candidates?;
+        stop?;
+        first_usable(candidates, Self::open).await
+    }
+
+    async fn open(peripheral: Peripheral) -> Result<(Self, NotificationStream), String> {
+        let (connection, notifications) = with_ble_timeout("Bluetooth management setup", async {
+            if !peripheral
+                .is_connected()
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                peripheral
+                    .connect()
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            let connection = services(peripheral).await?;
+            let notifications = connection
+                .peripheral
+                .notifications()
                 .await
                 .map_err(|error| error.to_string())?;
-            selected?.ok_or("HIDShift not found")?
-        };
-        if !peripheral
-            .is_connected()
+            connection
+                .peripheral
+                .subscribe(&connection.response)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok((connection, Box::pin(notifications) as NotificationStream))
+        })
+        .await?;
+        if let Ok(event) = characteristic(&connection.peripheral, MANAGEMENT_EVENT_UUID)
+            && let Err(error) = with_ble_timeout("Bluetooth event subscription", async {
+                connection
+                    .peripheral
+                    .subscribe(&event)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
             .await
-            .map_err(|error| error.to_string())?
         {
-            peripheral
-                .connect()
-                .await
-                .map_err(|error| error.to_string())?;
+            eprintln!("Bluetooth management event subscription failed: {error}");
         }
-        services(peripheral).await
+        Ok((connection, notifications))
     }
 
     pub async fn link_lost(&self) -> bool {
@@ -119,14 +144,14 @@ impl NativeBluetooth {
     pub async fn probe_local_host(manager: BluetoothManager) -> Result<Option<HostId>, String> {
         tokio::time::timeout(core::time::Duration::from_secs(3), async {
             let adapter = first_adapter(&manager).await?;
-            let Some(peripheral) =
-                find_peripheral(&adapter, parse_uuid(MANAGEMENT_SERVICE_UUID)?, true).await?
-            else {
+            let connected =
+                find_peripherals(&adapter, parse_uuid(MANAGEMENT_SERVICE_UUID)?, true).await?;
+            let [peripheral] = connected.as_slice() else {
                 return Ok(None);
             };
             // Wired management may identify an existing OS BLE link with a readback.
             // Changing CCCD here can interfere with a subsequent management session.
-            let connection = services(peripheral).await?;
+            let connection = services(peripheral.clone()).await?;
             probe_local_host_by_readback(
                 &connection.peripheral,
                 &connection.request,
@@ -151,11 +176,12 @@ async fn first_adapter(manager: &BluetoothManager) -> Result<Adapter, String> {
         .ok_or_else(|| "no Bluetooth adapter".to_string())
 }
 
-async fn find_peripheral(
+async fn find_peripherals(
     adapter: &Adapter,
     service: Uuid,
     connected_only: bool,
-) -> Result<Option<Peripheral>, String> {
+) -> Result<Vec<Peripheral>, String> {
+    let mut candidates = Vec::new();
     for peripheral in adapter
         .peripherals()
         .await
@@ -168,10 +194,36 @@ async fn find_peripheral(
             || properties.services.contains(&service))
             && (!connected_only || matches!(peripheral.is_connected().await, Ok(true)))
         {
-            return Ok(Some(peripheral));
+            candidates.push(peripheral);
         }
     }
-    Ok(None)
+    Ok(candidates)
+}
+
+async fn first_usable<T, U, Fut>(
+    candidates: impl IntoIterator<Item = T>,
+    mut open: impl FnMut(T) -> Fut,
+) -> Result<U, String>
+where
+    Fut: Future<Output = Result<U, String>>,
+{
+    let mut last_error = "HIDShift not found".into();
+    for candidate in candidates {
+        match open(candidate).await {
+            Ok(connection) => return Ok(connection),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+async fn with_ble_timeout<T>(
+    operation: &str,
+    future: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(Duration::from_secs(4), future)
+        .await
+        .map_err(|_| format!("{operation} timed out"))?
 }
 
 async fn services(peripheral: Peripheral) -> Result<NativeBluetooth, String> {
@@ -246,6 +298,22 @@ mod tests {
     use super::*;
     use futures_util::FutureExt;
     use std::cell::Cell;
+
+    #[test]
+    fn failed_candidate_does_not_hide_a_usable_peripheral() {
+        let attempted = std::cell::RefCell::new(Vec::new());
+        let result = first_usable([1, 2, 3], |candidate| {
+            attempted.borrow_mut().push(candidate);
+            std::future::ready(if candidate == 2 {
+                Ok(candidate)
+            } else {
+                Err("connection failed".into())
+            })
+        })
+        .now_or_never();
+        assert_eq!(result, Some(Ok(2)));
+        assert_eq!(attempted.into_inner(), [1, 2]);
+    }
 
     #[test]
     fn shared_value_is_created_once_and_reused() {

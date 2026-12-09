@@ -1,4 +1,6 @@
-use super::flash::{StorageSlotBackend, StorageWriteResult, persist_storage_state};
+use super::flash::{
+    StorageSlotBackend, StorageWriteResult, generation_is_newer_or_equal, persist_storage_state,
+};
 use super::schema::{StorageError, StorageState};
 
 pub const STORAGE_RETRY_BASE_MS: u64 = 1_000;
@@ -89,6 +91,11 @@ impl StoragePersistence {
     }
 
     pub fn stage(&mut self, state: StorageState, priority: StoragePersistPriority, now_ms: u64) {
+        if self.pending_state.as_ref().is_some_and(|pending| {
+            !generation_is_newer_or_equal(state.generation, pending.generation)
+        }) {
+            return;
+        }
         if self.retry_suspended
             && self
                 .pending_state
@@ -107,13 +114,18 @@ impl StoragePersistence {
             return;
         }
 
-        let new_deadline = now_ms.saturating_add(self.delay_for(merged_priority));
+        let delay = self.delay_for(merged_priority).min(i64::MAX as u64);
+        let new_deadline = now_ms.wrapping_add(delay);
         self.deadline_ms = Some(match self.deadline_ms {
             Some(current_deadline)
                 if previous_priority == Some(StoragePersistPriority::Critical)
                     || merged_priority != priority =>
             {
-                current_deadline.min(new_deadline)
+                if milliseconds_until(current_deadline, now_ms) <= delay {
+                    current_deadline
+                } else {
+                    new_deadline
+                }
             }
             _ => new_deadline,
         });
@@ -125,7 +137,7 @@ impl StoragePersistence {
 
     pub fn remaining_ms(&self, now_ms: u64) -> Option<u64> {
         self.deadline_ms
-            .map(|deadline| deadline.saturating_sub(now_ms))
+            .map(|deadline| milliseconds_until(deadline, now_ms))
     }
 
     pub fn persist_due<B: StorageSlotBackend>(
@@ -133,10 +145,7 @@ impl StoragePersistence {
         backend: &mut B,
         now_ms: u64,
     ) -> Result<Option<StorageWriteResult>, StorageError> {
-        let Some(deadline_ms) = self.deadline_ms else {
-            return Ok(None);
-        };
-        if now_ms < deadline_ms {
+        if self.remaining_ms(now_ms) != Some(0) {
             return Ok(None);
         }
         let Some(state) = self.pending_state.clone() else {
@@ -173,7 +182,7 @@ impl StoragePersistence {
     #[cfg(test)]
     fn overdue_ms(&self, now_ms: u64) -> Option<u64> {
         let deadline_ms = self.deadline_ms?;
-        Some(now_ms.saturating_sub(deadline_ms))
+        Some(milliseconds_until(now_ms, deadline_ms))
     }
 
     pub const fn consecutive_failures(&self) -> u8 {
@@ -203,7 +212,7 @@ impl StoragePersistence {
         let delay = STORAGE_RETRY_BASE_MS
             .saturating_mul(1u64.checked_shl(shift).unwrap_or(u64::MAX))
             .min(STORAGE_RETRY_MAX_MS);
-        self.deadline_ms = Some(now_ms.saturating_add(delay));
+        self.deadline_ms = Some(now_ms.wrapping_add(delay));
     }
 
     fn take_pending(&mut self) -> Option<StorageState> {
@@ -225,6 +234,11 @@ impl StoragePersistence {
             StoragePersistPriority::Lazy => self.lazy_delay_ms,
         }
     }
+}
+
+fn milliseconds_until(deadline: u64, now: u64) -> u64 {
+    // Deadlines are kept within half the clock's range so this works across rollover.
+    (deadline.wrapping_sub(now) as i64).max(0) as u64
 }
 
 impl StorageTaskPolicy {
@@ -278,6 +292,61 @@ mod tests {
     use super::super::flash::{StorageSlotIndex, restore_latest_storage_state, tests::TestBackend};
     use super::super::schema::STORAGE_IMAGE_LEN;
     use super::*;
+
+    #[test]
+    fn debounce_deadline_keeps_its_full_delay_through_clock_wrap() {
+        let mut persistence = StoragePersistence::new(100, 1_000);
+        let start = u64::MAX - 49;
+        persistence.stage(StorageState::new(1), StoragePersistPriority::Normal, start);
+        assert_eq!(persistence.remaining_ms(start), Some(100));
+        assert_eq!(persistence.remaining_ms(u64::MAX), Some(51));
+        assert_eq!(persistence.remaining_ms(49), Some(1));
+        assert_eq!(persistence.remaining_ms(50), Some(0));
+    }
+
+    #[test]
+    fn staging_older_generation_keeps_newer_snapshot_after_wrap() {
+        let mut backend = CountingBackend::empty();
+        let mut persistence = StoragePersistence::new(100, 1_000);
+        persistence.stage(StorageState::new(0), StoragePersistPriority::Normal, 100);
+        persistence.stage(
+            StorageState::new(u32::MAX),
+            StoragePersistPriority::Critical,
+            110,
+        );
+        assert_eq!(
+            persistence
+                .flush(&mut backend)
+                .unwrap()
+                .unwrap()
+                .state
+                .generation,
+            0
+        );
+    }
+
+    #[test]
+    fn write_retry_backoff_crosses_clock_wrap() {
+        let mut backend = FailOnceBackend::new();
+        let mut persistence = StoragePersistence::new(100, 1_000);
+        let start = u64::MAX - 499;
+        let state = StorageState::new(1);
+        persistence.stage(state.clone(), StoragePersistPriority::Critical, start);
+        assert_eq!(
+            persistence.persist_due(&mut backend, start),
+            Err(StorageError::FlashWrite)
+        );
+        assert_eq!(persistence.remaining_ms(u64::MAX), Some(501));
+        assert_eq!(persistence.persist_due(&mut backend, 499), Ok(None));
+        assert_eq!(
+            persistence
+                .persist_due(&mut backend, 500)
+                .unwrap()
+                .unwrap()
+                .state,
+            state
+        );
+    }
 
     #[test]
     fn storage_persistence_writes_only_after_debounce_deadline() {

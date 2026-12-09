@@ -197,6 +197,7 @@ pub enum StorageError {
     FlashErase,
     FlashWrite,
     FlashVerify,
+    StaleGeneration,
     Unavailable,
 }
 

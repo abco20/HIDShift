@@ -31,27 +31,8 @@ jobs:
           sudo apt-get update && sudo apt-get install --yes
           libayatana-appindicator3-dev libdbus-1-dev librsvg2-dev libssl-dev
           libudev-dev libusb-1.0-0-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config
-      - run: cargo test --locked --all-targets
-      - run: cargo test --locked --manifest-path vendor/embassy-usb-synopsys-otg-0.4.0/Cargo.toml --features host --lib
-      - run: cargo fmt --check
-      - run: cargo check --locked --lib
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked --manifest-path tools/hidshift-client/Cargo.toml
-      - run: cargo test --locked --manifest-path manager-ui/Cargo.toml
-      - run: cargo test --locked --manifest-path tools/hidshiftctl/Cargo.toml
-      - run: cargo check --locked --no-default-features --manifest-path companion/src-tauri/Cargo.toml
-      - run: cargo test --locked --all-targets --manifest-path e2e/runner/Cargo.toml
-      - run: cargo test --locked --all-targets --manifest-path e2e/mirror-runner/Cargo.toml
-      - run: cargo check --locked --manifest-path web/Cargo.toml --target wasm32-unknown-unknown
-      - run: cargo fmt --check --manifest-path tools/hidshift-client/Cargo.toml
-      - run: cargo fmt --check --manifest-path tools/hidshiftctl/Cargo.toml
-      - run: cargo fmt --check --manifest-path e2e/runner/Cargo.toml
-      - run: cargo fmt --check --manifest-path e2e/mirror-runner/Cargo.toml
-      - run: cargo fmt --check --manifest-path web/Cargo.toml
-      - run: cargo fmt --check --manifest-path manager-ui/Cargo.toml
-      - run: cargo fmt --check --manifest-path companion/src-tauri/Cargo.toml
-      - name: Test release version validation
-        run: python3 -m unittest discover -s tools/release -p 'test_*.py'
+      - name: Run host checks
+        run: bash tools/host-ci.sh
 
   firmware-release:
     name: Firmware / production release
@@ -67,13 +48,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: esp32s3-release
+          workspaces: firmware
       - name: Build production firmware
         run: >-
           cargo +esp build --locked -Zbuild-std=core,alloc --release
           --manifest-path firmware/Cargo.toml --bin firmware
           --target xtensa-esp32s3-none-elf
+      - name: Verify Host hot functions are in IRAM
+        run: python3 tools/check_iram.py --host-only
       - name: Record firmware size
-        run: stat --printf='firmware_bytes=%s\n' target/xtensa-esp32s3-none-elf/release/firmware
+        run: stat --printf='firmware_bytes=%s\n' firmware/target/xtensa-esp32s3-none-elf/release/firmware
 
   firmware-hardware-e2e:
     name: Firmware / hardware E2E
@@ -89,6 +73,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: esp32s3-hardware-e2e
+          workspaces: firmware
       - name: Check hardware E2E firmware
         run: >-
           cargo +esp check --locked -Zbuild-std=core,alloc
@@ -111,11 +96,13 @@ jobs:
         with:
           key: esp32s3-device
           workspaces: device-firmware
-      - name: Check dual-S3 Device firmware
+      - name: Build production dual-S3 Device firmware
         run: >-
-          cargo +esp check --locked -Zbuild-std=core
+          cargo +esp build --locked -Zbuild-std=core --release
           --manifest-path device-firmware/Cargo.toml --bin hidshift-device
           --target xtensa-esp32s3-none-elf
+      - name: Verify Device hot functions are in IRAM
+        run: python3 tools/check_iram.py --device-only
       - name: Check dual-S3 hardware E2E Device firmware
         run: >-
           cargo +esp check --locked -Zbuild-std=core

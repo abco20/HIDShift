@@ -1,10 +1,11 @@
-use super::connection::record_ble_disconnected;
+use super::connection::publish_ble_disconnected;
 use super::{BLE_ATTRIBUTE_TABLE_SIZE, BLE_CONNECTIONS_MAX, BLE_DEVICE_NAME};
 use crate::telemetry;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_time::Instant;
 use hidshift::ble::runtime::{
-    BleHidAttributeHandles, BleManagementReadback, gatt_write_message, security_changed_message,
+    BleHidAttributeHandles, BleHidReadback, BleManagementReadback, BleManagementRequests,
+    gatt_write_message, security_changed_message,
 };
 use hidshift::ids::HostId;
 use hidshift::management::{
@@ -12,12 +13,12 @@ use hidshift::management::{
     ManagementRequest,
 };
 use hidshift::reports::{
-    CONSUMER_REPORT_ID, CONSUMER_REPORT_LEN, HID_INFORMATION, INPUT_REPORT_TYPE,
-    KEYBOARD_REPORT_ID, KEYBOARD_REPORT_LEN, MOUSE_REPORT_ID, MOUSE_REPORT_LEN, OUTPUT_REPORT_TYPE,
-    V1_COMBINED_REPORT_MAP,
+    BleHidCharacteristic, CONSUMER_REPORT_ID, CONSUMER_REPORT_LEN, HID_INFORMATION,
+    INPUT_REPORT_TYPE, KEYBOARD_REPORT_ID, KEYBOARD_REPORT_LEN, MOUSE_REPORT_ID, MOUSE_REPORT_LEN,
+    OUTPUT_REPORT_TYPE, V1_COMBINED_REPORT_MAP,
 };
 use hidshift::runtime::message::ControlMessage;
-use hidshift::storage::StoredHostProfile;
+use hidshift::storage::{StoredBond, StoredHostProfile};
 use static_cell::StaticCell;
 use trouble_host::att::{AttClient, AttReq, AttRsp};
 use trouble_host::prelude::*;
@@ -121,14 +122,15 @@ pub(super) struct DeviceInformationService {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ConnectionProgress {
     Stay,
-    SecurityEstablished { bond_ready: bool },
+    SecurityEstablished { bond: Option<StoredBond> },
     SecurityFailed,
     Disconnected { reason: u8 },
 }
 
-// One GATT event can publish a write plus an encryption update, or a
-// disconnect plus its diagnostic. The connection loop drains these in order.
-pub(super) type GattPublications = heapless::Deque<ControlMessage, 2>;
+// One GATT event can publish two messages. While draining them, a control
+// command can close each remaining slot and add its disconnect and diagnostic.
+pub(super) type GattPublications =
+    heapless::Deque<ControlMessage, { 2 * (BLE_CONNECTIONS_MAX + 1) }>;
 
 pub(super) fn restore_hid_subscriptions(
     server: &Server<'_>,
@@ -174,6 +176,10 @@ pub(super) async fn process_gatt_event<P>(
     publications: &mut GattPublications,
     encryption_reported: &mut bool,
     management_response: &mut BleManagementReadback,
+    hid_readback: &BleHidReadback,
+    management_requests: &mut BleManagementRequests,
+    profile: Option<&mut StoredHostProfile>,
+    pairing_candidate: bool,
 ) -> ConnectionProgress
 where
     P: PacketPool,
@@ -181,11 +187,7 @@ where
     match event {
         GattConnectionEvent::Disconnected { reason } => {
             let reason = u8::from(reason);
-            let active = record_ble_disconnected(host_id);
-            let _ = publications.push_back(hidshift::ble::runtime::disconnected_message(host_id));
-            let _ = publications.push_back(ControlMessage::DiagnosticsEvent(
-                hidshift::runtime::RuntimeDiagnosticsEvent::BleDisconnected { host_id, reason },
-            ));
+            let active = publish_ble_disconnected(host_id, reason, publications);
             log::info!(
                 "firmware: ble slot {} disconnected reason=0x{:02x} active_ble={}",
                 slot,
@@ -199,24 +201,28 @@ where
             // queue before acknowledging a GATT request: USB input can legitimately
             // fill that queue and used to stall descriptor reads and CCCD writes.
             let runtime_message = match event {
-                GattEvent::Read(event) if event.handle() == server.management.response.handle => {
-                    let response = match event.payload().incoming() {
-                        AttClient::Request(AttReq::ReadBlob { offset, .. }) => management_response
-                            .value(offset)
-                            .map(|data| AttRsp::ReadBlob { data }),
-                        _ => management_response
-                            .value(0)
-                            .map(|data| AttRsp::Read { data }),
-                    };
-                    if let Some(response) = response {
-                        let _ = event.into_payload().reply(response).await;
-                    } else if let Ok(reply) = event.reject(AttErrorCode::INVALID_OFFSET) {
-                        reply.send().await;
-                    }
-                    None
-                }
                 GattEvent::Read(event) => {
-                    if let Ok(reply) = event.accept() {
+                    let handle = event.handle();
+                    let value = if handle == server.management.response.handle {
+                        management_response.value(0)
+                    } else if let Some(characteristic) = hid_input_characteristic(server, handle) {
+                        Some(hid_readback.value(characteristic))
+                    } else {
+                        None
+                    };
+                    if let Some(value) = value {
+                        let response = match event.payload().incoming() {
+                            AttClient::Request(AttReq::ReadBlob { offset, .. }) => value
+                                .get(usize::from(offset)..)
+                                .map(|data| AttRsp::ReadBlob { data }),
+                            _ => Some(AttRsp::Read { data: value }),
+                        };
+                        if let Some(response) = response {
+                            let _ = event.into_payload().reply(response).await;
+                        } else if let Ok(reply) = event.reject(AttErrorCode::INVALID_OFFSET) {
+                            reply.send().await;
+                        }
+                    } else if let Ok(reply) = event.accept() {
                         reply.send().await;
                     }
                     None
@@ -237,52 +243,55 @@ where
                         }
                         None
                     } else {
-                        let message = if event.handle() == server.management.request.handle {
+                        let (message, rejection) = if event.handle()
+                            == server.management.request.handle
+                        {
                             match ManagementRequest::decode(event.data()) {
-                                Ok(request) => {
-                                    management_response.clear();
-                                    Some(ControlMessage::ManagementRequest {
-                                        destination: ManagementDestination::Ble(host_id),
-                                        request,
-                                        now_ms: Instant::now().as_millis(),
-                                    })
-                                }
+                                Ok(request) => match management_requests.begin(host_id, request) {
+                                    Some(request) => {
+                                        management_response.clear();
+                                        (
+                                            Some(ControlMessage::ManagementRequest {
+                                                destination: ManagementDestination::Ble(host_id),
+                                                request,
+                                                now_ms: Instant::now().as_millis(),
+                                            }),
+                                            None,
+                                        )
+                                    }
+                                    None => (None, Some(AttErrorCode::INSUFFICIENT_RESOURCES)),
+                                },
                                 Err(err) => {
                                     log::warn!(
                                         "firmware: invalid management request slot={} err={:?}",
                                         slot,
                                         err
                                     );
-                                    None
+                                    (None, Some(AttErrorCode::INVALID_ATTRIBUTE_VALUE_LENGTH))
                                 }
                             }
                         } else {
                             let handles = ble_hid_attribute_handles(server);
-                            match gatt_write_message(
+                            let message = gatt_write_message(
                                 host_id,
                                 true,
                                 handles,
                                 event.handle(),
                                 event.data(),
-                            ) {
-                                Ok(message) => Some(message),
-                                Err(err) => {
-                                    log::warn!(
-                                        "firmware: ble gatt write adapter failed slot={} handle={} err={:?}",
-                                        slot,
-                                        event.handle(),
-                                        err
-                                    );
-                                    None
-                                }
+                            )
+                            .ok();
+                            if let Some(profile) = profile {
+                                update_subscriptions(
+                                    profile,
+                                    handles.resolve(event.handle()),
+                                    event.data(),
+                                );
                             }
+                            (message, None)
                         };
-                        let reply = if event.handle() == server.management.request.handle
-                            && message.is_none()
-                        {
-                            event.reject(AttErrorCode::INVALID_ATTRIBUTE_VALUE_LENGTH)
-                        } else {
-                            event.accept()
+                        let reply = match rejection {
+                            Some(error) => event.reject(error),
+                            None => event.accept(),
                         };
                         if let Ok(reply) = reply {
                             reply.send().await;
@@ -303,14 +312,18 @@ where
                 let _ = publications.push_back(message);
             }
             if report_encryption_if_ready(slot, conn, publications, host_id, encryption_reported) {
-                ConnectionProgress::SecurityEstablished { bond_ready: false }
+                ConnectionProgress::SecurityEstablished { bond: None }
             } else {
                 ConnectionProgress::Stay
             }
         }
+        GattConnectionEvent::BondedEncryptionEstablished if pairing_candidate => {
+            // The live security manager can still have a forgotten bond.
+            ConnectionProgress::SecurityFailed
+        }
         GattConnectionEvent::BondedEncryptionEstablished => {
             if report_encryption_if_ready(slot, conn, publications, host_id, encryption_reported) {
-                ConnectionProgress::SecurityEstablished { bond_ready: false }
+                ConnectionProgress::SecurityEstablished { bond: None }
             } else {
                 ConnectionProgress::Stay
             }
@@ -331,11 +344,12 @@ where
                     bond.security_level
                 );
             }
+            let bond = bond.map(crate::platform::ble_bonds::from_trouble);
             let _ = publications.push_back(security_changed_message(
                 host_id,
                 security_level.encrypted(),
                 bonded,
-                bond.map(crate::platform::ble_bonds::from_trouble),
+                bond,
             ));
             log::info!(
                 "firmware: ble slot {} pairing complete level={:?} bonded={}",
@@ -344,7 +358,7 @@ where
                 bonded
             );
             if security_level.encrypted() {
-                ConnectionProgress::SecurityEstablished { bond_ready: bonded }
+                ConnectionProgress::SecurityEstablished { bond }
             } else {
                 ConnectionProgress::Stay
             }
@@ -419,6 +433,35 @@ where
             );
             false
         }
+    }
+}
+
+fn update_subscriptions(
+    profile: &mut StoredHostProfile,
+    attribute: hidshift::ble::BleHidAttribute,
+    data: &[u8],
+) {
+    use hidshift::ble::BleHidAttribute::*;
+    if let Ok(enabled) = hidshift::ble::cccd_notify_enabled(data) {
+        match attribute {
+            KeyboardInputCccd => profile.keyboard_cccd_enabled = enabled,
+            MouseInputCccd => profile.mouse_cccd_enabled = enabled,
+            ConsumerInputCccd => profile.consumer_cccd_enabled = enabled,
+            KeyboardOutputCccd => profile.keyboard_output_cccd_enabled = enabled,
+            _ => {}
+        }
+    }
+}
+
+fn hid_input_characteristic(server: &Server<'_>, handle: u16) -> Option<BleHidCharacteristic> {
+    if handle == server.hid.keyboard_input_report.handle {
+        Some(BleHidCharacteristic::KeyboardInputReport)
+    } else if handle == server.hid.mouse_input_report.handle {
+        Some(BleHidCharacteristic::MouseInputReport)
+    } else if handle == server.hid.consumer_input_report.handle {
+        Some(BleHidCharacteristic::ConsumerInputReport)
+    } else {
+        None
     }
 }
 
