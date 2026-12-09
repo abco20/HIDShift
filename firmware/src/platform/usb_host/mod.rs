@@ -4,6 +4,7 @@ mod hub;
 mod mirror_profile;
 mod reader;
 mod reader_generation;
+mod report_descriptor;
 
 use crate::platform::mirror_uart::{DEVICE_LINK_SESSION, DeviceCommandSender};
 use command::handle_usb_command;

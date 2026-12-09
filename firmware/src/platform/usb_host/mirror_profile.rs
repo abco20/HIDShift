@@ -8,7 +8,6 @@ use crate::platform::mirror_uart::{
 use embassy_time::{Duration, with_timeout};
 use embassy_usb_driver::host::{UsbHostAllocator, UsbPipe, pipe};
 use embassy_usb_driver::{Direction, EndpointAddress, EndpointInfo, EndpointType, Speed};
-use embassy_usb_host::class::hid::ReportDescriptor;
 use embassy_usb_host::control::{ControlType, Recipient, RequestType, SetupPacket};
 use hidshift::ids::DeviceId;
 use hidshift::interchip::ProfileTransferEncoder;
@@ -430,30 +429,6 @@ fn push_unique_string_index(index: u8, output: &mut [u8], count: &mut usize) {
     }
     output[*count] = index;
     *count += 1;
-}
-
-pub(super) fn to_core_descriptor<const SRC: usize, const DST: usize>(
-    descriptor: &ReportDescriptor<SRC>,
-) -> Result<
-    hidshift::usb_hid::report::HidReportDescriptor<DST>,
-    hidshift::usb_hid::report::HidReportError,
-> {
-    let mut result = hidshift::usb_hid::report::HidReportDescriptor::new(descriptor.has_report_ids);
-    for field in descriptor.fields() {
-        result.push(hidshift::usb_hid::report::ReportField {
-            report_id: field.report_id,
-            usage_page: field.usage_page,
-            usage_min: field.usage_min,
-            usage_max: field.usage_max,
-            bit_offset: field.bit_offset,
-            bit_size: field.bit_size,
-            count: field.count,
-            flags: field.flags,
-            logical_min: field.logical_min,
-            logical_max: field.logical_max,
-        })?;
-    }
-    Ok(result)
 }
 
 pub(super) async fn read_usb_product_name<'d>(

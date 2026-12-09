@@ -81,10 +81,9 @@ impl ManagementSettingsBatch {
 }
 
 fn scoped_ids(target: SettingTarget) -> impl Iterator<Item = SettingId> {
-    let scope = target.scope();
     SETTING_DESCRIPTORS
         .iter()
-        .filter(move |descriptor| descriptor.scope == scope)
+        .filter(move |descriptor| descriptor.applies_to(target))
         .map(|descriptor| descriptor.id)
 }
 

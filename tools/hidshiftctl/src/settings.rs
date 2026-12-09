@@ -2,7 +2,8 @@ use std::error::Error;
 
 use hidshift::{
     HostId, ManagementCommand, ManagementResponsePayload, ManagementSchema, ManagementSetting,
-    OutputTarget, SETTING_DESCRIPTORS, SettingScope, SettingTarget, setting_by_key,
+    OutputTarget, SETTING_DESCRIPTORS, SettingDescriptor, SettingScope, SettingTarget,
+    setting_by_key,
 };
 
 use crate::transport::{ManagementTransport, ensure_ok, request};
@@ -149,6 +150,14 @@ pub(super) fn unknown_setting_message(key: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!("設定 '{key}' はありません。利用可能: {available}")
+}
+
+pub(super) fn setting_target_help(descriptor: &SettingDescriptor) -> &'static str {
+    match descriptor.scope {
+        SettingScope::Global => "本体全体",
+        SettingScope::Input => "USB入力プロファイル（--inputが必要）",
+        SettingScope::Destination => "接続先（--destination wired|1..4が必要）",
+    }
 }
 
 pub(super) fn setting_command(

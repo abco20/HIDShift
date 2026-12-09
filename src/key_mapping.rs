@@ -1,4 +1,7 @@
-use crate::input::{ConsumerUsage, KeyUsage, KeyboardFrame, ModifierState, StandardInputFrame};
+use crate::input::{
+    ConsumerUsage, KeyUsage, KeyboardFrame, ModifierState, PHYSICAL_KEYBOARD_KEY_CAPACITY,
+    StandardInputFrame,
+};
 use crate::settings::InputSettings;
 
 pub const KEY_REMAP_CAPACITY: usize = 4;
@@ -200,48 +203,14 @@ pub fn transform_for_destination(
     destination: &DestinationMappingSettings,
     frame: &mut StandardInputFrame,
 ) {
-    if let Some(keyboard) = frame.keyboard.take() {
-        let mut keys =
-            heapless::Vec::<KeyUsage, { crate::input::PHYSICAL_KEYBOARD_KEY_CAPACITY }>::new();
-        for key in keyboard.keys_down().iter().copied() {
-            let corrected = map_key(key, &source.key_corrections);
-            if corrected.0 == 0 {
-                continue;
-            }
-            let adapted = adapt_layout(
-                corrected,
-                source.physical_layout,
-                destination.keyboard_layout,
-            );
-            let _ = keys.push(adapted);
-        }
-        let (modifiers, chord_key) = if keys.len() == 1 {
-            destination
-                .chord_remaps
-                .iter()
-                .find(|mapping| {
-                    mapping.from.key.0 != 0
-                        && mapping.from.modifiers == keyboard.modifiers
-                        && mapping.from.key == keys[0]
-                })
-                .map_or((keyboard.modifiers, None), |mapping| {
-                    (mapping.to.modifiers, Some(mapping.to.key))
-                })
-        } else {
-            (keyboard.modifiers, None)
-        };
-        if let Some(key) = chord_key {
-            keys[0] = key;
-        }
-        let mut transformed =
-            KeyboardFrame::new(map_modifiers(modifiers, destination.modifier_preset));
-        for key in keys {
-            let mapped = map_key(key, &destination.key_remaps);
-            if mapped.0 != 0 {
-                let _ = transformed.push_key(mapped);
-            }
-        }
-        frame.keyboard = Some(transformed);
+    if let Some(keyboard) = frame.keyboard.as_mut()
+        && (source.key_corrections != InputSettings::DEFAULT.key_corrections
+            || destination.keyboard_layout != HostKeyboardLayout::Passthrough
+            || destination.chord_remaps != DestinationMappingSettings::DEFAULT.chord_remaps
+            || destination.modifier_preset != ModifierPreset::Passthrough
+            || destination.key_remaps != DestinationMappingSettings::DEFAULT.key_remaps)
+    {
+        *keyboard = transform_keyboard(keyboard, source, destination);
     }
     if let Some(consumer) = frame.consumer.as_mut()
         && let Some(active) = consumer.active
@@ -250,6 +219,74 @@ pub fn transform_for_destination(
         let mapped = map_consumer(corrected, &destination.consumer_remaps);
         consumer.active = (mapped.0 != 0).then_some(mapped);
     }
+}
+
+#[inline]
+fn transform_keyboard(
+    keyboard: &KeyboardFrame,
+    source: &InputSettings,
+    destination: &DestinationMappingSettings,
+) -> KeyboardFrame {
+    // Each correction can add at most one key from a modifier. Apply the frame
+    // capacity at the end so destination remaps can still free up slots.
+    let mut keys =
+        heapless::Vec::<KeyUsage, { PHYSICAL_KEYBOARD_KEY_CAPACITY + KEY_REMAP_CAPACITY }>::new();
+    let mut modifiers = remap_keys(
+        keyboard.keys_down(),
+        keyboard.modifiers,
+        &source.key_corrections,
+        |key| {
+            let _ = keys.push(adapt_layout(
+                key,
+                source.physical_layout,
+                destination.keyboard_layout,
+            ));
+        },
+    );
+
+    if let [key] = keys.as_mut_slice()
+        && let Some(chord) = destination
+            .chord_remaps
+            .iter()
+            .find(|mapping| mapping.from.modifiers == modifiers && mapping.from.key == *key)
+    {
+        modifiers = chord.to.modifiers;
+        *key = chord.to.key;
+    }
+
+    let mut transformed = KeyboardFrame::new(ModifierState::empty());
+    transformed.modifiers = remap_keys(
+        &keys,
+        map_modifiers(modifiers, destination.modifier_preset),
+        &destination.key_remaps,
+        |key| {
+            let _ = transformed.push_key(key);
+        },
+    );
+    transformed
+}
+
+#[inline]
+fn remap_keys(
+    keys: &[KeyUsage],
+    modifiers: ModifierState,
+    mappings: &[KeyRemap],
+    mut push_key: impl FnMut(KeyUsage),
+) -> ModifierState {
+    let modifier_usages = (0..8)
+        .filter(|bit| modifiers.bits() & (1 << bit) != 0)
+        .map(|bit| KeyUsage(0xe0 + bit));
+    let mut mapped_modifiers = ModifierState::empty();
+    for key in keys.iter().copied().chain(modifier_usages) {
+        match map_key(key, mappings).0 {
+            0 => (),
+            usage @ 0xe0..=0xe7 => {
+                mapped_modifiers.insert(ModifierState::from_bits_retain(1 << (usage - 0xe0)));
+            }
+            usage => push_key(KeyUsage(usage)),
+        }
+    }
+    mapped_modifiers
 }
 
 fn map_key(key: KeyUsage, mappings: &[KeyRemap]) -> KeyUsage {
@@ -295,8 +332,14 @@ mod tests {
     use crate::input::ConsumerFrame;
 
     fn keyboard(usage: u8, modifiers: ModifierState) -> StandardInputFrame {
+        keyboard_with_keys(&[usage], modifiers)
+    }
+
+    fn keyboard_with_keys(usages: &[u8], modifiers: ModifierState) -> StandardInputFrame {
         let mut keyboard = KeyboardFrame::new(modifiers);
-        keyboard.push_key(KeyUsage(usage)).unwrap();
+        for &usage in usages {
+            keyboard.push_key(KeyUsage(usage)).unwrap();
+        }
         StandardInputFrame {
             device_id: DeviceId(1),
             interface_id: crate::ids::InterfaceId(1),
@@ -403,6 +446,133 @@ mod tests {
         assert_eq!(
             shifted.keyboard.unwrap().modifiers,
             ModifierState::LEFT_CTRL | ModifierState::LEFT_SHIFT
+        );
+    }
+
+    #[test]
+    fn source_caps_lock_becomes_left_ctrl_alone_and_with_c() {
+        let mut source = InputSettings::DEFAULT;
+        source.key_corrections[0] = KeyRemap {
+            from: KeyUsage(0x39),
+            to: KeyUsage(0xe0),
+        };
+
+        for (pressed, expected) in [(&[0x39][..], &[][..]), (&[0x39, 0x06], &[KeyUsage(0x06)])] {
+            let mut frame = keyboard_with_keys(pressed, ModifierState::empty());
+            transform_for_destination(&source, &DestinationMappingSettings::DEFAULT, &mut frame);
+            let keyboard = frame.keyboard.unwrap();
+            assert_eq!(keyboard.modifiers, ModifierState::LEFT_CTRL);
+            assert_eq!(keyboard.keys_down(), expected);
+        }
+    }
+
+    #[test]
+    fn source_can_turn_left_ctrl_into_caps_lock_and_disable_right_gui() {
+        let mut source = InputSettings::DEFAULT;
+        source.key_corrections[0] = KeyRemap {
+            from: KeyUsage(0xe0),
+            to: KeyUsage(0x39),
+        };
+        source.key_corrections[1] = KeyRemap {
+            from: KeyUsage(0xe7),
+            to: KeyUsage(0),
+        };
+        let mut frame = keyboard_with_keys(
+            &[],
+            ModifierState::LEFT_CTRL | ModifierState::LEFT_SHIFT | ModifierState::RIGHT_GUI,
+        );
+        transform_for_destination(&source, &DestinationMappingSettings::DEFAULT, &mut frame);
+
+        let keyboard = frame.keyboard.unwrap();
+        assert_eq!(keyboard.modifiers, ModifierState::LEFT_SHIFT);
+        assert_eq!(keyboard.keys_down(), &[KeyUsage(0x39)]);
+    }
+
+    #[test]
+    fn corrected_ctrl_feeds_chord_then_mac_preset_then_destination_remaps() {
+        let mut source = InputSettings::DEFAULT;
+        source.key_corrections[0] = KeyRemap {
+            from: KeyUsage(0x39),
+            to: KeyUsage(0xe0),
+        };
+        let mut destination = DestinationMappingSettings::DEFAULT;
+        destination.chord_remaps[0] = ChordRemap {
+            from: KeyChord {
+                modifiers: ModifierState::LEFT_CTRL,
+                key: KeyUsage(0x06),
+            },
+            to: KeyChord {
+                modifiers: ModifierState::LEFT_ALT,
+                key: KeyUsage(0x06),
+            },
+        };
+        destination.modifier_preset = ModifierPreset::MacPhysicalPositions;
+        destination.key_remaps[0] = KeyRemap {
+            from: KeyUsage(0xe3),
+            to: KeyUsage(0xe7),
+        };
+        let mut frame = keyboard_with_keys(&[0x39, 0x06], ModifierState::empty());
+        transform_for_destination(&source, &destination, &mut frame);
+
+        let keyboard = frame.keyboard.unwrap();
+        assert_eq!(keyboard.modifiers, ModifierState::RIGHT_GUI);
+        assert_eq!(keyboard.keys_down(), &[KeyUsage(0x06)]);
+    }
+
+    #[test]
+    fn destination_swaps_caps_lock_and_left_ctrl_without_chaining() {
+        let mut destination = DestinationMappingSettings::DEFAULT;
+        destination.key_remaps[0] = KeyRemap {
+            from: KeyUsage(0x39),
+            to: KeyUsage(0xe0),
+        };
+        destination.key_remaps[1] = KeyRemap {
+            from: KeyUsage(0xe0),
+            to: KeyUsage(0x39),
+        };
+        destination.key_remaps[2] = KeyRemap {
+            from: KeyUsage(0xe7),
+            to: KeyUsage(0),
+        };
+
+        let mut caps_lock = keyboard(0x39, ModifierState::RIGHT_GUI);
+        transform_for_destination(&InputSettings::DEFAULT, &destination, &mut caps_lock);
+        let caps_lock = caps_lock.keyboard.unwrap();
+        assert_eq!(caps_lock.modifiers, ModifierState::LEFT_CTRL);
+        assert!(caps_lock.keys_down().is_empty());
+
+        let mut left_ctrl = keyboard_with_keys(&[], ModifierState::LEFT_CTRL);
+        transform_for_destination(&InputSettings::DEFAULT, &destination, &mut left_ctrl);
+        let left_ctrl = left_ctrl.keyboard.unwrap();
+        assert!(left_ctrl.modifiers.is_empty());
+        assert_eq!(left_ctrl.keys_down(), &[KeyUsage(0x39)]);
+    }
+
+    #[test]
+    fn modifier_corrected_into_key_can_use_capacity_freed_by_destination() {
+        let usages: [u8; PHYSICAL_KEYBOARD_KEY_CAPACITY] =
+            core::array::from_fn(|index| 0x04 + index as u8);
+        let mut source = InputSettings::DEFAULT;
+        source.key_corrections[0] = KeyRemap {
+            from: KeyUsage(0xe0),
+            to: KeyUsage(0x39),
+        };
+        let mut destination = DestinationMappingSettings::DEFAULT;
+        destination.key_remaps[0] = KeyRemap {
+            from: KeyUsage(0x04),
+            to: KeyUsage(0),
+        };
+        let mut frame = keyboard_with_keys(&usages, ModifierState::LEFT_CTRL);
+        transform_for_destination(&source, &destination, &mut frame);
+
+        let keyboard = frame.keyboard.unwrap();
+        assert!(keyboard.modifiers.is_empty());
+        assert!(
+            keyboard.keys_down().iter().copied().eq(usages[1..]
+                .iter()
+                .copied()
+                .chain([0x39])
+                .map(KeyUsage))
         );
     }
 }

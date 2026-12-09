@@ -1,5 +1,5 @@
 use super::advertising::{
-    BleConnectionAdmission, admit_ble_connection, advertise_ble, advertise_if_slot_available,
+    BleConnectionAdmission, admit_ble_connection, advertise_if_slot_available,
     configure_ble_accept_list, reject_ble_connection,
 };
 use super::gatt::{
@@ -23,7 +23,7 @@ use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::{Receiver, TrySendError};
 use embassy_time::{Duration, Instant, with_timeout};
-use hidshift::ble::connection::restrict_advertising_to_bonded_peers;
+use hidshift::ble::connection::{BleReconnectPolicy, restrict_advertising_to_bonded_peers};
 use hidshift::ble::runtime::{
     BleHidReadback, BleManagementReadback, BleManagementRequests, connected_message,
     disconnected_message,
@@ -44,7 +44,7 @@ use trouble_host::prelude::*;
 pub(super) struct BleControlState<'backoff> {
     pairing_allowed: [bool; RUNTIME_HOSTS_MAX],
     profiles: [StoredHostProfile; RUNTIME_HOSTS_MAX],
-    auto_reconnect: bool,
+    reconnect: BleReconnectPolicy<RUNTIME_HOSTS_MAX>,
     accept_list_ready: bool,
     revoked_bonds: BleBondRevocations<RUNTIME_HOSTS_MAX>,
     input_gate: BleInputGate<RUNTIME_HOSTS_MAX>,
@@ -60,7 +60,8 @@ impl<'backoff> BleControlState<'backoff> {
         let mut state = Self {
             pairing_allowed: [false; RUNTIME_HOSTS_MAX],
             profiles: [StoredHostProfile::empty(); RUNTIME_HOSTS_MAX],
-            auto_reconnect: restored_state.is_none_or(|state| state.global_settings.auto_reconnect),
+            // Storage delivers the same boot snapshot to the runtime owner and BLE task.
+            reconnect: BleReconnectPolicy::from_storage(restored_state),
             accept_list_ready,
             revoked_bonds: BleBondRevocations::new(),
             input_gate: BleInputGate::new(),
@@ -90,6 +91,7 @@ impl<'backoff> BleControlState<'backoff> {
             BleTaskCommand::ActivateInput { host_id } => self.input_gate.activate(host_id),
             BleTaskCommand::AllowPairing { host_id } => {
                 self.pairing_backoff.clear();
+                self.reconnect.reset_host(host_id);
                 self.set_pairing_allowed(host_id, true);
             }
             BleTaskCommand::RejectPairing { host_id } => {
@@ -100,6 +102,7 @@ impl<'backoff> BleControlState<'backoff> {
             }
             BleTaskCommand::ClearBond { host_id, bond } => {
                 self.set_pairing_allowed(host_id, false);
+                self.reconnect.reset_host(host_id);
                 let bond = self
                     .profile_mut(host_id)
                     .and_then(|profile| {
@@ -111,6 +114,12 @@ impl<'backoff> BleControlState<'backoff> {
                 if bond.is_some() {
                     self.accept_list_ready = false;
                     self.revoked_bonds.revoke(host_id, bond);
+                }
+            }
+            BleTaskCommand::SetHostReconnectPaused { host_id, paused } => {
+                self.reconnect.set_paused(host_id, paused);
+                if paused {
+                    self.input_gate.block(host_id);
                 }
             }
         }
@@ -183,12 +192,18 @@ impl<'backoff> BleControlState<'backoff> {
         }
     }
 
-    pub(super) fn auto_reconnect(&self) -> bool {
-        self.auto_reconnect
+    fn should_advertise(&self, slots: &BleConnectionSlots<BLE_CONNECTIONS_MAX>) -> bool {
+        self.reconnect
+            .should_advertise(&self.profiles, slots, self.pairing_host().is_some())
     }
 
-    pub(super) fn bonded_host(&self, peer: BlePeerIdentity) -> Option<StoredHostProfile> {
-        hidshift::ble::connection::resolve_bonded_peer(self.profiles.iter(), peer).copied()
+    pub(super) fn admit_bonded_peer(
+        &self,
+        peer: BlePeerIdentity,
+    ) -> Result<Option<StoredHostProfile>, HostId> {
+        self.reconnect
+            .admit_bonded_peer(&self.profiles, peer, self.pairing_host())
+            .map(|host| host.copied())
     }
 
     fn profile_mut(&mut self, host_id: HostId) -> Option<&mut StoredHostProfile> {
@@ -196,6 +211,7 @@ impl<'backoff> BleControlState<'backoff> {
     }
 
     fn record_bond(&mut self, host_id: HostId, bond: hidshift::storage::StoredBond) {
+        self.reconnect.reset_host(host_id);
         if let Some(profile) = self.profile_mut(host_id) {
             let changed = profile.bond != Some(bond);
             profile.host_id = host_id;
@@ -241,7 +257,11 @@ pub(super) async fn accept_ble_connections<'values, 'server, C>(
     let mut management_requests = BleManagementRequests::new();
     loop {
         let result = {
-            let advertising = advertise_ble(peripheral, control.restrict_advertising_to_bonds());
+            let advertising = advertise_if_slot_available(
+                peripheral,
+                control.should_advertise(&BleConnectionSlots::new()),
+                control.restrict_advertising_to_bonds(),
+            );
             let mut advertising = core::pin::pin!(advertising);
             loop {
                 match select(receive_ble_command(control_receiver), advertising.as_mut()).await {
@@ -307,6 +327,9 @@ fn admit_or_disconnect<P: PacketPool>(
             "firmware: rejecting unknown BLE peer peer_address={:02X?}",
             conn.peer_address().into_inner()
         ),
+        BleConnectionAdmission::RejectBonded { host_id } => {
+            log::debug!("firmware: reconnect disabled for BLE host={}", host_id.0)
+        }
         BleConnectionAdmission::RejectBackoff { remaining_ms } => log::warn!(
             "firmware: rejecting temporarily blocked pairing peer remaining_ms={} peer_address={:02X?}",
             remaining_ms,
@@ -398,10 +421,7 @@ async fn manage_ble_connections<'values, 'server, C>(
         // rebuild the advertiser.
         let advertising = advertise_if_slot_available(
             peripheral,
-            slots.should_advertise_additional_connection(
-                control.pairing_host().is_some(),
-                control.bonded_peer_count(),
-            ),
+            control.should_advertise(&slots),
             control.restrict_advertising_to_bonds(),
         );
         let mut advertising = core::pin::pin!(advertising);

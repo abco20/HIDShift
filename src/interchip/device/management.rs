@@ -1,6 +1,6 @@
 use heapless::Vec;
 
-use crate::management::{ManagementEvent, ManagementRequest, ManagementResponse};
+use crate::management::MANAGEMENT_REQUEST_LEN;
 
 use super::super::{
     LinkFrame, RecordRef,
@@ -9,7 +9,12 @@ use super::super::{
 use super::{DeviceLink, DeviceLinkEvent};
 
 impl DeviceLink {
-    pub fn queue_management_request(&mut self, request: ManagementRequest, now_ms: u64) -> bool {
+    /// Queues the original USB management payload for interpretation by the Host S3.
+    pub fn queue_management_request(
+        &mut self,
+        request: [u8; MANAGEMENT_REQUEST_LEN],
+        now_ms: u64,
+    ) -> bool {
         if !self.can_queue_record() || self.management_request_tx.is_some() {
             return false;
         }
@@ -20,7 +25,7 @@ impl DeviceLink {
 
     pub(super) fn queue_pending_management_request(&mut self, now_ms: u64) -> Option<LinkFrame> {
         let request = self.management_request_tx?;
-        let frame = self.queue_record(RECORD_MANAGEMENT_REQUEST, &request.encode(), now_ms)?;
+        let frame = self.queue_record(RECORD_MANAGEMENT_REQUEST, &request, now_ms)?;
         self.management_request_tx = None;
         Some(frame)
     }
@@ -31,12 +36,11 @@ impl DeviceLink {
         events: &mut Vec<DeviceLinkEvent, EVENTS>,
     ) {
         let event = match record.record_type {
-            RECORD_MANAGEMENT_RESPONSE => {
-                ManagementResponse::decode(record.data).map(DeviceLinkEvent::ManagementResponse)
-            }
-            RECORD_MANAGEMENT_EVENT => {
-                ManagementEvent::decode(record.data).map(DeviceLinkEvent::ManagementEvent)
-            }
+            RECORD_MANAGEMENT_RESPONSE => record
+                .data
+                .try_into()
+                .map(DeviceLinkEvent::ManagementResponse),
+            RECORD_MANAGEMENT_EVENT => record.data.try_into().map(DeviceLinkEvent::ManagementEvent),
             _ => return,
         };
         self.push_decoded_event(events, event);

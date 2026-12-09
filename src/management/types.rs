@@ -18,6 +18,8 @@ pub enum ManagementCommand {
     GetStatus,
     StartPairing(HostId),
     ForgetHost(HostId),
+    DisconnectHost(HostId),
+    ConnectHost(HostId),
     GetHostInfo(HostId),
     SetHostName {
         host_id: HostId,
@@ -361,6 +363,7 @@ pub struct ManagementHostStatus {
     pub connected: bool,
     pub encrypted: bool,
     pub bonded: bool,
+    pub reconnect_paused: bool,
 }
 
 impl ManagementHostStatus {
@@ -370,6 +373,7 @@ impl ManagementHostStatus {
             connected: false,
             encrypted: false,
             bonded: false,
+            reconnect_paused: false,
         }
     }
 
@@ -378,6 +382,7 @@ impl ManagementHostStatus {
             | ((self.connected as u8) << 1)
             | ((self.encrypted as u8) << 2)
             | ((self.bonded as u8) << 3)
+            | ((self.reconnect_paused as u8) << 4)
     }
 
     pub const fn from_bits(bits: u8) -> Self {
@@ -386,6 +391,7 @@ impl ManagementHostStatus {
             connected: bits & 0x02 != 0,
             encrypted: bits & 0x04 != 0,
             bonded: bits & 0x08 != 0,
+            reconnect_paused: bits & 0x10 != 0,
         }
     }
 }

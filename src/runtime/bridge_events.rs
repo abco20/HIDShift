@@ -125,6 +125,13 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 commands,
                 RuntimeCommand::BleCommand(BleTaskCommand::ClearBond { host_id, bond }),
             ),
+            BridgeAction::SetHostReconnectPaused { host_id, paused } => push_command(
+                commands,
+                RuntimeCommand::BleCommand(BleTaskCommand::SetHostReconnectPaused {
+                    host_id,
+                    paused,
+                }),
+            ),
             BridgeAction::ActivateInput { host_id } => push_command(
                 commands,
                 RuntimeCommand::BleCommand(BleTaskCommand::ActivateInput { host_id }),
@@ -183,6 +190,8 @@ const fn storage_persist_priority_for_event(event: &BridgeEvent) -> Option<Stora
     match event {
         BridgeEvent::HostSecurityChanged { .. }
         | BridgeEvent::ClearHost { .. }
+        | BridgeEvent::EnterPairingMode { .. }
+        | BridgeEvent::SetHostReconnectPaused { .. }
         | BridgeEvent::SetHostName { .. } => Some(StoragePersistPriority::Critical),
         BridgeEvent::CccdChanged { .. } => Some(StoragePersistPriority::Normal),
         BridgeEvent::HostDisconnected { .. } => Some(StoragePersistPriority::Lazy),

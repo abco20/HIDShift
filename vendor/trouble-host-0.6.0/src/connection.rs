@@ -471,8 +471,8 @@ impl<'stack, P: PacketPool> Connection<'stack, P> {
     }
 
     #[cfg(feature = "gatt")]
-    pub(crate) async fn next_gatt_client(&self) -> Pdu<P::Packet> {
-        self.manager.next_gatt_client(self.index).await
+    pub(crate) fn gatt_client_inbox(&self) -> Result<crate::connection_manager::GattClientInbox<'_, 'stack, P>, Error> {
+        self.manager.gatt_client_inbox(self.index)
     }
 
     /// Check if still connected
@@ -575,6 +575,12 @@ impl<'stack, P: PacketPool> Connection<'stack, P> {
     pub fn disconnect(&self) {
         self.manager
             .request_disconnect(self.index, DisconnectReason::RemoteUserTerminatedConn);
+    }
+
+    /// Wait for the controller to return the credits of submitted ACL packets.
+    /// This does not submit packets still queued in the host.
+    pub async fn wait_for_transmitted_packets(&self) -> Result<(), Error> {
+        self.manager.wait_for_transmitted_packets(self.index).await
     }
 
     /// Read metrics for this connection

@@ -28,7 +28,7 @@ fn protocol_stays_at_initial_version_during_early_development() {
 }
 
 #[test]
-fn retired_host_selection_and_release_delay_setting_are_rejected() {
+fn retired_host_selection_and_setting_ids_are_rejected() {
     let mut request = ManagementRequest {
         request_id: 1,
         command: ManagementCommand::GetStatus,
@@ -40,6 +40,7 @@ fn retired_host_selection_and_release_delay_setting_are_rejected() {
         Err(ManagementProtocolError::UnknownCommand)
     );
     assert_eq!(SettingId::from_u16(4), None);
+    assert_eq!(SettingId::from_u16(44), None);
 }
 
 #[test]
@@ -51,6 +52,8 @@ fn every_request_round_trips_in_one_att_packet() {
         ManagementCommand::SelectOutputTarget(ManagementOutputTarget::Wired),
         ManagementCommand::StartPairing(HostId(3)),
         ManagementCommand::ForgetHost(HostId(4)),
+        ManagementCommand::DisconnectHost(HostId(3)),
+        ManagementCommand::ConnectHost(HostId(4)),
         ManagementCommand::GetHostInfo(HostId(1)),
         ManagementCommand::SetHostName {
             host_id: HostId(2),
@@ -137,7 +140,7 @@ fn settings_batch_wire_layout_and_invalid_arguments() {
         [1, 42, 0, 12, 15, 0x24, 0, 0x7b, 0xb5, 0xf9, 0xdd, 0x17]
     );
     assert_eq!(ManagementResponse::decode(&bytes), Ok(response));
-    bytes[6] = 19;
+    bytes[6] = 20;
     assert_eq!(
         ManagementResponse::decode(&bytes),
         Err(ManagementProtocolError::InvalidArgument)
@@ -158,6 +161,7 @@ fn settings_batch_preserves_all_value_bits_without_growing_messages() {
         SettingTarget::Global,
         SettingTarget::Input(InputProfileId::new(8).unwrap()),
         SettingTarget::Destination(OutputTarget::Wired),
+        SettingTarget::Destination(OutputTarget::Ble(HostId(1))),
     ] {
         let max_value = |id: SettingId| (1 << id.batch_bits()) - 1;
         let mut next_index = Some(0);
@@ -171,7 +175,7 @@ fn settings_batch_preserves_all_value_bits_without_growing_messages() {
         }
         let expected: Vec<_> = SETTING_DESCRIPTORS
             .iter()
-            .filter(|descriptor| descriptor.scope == target.scope())
+            .filter(|descriptor| descriptor.applies_to(target))
             .map(|descriptor| {
                 let max = max_value(descriptor.id);
                 assert!((0..=max).contains(&descriptor.min));
@@ -182,7 +186,7 @@ fn settings_batch_preserves_all_value_bits_without_growing_messages() {
         assert_eq!(settings, expected);
     }
     assert!(core::mem::size_of::<ManagementCommand>() <= 16);
-    assert!(core::mem::size_of::<ManagementResponse>() <= 32);
+    assert!(core::mem::size_of::<ManagementResponse>() <= 36);
 }
 
 #[test]
@@ -216,13 +220,16 @@ fn status_response_round_trips_usb_and_host_state() {
         connected: true,
         encrypted: true,
         bonded: true,
+        reconnect_paused: true,
     };
     let response = ManagementResponse {
         request_id: 9,
         result: ManagementResult::Ok,
         payload: ManagementResponsePayload::Status(status),
     };
-    assert_eq!(ManagementResponse::decode(&response.encode()), Ok(response));
+    let bytes = response.encode();
+    assert_eq!(bytes[12], 0x1f);
+    assert_eq!(ManagementResponse::decode(&bytes), Ok(response));
 }
 
 #[test]

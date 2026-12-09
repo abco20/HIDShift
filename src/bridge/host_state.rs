@@ -132,6 +132,7 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
         for stored_host in storage.hosts().iter().copied() {
             let host = self.upsert_host(stored_host.host_id)?;
             host.bonded = stored_host.bonded;
+            host.reconnect_paused = stored_host.reconnect_paused;
             host.connected = false;
             host.encrypted = false;
             host.stored_report_ready = ReportReady {
@@ -158,6 +159,7 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
             state.push_host(StoredHostProfile {
                 host_id: host.host_id,
                 bonded: host.bonded,
+                reconnect_paused: host.reconnect_paused,
                 keyboard_cccd_enabled: host.stored_report_ready.keyboard,
                 mouse_cccd_enabled: host.stored_report_ready.mouse,
                 consumer_cccd_enabled: host.stored_report_ready.consumer,
@@ -188,6 +190,11 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
     pub fn host_mut(&mut self, host_id: HostId) -> Option<&mut HostRuntimeState> {
         self.host_index(host_id)
             .and_then(|index| self.hosts[index].as_mut())
+    }
+
+    pub(super) fn set_reconnect_paused(&mut self, host_id: HostId, paused: bool) -> bool {
+        self.host_mut(host_id)
+            .is_some_and(|host| core::mem::replace(&mut host.reconnect_paused, paused) != paused)
     }
 
     pub fn set_name(&mut self, host_id: HostId, name: FixedName) -> Result<bool, HostStateError> {
@@ -276,6 +283,7 @@ pub struct HostRuntimeState {
     pub connected: bool,
     pub encrypted: bool,
     pub bonded: bool,
+    pub reconnect_paused: bool,
     pub stored_report_ready: ReportReady,
     pub session_report_ready: ReportReady,
     pub keyboard_leds: Option<KeyboardLedState>,
@@ -287,10 +295,13 @@ pub struct HostRuntimeState {
 
 impl HostRuntimeState {
     pub const fn can_send(self, kind: ReportKind) -> bool {
-        self.connected && self.encrypted && self.session_report_ready.get(kind)
+        !self.reconnect_paused
+            && self.connected
+            && self.encrypted
+            && self.session_report_ready.get(kind)
     }
 
-    const fn has_bond(self) -> bool {
+    pub(crate) const fn has_bond(self) -> bool {
         self.bonded || self.bond.is_some()
     }
 }
@@ -302,6 +313,7 @@ impl Default for HostRuntimeState {
             connected: false,
             encrypted: false,
             bonded: false,
+            reconnect_paused: false,
             stored_report_ready: ReportReady::default(),
             session_report_ready: ReportReady::default(),
             keyboard_leds: None,
@@ -401,6 +413,7 @@ mod tests {
             .push_host(StoredHostProfile {
                 host_id: HOST_B,
                 bonded: true,
+                reconnect_paused: false,
                 keyboard_cccd_enabled: true,
                 mouse_cccd_enabled: false,
                 consumer_cccd_enabled: true,
@@ -439,6 +452,7 @@ mod tests {
             .push_host(StoredHostProfile {
                 host_id: HOST_A,
                 bonded: true,
+                reconnect_paused: false,
                 keyboard_cccd_enabled: true,
                 mouse_cccd_enabled: false,
                 consumer_cccd_enabled: false,

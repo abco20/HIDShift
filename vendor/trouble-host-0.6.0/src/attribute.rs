@@ -975,6 +975,23 @@ impl<T: AsGatt + ?Sized> Characteristic<T> {
         stack: &Stack<'_, C, P>,
         connection: &GattConnection<'_, '_, P>,
         value: &T,
+        observer: F,
+    ) -> Result<(), BleHostError<C::Error>>
+    where
+        C: Controller,
+        P: PacketPool,
+        F: FnMut(crate::host::TxObserverStage, &[u8]),
+    {
+        connection.server.set(self.handle, value.as_gatt())?;
+        self.notify_value_immediate(stack, connection, value, observer).await
+    }
+
+    /// Submit a notification directly without changing the shared attribute value.
+    pub async fn notify_value_immediate<C, P, F>(
+        &self,
+        stack: &Stack<'_, C, P>,
+        connection: &GattConnection<'_, '_, P>,
+        value: &T,
         mut observer: F,
     ) -> Result<(), BleHostError<C::Error>>
     where
@@ -982,22 +999,23 @@ impl<T: AsGatt + ?Sized> Characteristic<T> {
         P: PacketPool,
         F: FnMut(crate::host::TxObserverStage, &[u8]),
     {
-        let value = value.as_gatt();
-        let server = connection.server;
-        server.set(self.handle, value)?;
-
         let cccd_handle = self.cccd_handle.ok_or(Error::NotFound)?;
         let raw = connection.raw();
-        if !server.should_notify(raw, cccd_handle) {
+        if !raw.is_connected() {
+            return Err(Error::Disconnected.into());
+        }
+        if !connection.server.should_notify(raw, cccd_handle) {
             return Ok(());
         }
 
         let uns = AttUns::Notify {
             handle: self.handle,
-            data: value,
+            data: value.as_gatt(),
         };
         let pdu = gatt::assemble(raw, crate::att::AttServer::Unsolicited(uns))?;
-        stack.submit_immediate_pdu_with_tx_observer(raw, pdu, &mut observer).await
+        stack
+            .submit_immediate_pdu_with_tx_observer(raw, pdu, &mut observer)
+            .await
     }
 
     /// Write a value to a characteristic, and indicate a connection with the new value of the characteristic.

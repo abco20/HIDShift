@@ -107,44 +107,83 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
             }
         }
         BleTaskCommand::ActivateInput { .. } => {}
+        BleTaskCommand::SetHostReconnectPaused { paused: false, .. } => {}
+        BleTaskCommand::SetHostReconnectPaused { paused: true, .. } => {
+            // Give the controller a chance to transmit the preceding releases
+            // and a possible self-disconnect response before terminating the link.
+            if with_timeout(
+                ble_notify_timeout(conn),
+                conn.raw().wait_for_transmitted_packets(),
+            )
+            .await
+            .is_err()
+            {
+                log::debug!(
+                    "firmware: timed out draining BLE packets for host={}",
+                    host_id.0
+                );
+            }
+            disconnect_connection_slot(
+                slots,
+                connection_slots,
+                slot_index,
+                host_id,
+                management_requests,
+                publications,
+            );
+        }
         BleTaskCommand::Notify { report, reason, .. } => {
             let critical_release = reason != hidshift::NotifyReason::Input;
-            let notify_result = {
-                let params = conn.raw().params();
-                let timeout_ms = hid_notify_timeout_ms(
-                    params.conn_interval.as_micros() as u32,
-                    params.peripheral_latency,
-                );
-                with_timeout(
-                    Duration::from_millis(timeout_ms),
+            let max_attempts = if critical_release {
+                usize::from(hidshift::BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD)
+            } else {
+                1
+            };
+            let mut failed = true;
+            for attempt in 0..max_attempts {
+                let notify_result = with_timeout(
+                    ble_notify_timeout(conn),
                     send_ble_hid_report(stack, server, conn, report),
                 )
-                .await
-            };
-            // The direct-send API also writes the shared GATT attribute.
-            // Clear it before processing another ATT request, even on timeout.
-            clear_shared_hid_value(server, report);
-            let failed = match notify_result {
-                Ok(true) => false,
-                Ok(false) => {
-                    log::warn!(
-                        "firmware: ble notify failed host={} reason={:?}",
-                        host_id.0,
-                        reason
-                    );
-                    let _ = sender.try_send(ControlMessage::DiagnosticsEvent(
-                        RuntimeDiagnosticsEvent::BleNotifyFailed,
-                    ));
-                    true
+                .await;
+                // The direct-send API also writes the shared GATT attribute.
+                // Clear it before processing another ATT request, even on timeout.
+                clear_shared_hid_value(server, report);
+                match notify_result {
+                    Ok(Ok(())) => {
+                        failed = false;
+                        break;
+                    }
+                    Ok(Err(error)) => {
+                        log::warn!(
+                            "firmware: ble notify failed host={} reason={:?} attempt={}/{} err={:?}",
+                            host_id.0,
+                            reason,
+                            attempt + 1,
+                            max_attempts,
+                            error
+                        );
+                        if attempt + 1 == max_attempts {
+                            let _ = sender.try_send(ControlMessage::DiagnosticsEvent(
+                                RuntimeDiagnosticsEvent::BleNotifyFailed,
+                            ));
+                        }
+                    }
+                    Err(_) => {
+                        log::warn!(
+                            "firmware: ble notify timeout host={} attempt={}/{}",
+                            host_id.0,
+                            attempt + 1,
+                            max_attempts
+                        );
+                        if attempt + 1 == max_attempts {
+                            let _ = sender.try_send(ControlMessage::DiagnosticsEvent(
+                                RuntimeDiagnosticsEvent::BleNotifyTimedOut { critical_release },
+                            ));
+                        }
+                    }
                 }
-                Err(_) => {
-                    log::warn!("firmware: ble notify timeout host={}", host_id.0);
-                    let _ = sender.try_send(ControlMessage::DiagnosticsEvent(
-                        RuntimeDiagnosticsEvent::BleNotifyTimedOut { critical_release },
-                    ));
-                    true
-                }
-            };
+            }
             let connection_slot = &mut connection_slots[slot_index];
             if !failed {
                 connection_slot.hid_readback.store(report);
@@ -175,7 +214,10 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
                 .store(response);
             match with_timeout(
                 Duration::from_millis(MANAGEMENT_NOTIFY_TIMEOUT_MS),
-                server.management.response.notify_value(conn, bytes),
+                server
+                    .management
+                    .response
+                    .notify_value_immediate(stack, conn, bytes, |_, _| {}),
             )
             .await
             {
@@ -206,6 +248,14 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
     }
 }
 
+fn ble_notify_timeout(conn: &GattConnection<'_, '_, DefaultPacketPool>) -> Duration {
+    let params = conn.raw().params();
+    Duration::from_millis(hid_notify_timeout_ms(
+        params.conn_interval.as_micros() as u32,
+        params.peripheral_latency,
+    ))
+}
+
 fn log_missing_ble_slot(host_id: HostId) {
     log::debug!("firmware: no ble slot for host_id={}", host_id.0);
 }
@@ -216,6 +266,7 @@ fn ble_command_host_id(command: BleTaskCommand) -> HostId {
         | BleTaskCommand::AllowPairing { host_id }
         | BleTaskCommand::RejectPairing { host_id }
         | BleTaskCommand::ClearBond { host_id, .. }
+        | BleTaskCommand::SetHostReconnectPaused { host_id, .. }
         | BleTaskCommand::ActivateInput { host_id }
         | BleTaskCommand::ManagementResponse { host_id, .. }
         | BleTaskCommand::ManagementEvent { host_id, .. } => host_id,
@@ -224,6 +275,7 @@ fn ble_command_host_id(command: BleTaskCommand) -> HostId {
 
 pub(super) fn log_ble_command_without_connection(command: BleTaskCommand) {
     match command {
+        BleTaskCommand::SetHostReconnectPaused { .. } => {}
         BleTaskCommand::Notify {
             host_id, reason, ..
         } => {
@@ -283,7 +335,7 @@ async fn send_ble_hid_report<C, P>(
     server: &Server<'_>,
     conn: &GattConnection<'_, '_, P>,
     report: BleHidReport,
-) -> bool
+) -> Result<(), BleHostError<C::Error>>
 where
     C: Controller,
     P: PacketPool,
@@ -293,7 +345,7 @@ where
         // The runtime already carries a typed report with the exact GATT payload
         // width. Avoid rebuilding a generic notification vector and validating it
         // a second time on this latency-sensitive path.
-        let result = match report {
+        match report {
             BleHidReport::Keyboard(report) => {
                 server
                     .hid
@@ -330,8 +382,7 @@ where
                     )
                     .await
             }
-        };
-        result.is_ok()
+        }
     });
     core::future::poll_fn(|context| poll_hid_notify(notification.as_mut(), context)).await
 }

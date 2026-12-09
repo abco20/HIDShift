@@ -4,7 +4,7 @@ mod settings;
 mod status;
 
 use super::control::start_pairing_event;
-use super::{BridgeRuntime, RuntimeCommand, RuntimeError, push_command};
+use super::{BleTaskCommand, BridgeRuntime, RuntimeCommand, RuntimeError, push_command};
 use crate::bridge::BridgeEvent;
 use crate::ids::HostId;
 use crate::management::{
@@ -28,15 +28,31 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             now_ms,
             commands,
         )?;
+        let response = ManagementResponse {
+            request_id: request.request_id,
+            result,
+            payload,
+        };
+        if let Some(host_id) = self_disconnect_host(destination, request.command) {
+            // The reply must use the same FIFO as the release and pause commands.
+            let index = commands.iter().position(|command| matches!(command,
+                RuntimeCommand::BleCommand(BleTaskCommand::SetHostReconnectPaused { host_id: host, paused: true }) if *host == host_id
+            )).unwrap_or(commands.len());
+            return commands
+                .insert(
+                    index,
+                    RuntimeCommand::BleCommand(BleTaskCommand::ManagementResponse {
+                        host_id,
+                        response,
+                    }),
+                )
+                .map_err(|_| RuntimeError::CommandCapacity);
+        }
         push_command(
             commands,
             RuntimeCommand::ManagementResponse {
                 destination,
-                response: ManagementResponse {
-                    request_id: request.request_id,
-                    result,
-                    payload,
-                },
+                response,
             },
         )
     }
@@ -115,6 +131,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 }
                 ManagementCommand::StartPairing(_)
                 | ManagementCommand::ForgetHost(_)
+                | ManagementCommand::DisconnectHost(_)
+                | ManagementCommand::ConnectHost(_)
                 | ManagementCommand::SetHostName { .. }
                 | ManagementCommand::CancelPairing
                 | ManagementCommand::SelectOutputTarget(_) => {
@@ -190,6 +208,9 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     || matches!(target, OutputTarget::Ble(host) if !valid_management_host::<HOSTS>(host))
                 {
                     Err(ManagementResult::InvalidHost)
+                } else if matches!(target, OutputTarget::Ble(host_id) if hosts.host(host_id).is_some_and(|host| host.reconnect_paused))
+                {
+                    Err(ManagementResult::Unavailable)
                 } else {
                     Ok(BridgeEvent::SelectOutputTarget { target })
                 }
@@ -197,10 +218,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             ManagementCommand::StartPairing(host_id) => {
                 if !valid_management_host::<HOSTS>(host_id) {
                     Err(ManagementResult::InvalidHost)
-                } else if hosts
-                    .host(host_id)
-                    .is_some_and(|host| host.bonded || host.bond.is_some())
-                {
+                } else if hosts.host(host_id).is_some_and(|host| host.has_bond()) {
                     Err(ManagementResult::HostAlreadyBonded)
                 } else {
                     Ok(start_pairing_event(host_id, now_ms))
@@ -216,6 +234,21 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 ManagementResult::Ok => Ok(BridgeEvent::ClearHost { host_id }),
                 error => Err(error),
             },
+            ManagementCommand::DisconnectHost(host_id)
+            | ManagementCommand::ConnectHost(host_id) => {
+                match self.management_host_result(host_id) {
+                    ManagementResult::Ok
+                        if hosts.host(host_id).is_some_and(|host| host.has_bond()) =>
+                    {
+                        Ok(BridgeEvent::SetHostReconnectPaused {
+                            host_id,
+                            paused: matches!(command, ManagementCommand::DisconnectHost(_)),
+                        })
+                    }
+                    ManagementResult::Ok => Err(ManagementResult::HostNotFound),
+                    error => Err(error),
+                }
+            }
             ManagementCommand::SetHostName { host_id, name } => {
                 match self.management_host_result(host_id) {
                     ManagementResult::Ok => core::str::from_utf8(name.as_bytes())
@@ -241,6 +274,20 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     }
 }
 
+pub(super) fn self_disconnect_host(
+    destination: ManagementDestination,
+    command: ManagementCommand,
+) -> Option<HostId> {
+    match (destination, command) {
+        (ManagementDestination::Ble(source), ManagementCommand::DisconnectHost(host))
+            if source == host =>
+        {
+            Some(host)
+        }
+        _ => None,
+    }
+}
+
 pub(super) const fn valid_management_host<const HOSTS: usize>(host_id: HostId) -> bool {
     host_id.0 != 0 && (host_id.0 as usize) <= HOSTS && (host_id.0 as usize) <= 4
 }
@@ -250,6 +297,8 @@ pub(super) const fn management_command_requires_storage(command: &ManagementComm
         command,
         ManagementCommand::StartPairing(_)
             | ManagementCommand::ForgetHost(_)
+            | ManagementCommand::DisconnectHost(_)
+            | ManagementCommand::ConnectHost(_)
             | ManagementCommand::SetHostName { .. }
             | ManagementCommand::SetSetting { .. }
             | ManagementCommand::SelectOutputTarget(_)

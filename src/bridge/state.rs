@@ -108,7 +108,18 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
             .hosts
             .restore_with_active(storage, last_active_host)?;
         self.state.output_target = OutputTargetState::new();
-        self.state.output_target.selected = selected;
+        self.state.output_target.selected = match selected {
+            OutputTarget::Ble(host_id)
+                if self
+                    .state
+                    .hosts
+                    .host(host_id)
+                    .is_some_and(|host| host.reconnect_paused) =>
+            {
+                OutputTarget::Wired
+            }
+            _ => selected,
+        };
         self.state.mirror_target = storage.presentation.mirror_target;
         self.state.wired_ble_host = storage
             .presentation

@@ -1,4 +1,4 @@
-use hidshift::{SETTING_DESCRIPTORS, SettingDescriptor, SettingId, SettingScope, SettingTarget};
+use hidshift::{SETTING_DESCRIPTORS, SettingDescriptor, SettingId, SettingTarget};
 
 use SettingId::*;
 
@@ -34,8 +34,7 @@ pub(crate) fn descriptors(
     SETTING_DESCRIPTORS
         .iter()
         .filter(move |descriptor| match target {
-            SettingTarget::Global => descriptor.scope == SettingScope::Global,
-            SettingTarget::Destination(_) => descriptor.scope == SettingScope::Destination,
+            SettingTarget::Global | SettingTarget::Destination(_) => descriptor.applies_to(target),
             SettingTarget::Input(_) => setting_matches_device(descriptor.id, flags),
         })
 }

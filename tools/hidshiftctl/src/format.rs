@@ -4,10 +4,12 @@ use std::io::{self, Write};
 use hidshift::{
     HostId, ManagementCommand, ManagementHostStatus, ManagementOutputTarget, ManagementResponse,
     ManagementResponsePayload, ManagementResult, ManagementSetting, ManagementUsbDevice,
-    MirrorCandidateId, SettingScope, SettingTarget, setting_by_key,
+    MirrorCandidateId, SettingTarget, SettingValueKind, setting_by_key,
 };
 
-use crate::settings::{choice_cli_name, list_settings, unknown_setting_message};
+use crate::settings::{
+    choice_cli_name, list_settings, setting_target_help, unknown_setting_message,
+};
 use crate::transport::{ManagementTransport, ensure_ok, request};
 
 pub(super) fn write_stdout_line(arguments: std::fmt::Arguments<'_>) {
@@ -38,7 +40,7 @@ pub(super) async fn print_destinations(
         "selected: {}",
         display_host(status.active_host.map(|host| host.0))
     );
-    println!("connected:");
+    println!("destinations:");
     for index in 0..status.host_count.min(4) as usize {
         let flags = status.hosts[index];
         if !flags.known {
@@ -354,15 +356,10 @@ pub(super) fn print_setting_description(key: &str) -> Result<(), Box<dyn Error>>
     let descriptor = setting_by_key(key).ok_or_else(|| unknown_setting_message(key))?;
     println!("{} ({})", descriptor.label, descriptor.key);
     println!("  {}", descriptor.description);
-    println!(
-        "  対象: {}",
-        match descriptor.scope {
-            SettingScope::Global => "本体全体",
-            SettingScope::Input => "USB入力プロファイル（--inputが必要）",
-            SettingScope::Destination => "接続先（--destination wired|1..4が必要）",
-        }
-    );
-    if descriptor.choices.is_empty() {
+    println!("  対象: {}", setting_target_help(descriptor));
+    if descriptor.kind == SettingValueKind::Bool {
+        println!("  値: off (0), on (1)");
+    } else if descriptor.choices.is_empty() {
         println!(
             "  値: {}{}〜{}{}（刻み {}{}）",
             descriptor.min,
@@ -393,7 +390,7 @@ pub(super) fn print_setting_description(key: &str) -> Result<(), Box<dyn Error>>
 }
 
 fn display_setting_value(descriptor: &hidshift::SettingDescriptor, value: i32) -> String {
-    if descriptor.kind == hidshift::SettingValueKind::Bool {
+    if descriptor.kind == SettingValueKind::Bool {
         return if value == 0 { "オフ" } else { "オン" }.into();
     }
     if let Some(choice) = descriptor
@@ -448,6 +445,9 @@ fn display_slot(status: ManagementHostStatus) -> String {
     if status.bonded {
         states.push("bonded");
     }
+    if status.reconnect_paused {
+        states.push("paused");
+    }
     if states.is_empty() {
         "empty".to_owned()
     } else {
@@ -458,6 +458,23 @@ fn display_slot(status: ManagementHostStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displays_reconnect_pause_alongside_other_host_flags() {
+        let host = ManagementHostStatus {
+            known: true,
+            bonded: true,
+            ..ManagementHostStatus::empty()
+        };
+        assert_eq!(display_slot(host), "registered, bonded");
+        assert_eq!(
+            display_slot(ManagementHostStatus {
+                reconnect_paused: true,
+                ..host
+            }),
+            "registered, bonded, paused"
+        );
+    }
 
     #[test]
     fn input_list_identifies_the_settings_profile_for_each_device() {

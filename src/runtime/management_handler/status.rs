@@ -1,5 +1,6 @@
 //! Management wire payloads derived from runtime state.
 
+use crate::bridge::HostRuntimeState;
 use crate::ids::HostId;
 use crate::management::{
     ManagementCommand, ManagementDestination, ManagementHostInfo, ManagementHostName,
@@ -11,6 +12,16 @@ use crate::management::{
 use crate::output_target::MirrorCandidateId;
 use crate::runtime::{BridgeRuntime, RUNTIME_HISTORY_CAPACITY};
 use crate::settings::{SETTING_COUNT, SETTINGS_SCHEMA_HASH, SETTINGS_SCHEMA_VERSION};
+
+fn host_status(host: &HostRuntimeState) -> ManagementHostStatus {
+    ManagementHostStatus {
+        known: true,
+        connected: host.connected,
+        encrypted: host.encrypted,
+        bonded: host.has_bond(),
+        reconnect_paused: host.reconnect_paused,
+    }
+}
 
 impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_INTERFACES> {
     pub(super) fn management_response_payload(
@@ -112,12 +123,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         for index in 0..HOSTS.min(4) {
             let host_id = HostId((index + 1) as u8);
             if let Some(host) = self.bridge.state().hosts.host(host_id) {
-                status.hosts[index] = ManagementHostStatus {
-                    known: true,
-                    connected: host.connected,
-                    encrypted: host.encrypted,
-                    bonded: host.bonded || host.bond.is_some(),
-                };
+                status.hosts[index] = host_status(host);
             }
         }
         status
@@ -176,12 +182,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             .unwrap_or_else(ManagementHostName::empty);
         Some(ManagementHostInfo {
             host_id,
-            status: ManagementHostStatus {
-                known: true,
-                connected: host.connected,
-                encrypted: host.encrypted,
-                bonded: host.bonded || host.bond.is_some(),
-            },
+            status: host_status(host),
             name,
             name_source,
         })

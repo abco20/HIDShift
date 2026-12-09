@@ -9,7 +9,7 @@ mod tests;
 
 use heapless::Vec;
 
-use crate::management::{ManagementEvent, ManagementRequest, ManagementResponse};
+use crate::management::{MANAGEMENT_EVENT_LEN, MANAGEMENT_REQUEST_LEN, MANAGEMENT_RESPONSE_LEN};
 
 use super::control_fragment::ControlResponseAssembler;
 use super::message::{
@@ -31,8 +31,8 @@ pub enum DeviceLinkEvent {
     ProfileCommit { transfer_id: u32 },
     RawEndpointIn(RawEndpointReport),
     ControlResponse(MirrorControlResponse),
-    ManagementResponse(ManagementResponse),
-    ManagementEvent(ManagementEvent),
+    ManagementResponse([u8; MANAGEMENT_RESPONSE_LEN]),
+    ManagementEvent([u8; MANAGEMENT_EVENT_LEN]),
     EnterUpdateMode(DeviceUpdateMode),
 }
 
@@ -61,7 +61,7 @@ pub struct DeviceLink {
     active_profile_hash: u32,
     control_request_tx: Option<(MirrorControlRequest, u16)>,
     control_response_assembler: ControlResponseAssembler,
-    management_request_tx: Option<ManagementRequest>,
+    management_request_tx: Option<[u8; MANAGEMENT_REQUEST_LEN]>,
 }
 
 impl DeviceLink {

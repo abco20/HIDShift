@@ -6,16 +6,12 @@ use hidshift::interchip::{
     ControlStatus, MirrorControlRequest, MirrorControlResponse, RawEndpointReport,
     StandardInputReport, StandardOutputReport,
 };
+use hidshift::management::hid;
 use hidshift::mirror::{MIRROR_ENDPOINTS_MAX, MirrorControlForwarder, UsbDevicePlan};
 use hidshift::reports::{
     ConsumerReport, Keyboard6KroReport, MOUSE_REPORT_LEN, MouseReport, StandardHidReport,
 };
-use hidshift::{
-    MANAGEMENT_HID_EVENT_PACKET_LEN, MANAGEMENT_HID_EVENT_REPORT_ID,
-    MANAGEMENT_HID_REQUEST_PACKET_LEN, MANAGEMENT_HID_REQUEST_REPORT_ID,
-    MANAGEMENT_HID_RESPONSE_PACKET_LEN, MANAGEMENT_HID_RESPONSE_REPORT_ID, ManagementEvent,
-    ManagementRequest, ManagementResponse,
-};
+use hidshift::{MANAGEMENT_EVENT_LEN, MANAGEMENT_REQUEST_LEN, MANAGEMENT_RESPONSE_LEN};
 use usb_device::UsbDirection;
 use usb_device::class_prelude::*;
 use usb_device::control::{Recipient, Request, RequestType};
@@ -107,7 +103,7 @@ pub struct DynamicUsb<'a, B: UsbBus> {
     pending_out: Deque<RawPacket, USB_OUTPUT_QUEUE_CAPACITY>,
     fallback: bool,
     pending_standard_output: Option<StandardOutputReport>,
-    pending_management_request: Option<ManagementRequest>,
+    pending_management_request: Option<[u8; MANAGEMENT_REQUEST_LEN]>,
     fallback_idle: [u8; FALLBACK_INTERFACE_COUNT],
     fallback_protocol: [u8; FALLBACK_INTERFACE_COUNT],
     fallback_last_input: [Option<RawPacket>; FALLBACK_INTERFACE_COUNT],
@@ -215,28 +211,22 @@ impl<'a, B: UsbBus> DynamicUsb<'a, B> {
         }
     }
 
-    pub fn take_management_request(&mut self) -> Option<ManagementRequest> {
+    pub fn take_management_request(&mut self) -> Option<[u8; MANAGEMENT_REQUEST_LEN]> {
         self.pending_management_request.take()
     }
 
-    pub fn restore_management_request(&mut self, request: ManagementRequest) {
+    pub fn restore_management_request(&mut self, request: [u8; MANAGEMENT_REQUEST_LEN]) {
         if self.pending_management_request.is_none() {
             self.pending_management_request = Some(request);
         }
     }
 
-    pub fn enqueue_management_response(&mut self, response: ManagementResponse) {
-        let mut packet = [0; MANAGEMENT_HID_RESPONSE_PACKET_LEN];
-        packet[0] = MANAGEMENT_HID_RESPONSE_REPORT_ID;
-        packet[1..].copy_from_slice(&response.encode());
-        self.enqueue_management_packet(&packet);
+    pub fn enqueue_management_response(&mut self, response: [u8; MANAGEMENT_RESPONSE_LEN]) {
+        self.enqueue_management_packet(&hid::response_packet(response));
     }
 
-    pub fn enqueue_management_event(&mut self, event: ManagementEvent) {
-        let mut packet = [0; MANAGEMENT_HID_EVENT_PACKET_LEN];
-        packet[0] = MANAGEMENT_HID_EVENT_REPORT_ID;
-        packet[1..].copy_from_slice(&event.encode());
-        self.enqueue_management_packet(&packet);
+    pub fn enqueue_management_event(&mut self, event: [u8; MANAGEMENT_EVENT_LEN]) {
+        self.enqueue_management_packet(&hid::event_packet(event));
     }
 
     fn enqueue_management_packet(&mut self, bytes: &[u8]) {
@@ -251,19 +241,6 @@ impl<'a, B: UsbBus> DynamicUsb<'a, B> {
         {
             self.dropped_packets = self.dropped_packets.saturating_add(1);
         }
-    }
-
-    fn accept_management_request(&mut self, report_id: u8, bytes: &[u8]) -> bool {
-        if report_id != MANAGEMENT_HID_REQUEST_REPORT_ID
-            || self.pending_management_request.is_some()
-        {
-            return false;
-        }
-        let Ok(request) = ManagementRequest::decode(bytes) else {
-            return false;
-        };
-        self.pending_management_request = Some(request);
-        true
     }
 
     pub fn standard_input_capacity(&self) -> usize {
@@ -445,26 +422,24 @@ impl<'a, B: UsbBus> DynamicUsb<'a, B> {
             }
             let mut data = [0; RAW_PACKET_MAX_LEN];
             match output.endpoint.read(&mut data) {
+                Ok(length) if self.fallback && output.address == MANAGEMENT_OUT_ENDPOINT => {
+                    let accepted =
+                        data[..length]
+                            .split_first()
+                            .is_some_and(|(&report_id, bytes)| {
+                                accept_management_request(
+                                    &mut self.pending_management_request,
+                                    report_id,
+                                    bytes,
+                                )
+                            });
+                    if !accepted {
+                        self.dropped_packets = self.dropped_packets.saturating_add(1);
+                    }
+                }
                 Ok(length) => {
                     if let Ok(packet) = RawPacket::new(output.address, &data[..length]) {
-                        if self.fallback && output.address == MANAGEMENT_OUT_ENDPOINT {
-                            let request = (packet.data().len()
-                                >= MANAGEMENT_HID_REQUEST_PACKET_LEN
-                                && packet.data()[0] == MANAGEMENT_HID_REQUEST_REPORT_ID
-                                && self.pending_management_request.is_none())
-                            .then(|| {
-                                ManagementRequest::decode(
-                                    &packet.data()[1..MANAGEMENT_HID_REQUEST_PACKET_LEN],
-                                )
-                                .ok()
-                            })
-                            .flatten();
-                            if let Some(request) = request {
-                                self.pending_management_request = Some(request);
-                            } else {
-                                self.dropped_packets = self.dropped_packets.saturating_add(1);
-                            }
-                        } else if self.fallback && output.address == 0x01 {
+                        if self.fallback && output.address == 0x01 {
                             self.pending_standard_output =
                                 StandardOutputReport::new(1, packet.data()).ok();
                         } else {
@@ -518,6 +493,18 @@ impl<'a, B: UsbBus> DynamicUsb<'a, B> {
         self.pending_control_direction = Some(request.direction);
         Ok(())
     }
+}
+
+fn accept_management_request(
+    pending: &mut Option<[u8; MANAGEMENT_REQUEST_LEN]>,
+    report_id: u8,
+    bytes: &[u8],
+) -> bool {
+    if pending.is_some() {
+        return false;
+    }
+    *pending = hid::request_payload(report_id, bytes);
+    pending.is_some()
 }
 
 impl<B: UsbBus> UsbClass<B> for DynamicUsb<'_, B> {
@@ -630,7 +617,11 @@ impl<B: UsbBus> UsbClass<B> for DynamicUsb<'_, B> {
                 let report_id = request.value as u8;
                 if request.request == HID_SET_REPORT
                     && report_type == HID_REPORT_TYPE_OUTPUT
-                    && self.accept_management_request(report_id, transfer.data())
+                    && accept_management_request(
+                        &mut self.pending_management_request,
+                        report_id,
+                        transfer.data(),
+                    )
                 {
                     let _ = transfer.accept();
                 } else {

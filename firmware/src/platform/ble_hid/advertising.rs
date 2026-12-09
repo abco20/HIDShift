@@ -31,6 +31,9 @@ pub(super) enum BleConnectionAdmission {
         restored_host: Option<StoredHostProfile>,
     },
     RejectUnknown,
+    RejectBonded {
+        host_id: HostId,
+    },
     RejectBackoff {
         remaining_ms: u64,
     },
@@ -51,7 +54,10 @@ where
     if control.peer_is_revoked(peer) {
         return BleConnectionAdmission::RejectUnknown;
     }
-    let restored_host = control.bonded_host(peer);
+    let restored_host = match control.admit_bonded_peer(peer) {
+        Ok(host) => host,
+        Err(host_id) => return BleConnectionAdmission::RejectBonded { host_id },
+    };
     if restored_host.is_none()
         && control.pairing_host() == Some(HostId(1))
         && !telemetry::primary_pairing_peer_allowed(|| conn.peer_address().into_inner())
@@ -71,21 +77,17 @@ where
     let Some(host_id) = resolved_host else {
         return BleConnectionAdmission::RejectUnknown;
     };
-    if control.pairing_allowed(host_id) || control.auto_reconnect() {
-        let peer = restored_host
-            .and_then(|host| host.bond)
-            .map_or(peer, |bond| BlePeerIdentity {
-                peer_address: bond.peer_address,
-                peer_address_kind: bond.peer_address_kind,
-                peer_irk: bond.peer_irk,
-            });
-        BleConnectionAdmission::Accept {
-            host_id,
-            peer,
-            restored_host,
-        }
-    } else {
-        BleConnectionAdmission::RejectUnknown
+    let peer = restored_host
+        .and_then(|host| host.bond)
+        .map_or(peer, |bond| BlePeerIdentity {
+            peer_address: bond.peer_address,
+            peer_address_kind: bond.peer_address_kind,
+            peer_irk: bond.peer_irk,
+        });
+    BleConnectionAdmission::Accept {
+        host_id,
+        peer,
+        restored_host,
     }
 }
 
@@ -161,7 +163,7 @@ where
     }
 }
 
-pub(super) async fn advertise_ble<'values, C>(
+async fn advertise_ble<'values, C>(
     peripheral: &mut Peripheral<'values, C, DefaultPacketPool>,
     restrict_to_accept_list: bool,
 ) -> Result<Connection<'values, DefaultPacketPool>, BleHostError<C::Error>>

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ble::connection::{BleConnectionSlots, BlePeerIdentity, BleReconnectPolicy};
 use crate::ble::{BleHidAttribute, BleHostAdapterEvent};
 use crate::bridge::NotifyReason;
 use crate::ids::InterfaceId;
@@ -14,7 +15,8 @@ use crate::reports::{BleHidReport, BleKeyboard6KroReport, ReportKind};
 use crate::settings::{SettingId, SettingTarget};
 use crate::storage::{
     FixedName, StoragePersistPriority, StoragePersistence, StorageTaskAction, StorageTaskPolicy,
-    StoredHostProfile,
+    StoredAddressKind, StoredBond, StoredHostProfile, StoredSecurityLevel, decode_storage_image,
+    encode_storage_image,
 };
 use crate::usb_hid::output::KeyboardLedOutputReport;
 
@@ -93,7 +95,451 @@ fn management_status_reports_all_slots_and_live_state() {
             connected: true,
             encrypted: true,
             bonded: true,
+            reconnect_paused: false,
         }
+    );
+}
+
+#[test]
+fn manual_disconnect_and_connect_restore_reconnect_policy_and_cycling_after_reboot() {
+    let mut storage = StorageState::new(3);
+    let hosts = [HostId(1), HostId(2), HostId(3)];
+    let tablet = hosts[0];
+    let peer = BlePeerIdentity {
+        peer_address: [1, 2, 3, 4, 5, 6],
+        peer_address_kind: StoredAddressKind::Public,
+        peer_irk: None,
+    };
+    storage.last_active_host = Some(tablet);
+    for host_id in hosts {
+        storage
+            .push_host(StoredHostProfile {
+                host_id,
+                bonded: true,
+                keyboard_cccd_enabled: true,
+                mouse_cccd_enabled: true,
+                consumer_cccd_enabled: true,
+                bond: (host_id == tablet).then_some(StoredBond {
+                    peer_address: peer.peer_address,
+                    peer_address_kind: peer.peer_address_kind,
+                    peer_irk: peer.peer_irk,
+                    ltk: [1; 16],
+                    is_bonded: true,
+                    security_level: StoredSecurityLevel::Encrypted,
+                }),
+                ..StoredHostProfile::empty()
+            })
+            .unwrap();
+    }
+    let mut runtime = BridgeRuntime::<4, 1>::new(0);
+    let mut commands = heapless::Vec::<RuntimeCommand, 16>::new();
+    runtime
+        .restore_storage_state(&storage, &mut commands)
+        .unwrap();
+    let connect_events = |host_id| {
+        [
+            BridgeEvent::HostConnected { host_id },
+            BridgeEvent::HostSecurityChanged {
+                host_id,
+                encrypted: true,
+                bonded: true,
+                bond: None,
+            },
+        ]
+    };
+    for host_id in hosts {
+        for event in connect_events(host_id) {
+            runtime
+                .handle_event::<16, 16>(event, &mut commands)
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        runtime.management_output_target_status().active,
+        Some(ManagementOutputTarget::Ble(tablet))
+    );
+
+    runtime
+        .handle_input::<16, 16, 2>(
+            management_request(ManagementCommand::DisconnectHost(tablet), 1),
+            &mut commands,
+        )
+        .unwrap();
+    let mut ble = commands.iter().filter_map(|command| match command {
+        RuntimeCommand::BleCommand(command) => Some(*command),
+        _ => None,
+    });
+    for kind in [
+        ReportKind::Keyboard,
+        ReportKind::Mouse,
+        ReportKind::Consumer,
+    ] {
+        assert!(
+            matches!(ble.next(), Some(BleTaskCommand::Notify { host_id, report, reason: NotifyReason::TargetSwitchRelease }) if host_id == tablet && report.kind() == kind)
+        );
+    }
+    assert_eq!(
+        ble.next(),
+        Some(BleTaskCommand::ActivateInput { host_id: hosts[1] })
+    );
+    assert_eq!(
+        ble.next(),
+        Some(BleTaskCommand::SetHostReconnectPaused {
+            host_id: tablet,
+            paused: true
+        })
+    );
+    assert_eq!(ble.next(), None);
+    assert_eq!(management_response(&commands).result, ManagementResult::Ok);
+    let host = management_status(&commands).hosts[0];
+    assert!(host.bonded && host.reconnect_paused && !host.connected);
+    assert!(commands.contains(&RuntimeCommand::PersistStorage {
+        priority: StoragePersistPriority::Critical
+    }));
+    assert_eq!(runtime.storage_generation(), 4);
+
+    runtime
+        .handle_input::<16, 16, 2>(
+            management_request(ManagementCommand::DisconnectHost(tablet), 2),
+            &mut commands,
+        )
+        .unwrap();
+    assert_eq!(management_response(&commands).result, ManagementResult::Ok);
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, RuntimeCommand::BleCommand(_)))
+    );
+    assert_eq!(runtime.storage_generation(), 4);
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, RuntimeCommand::PersistStorage { .. }))
+    );
+
+    let saved_state = |runtime: &BridgeRuntime<4, 1>| {
+        decode_storage_image(&encode_storage_image(&runtime.storage_state().unwrap()).unwrap())
+            .unwrap()
+    };
+    let paused = saved_state(&runtime);
+    assert_eq!(
+        paused.hosts()[0],
+        StoredHostProfile {
+            reconnect_paused: true,
+            ..storage.hosts()[0]
+        }
+    );
+    let policy = BleReconnectPolicy::<4>::from_storage(Some(&paused));
+    let slots = BleConnectionSlots::<4>::new();
+    assert!(!policy.should_advertise(paused.hosts(), &slots, false));
+    assert_eq!(
+        policy.admit_bonded_peer(paused.hosts(), peer, Some(hosts[1])),
+        Err(tablet)
+    );
+
+    runtime = BridgeRuntime::new(0);
+    runtime
+        .restore_storage_state(&paused, &mut commands)
+        .unwrap();
+    assert!(runtime.management_status().hosts[0].reconnect_paused);
+    for event in hosts.into_iter().flat_map(connect_events) {
+        runtime
+            .handle_event::<16, 16>(event, &mut commands)
+            .unwrap();
+    }
+    assert_eq!(
+        runtime.management_output_target_status().ready_ble_mask,
+        0b0110
+    );
+    let cycle = RuntimeInput::ButtonIntent {
+        intent: ButtonIntent::NextConnectedTarget,
+        now_ms: 2_000,
+    };
+    for host_id in [hosts[2], hosts[1], hosts[2]] {
+        runtime
+            .handle_input::<16, 16, 2>(cycle.clone(), &mut commands)
+            .unwrap();
+        assert_eq!(
+            runtime.management_output_target_status().active,
+            Some(ManagementOutputTarget::Ble(host_id))
+        );
+    }
+
+    runtime
+        .handle_input::<16, 16, 2>(
+            management_request(ManagementCommand::ConnectHost(tablet), 3),
+            &mut commands,
+        )
+        .unwrap();
+    assert!(commands.contains(&RuntimeCommand::BleCommand(
+        BleTaskCommand::SetHostReconnectPaused {
+            host_id: tablet,
+            paused: false
+        }
+    )));
+    assert!(!management_status(&commands).hosts[0].reconnect_paused);
+    assert!(commands.contains(&RuntimeCommand::PersistStorage {
+        priority: StoragePersistPriority::Critical
+    }));
+    assert_eq!(
+        runtime.management_output_target_status().active,
+        Some(ManagementOutputTarget::Ble(hosts[2]))
+    );
+    let generation = runtime.storage_generation();
+    runtime
+        .handle_input::<16, 16, 2>(
+            management_request(ManagementCommand::ConnectHost(tablet), 4),
+            &mut commands,
+        )
+        .unwrap();
+    assert_eq!(management_response(&commands).result, ManagementResult::Ok);
+    assert_eq!(runtime.storage_generation(), generation);
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, RuntimeCommand::PersistStorage { .. }))
+    );
+
+    let resumed = saved_state(&runtime);
+    assert_eq!(resumed.hosts()[0], storage.hosts()[0]);
+    let policy = BleReconnectPolicy::<4>::from_storage(Some(&resumed));
+    assert!(policy.should_advertise(resumed.hosts(), &slots, false));
+    assert_eq!(
+        policy.admit_bonded_peer(resumed.hosts(), peer, None),
+        Ok(Some(&resumed.hosts()[0]))
+    );
+
+    runtime = BridgeRuntime::new(0);
+    runtime
+        .restore_storage_state(&resumed, &mut commands)
+        .unwrap();
+    assert!(!runtime.management_status().hosts[0].reconnect_paused);
+    for event in hosts.into_iter().flat_map(connect_events) {
+        runtime
+            .handle_event::<16, 16>(event, &mut commands)
+            .unwrap();
+    }
+    for host_id in [tablet, hosts[1], hosts[2], tablet] {
+        runtime
+            .handle_input::<16, 16, 2>(cycle.clone(), &mut commands)
+            .unwrap();
+        assert_eq!(
+            runtime.management_output_target_status().active,
+            Some(ManagementOutputTarget::Ble(host_id))
+        );
+        assert!(runtime.management_status().hosts[0].connected);
+        assert!(!commands.iter().any(|command| matches!(
+            command,
+            RuntimeCommand::BleCommand(BleTaskCommand::SetHostReconnectPaused { .. })
+        )));
+    }
+}
+
+#[test]
+fn pairing_and_forgetting_reset_persisted_reconnect_pause() {
+    let host_id = HostId(1);
+    let unbonded = HostId(2);
+    let mut storage = StorageState::new(0);
+    storage.global_settings.boot_target = host_id.0;
+    for (host_id, bonded) in [(host_id, true), (unbonded, false)] {
+        storage
+            .push_host(StoredHostProfile {
+                host_id,
+                bonded,
+                reconnect_paused: true,
+                ..StoredHostProfile::empty()
+            })
+            .unwrap();
+    }
+    let mut runtime = BridgeRuntime::<4, 1>::new(0);
+    let mut commands = heapless::Vec::<RuntimeCommand, 16>::new();
+    runtime
+        .restore_storage_state(&storage, &mut commands)
+        .unwrap();
+    assert!(runtime.management_status().hosts[0].reconnect_paused);
+    assert!(runtime.management_status().hosts[1].reconnect_paused);
+    assert_eq!(
+        runtime.management_output_target_status().selected,
+        ManagementOutputTarget::Wired
+    );
+
+    runtime
+        .handle_input::<16, 16, 2>(
+            management_request(ManagementCommand::ForgetHost(host_id), 1),
+            &mut commands,
+        )
+        .unwrap();
+    assert_eq!(management_response(&commands).result, ManagementResult::Ok);
+    let persist = RuntimeCommand::PersistStorage {
+        priority: StoragePersistPriority::Critical,
+    };
+    assert!(commands.contains(&persist));
+    assert_eq!(
+        runtime.management_status().hosts[0],
+        ManagementHostStatus::empty()
+    );
+    assert_eq!(
+        runtime.storage_state().unwrap().hosts(),
+        &storage.hosts()[1..]
+    );
+
+    runtime
+        .handle_input::<16, 16, 2>(
+            management_request(ManagementCommand::StartPairing(unbonded), 2),
+            &mut commands,
+        )
+        .unwrap();
+    assert_eq!(management_response(&commands).result, ManagementResult::Ok);
+    assert!(commands.contains(&persist));
+    assert!(!runtime.storage_state().unwrap().hosts()[0].reconnect_paused);
+
+    runtime
+        .handle_event::<16, 16>(
+            BridgeEvent::SetHostReconnectPaused {
+                host_id: unbonded,
+                paused: true,
+            },
+            &mut commands,
+        )
+        .unwrap();
+    runtime
+        .handle_event::<16, 16>(
+            BridgeEvent::HostSecurityChanged {
+                host_id: unbonded,
+                encrypted: true,
+                bonded: true,
+                bond: None,
+            },
+            &mut commands,
+        )
+        .unwrap();
+    assert!(commands.contains(&persist));
+    assert!(!runtime.management_status().hosts[1].reconnect_paused);
+    assert!(!runtime.storage_state().unwrap().hosts()[0].reconnect_paused);
+}
+
+#[test]
+fn manual_host_commands_reject_invalid_and_unbonded_slots() {
+    let mut runtime = BridgeRuntime::<4, 1>::new(0);
+    let mut commands = heapless::Vec::<RuntimeCommand, 16>::new();
+    runtime
+        .handle_event::<16, 16>(
+            BridgeEvent::HostConnected { host_id: HostId(1) },
+            &mut commands,
+        )
+        .unwrap();
+    for (host, expected) in [
+        (HostId(0), ManagementResult::InvalidHost),
+        (HostId(5), ManagementResult::InvalidHost),
+        (HostId(1), ManagementResult::HostNotFound),
+        (HostId(2), ManagementResult::HostNotFound),
+    ] {
+        for command in [
+            ManagementCommand::DisconnectHost(host),
+            ManagementCommand::ConnectHost(host),
+        ] {
+            runtime
+                .handle_input::<16, 16, 2>(management_request(command, 1), &mut commands)
+                .unwrap();
+            assert_eq!(management_response(&commands).result, expected);
+            assert_eq!(commands.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn ble_self_disconnect_replies_after_release_and_falls_back_to_linked_wired() {
+    let host_id = HostId(1);
+    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let wired_ready = || {
+        RuntimeInput::DeviceUsbState(crate::interchip::UsbState {
+            attached: true,
+            configured: true,
+            fallback_active: true,
+            healthy: true,
+            active_profile_hash: 0,
+            error_code: 0,
+        })
+    };
+    owner.process_input(wired_ready()).unwrap();
+    for event in [
+        BridgeEvent::HostConnected { host_id },
+        BridgeEvent::HostSecurityChanged {
+            host_id,
+            encrypted: true,
+            bonded: true,
+            bond: None,
+        },
+        BridgeEvent::CccdChanged {
+            host_id,
+            report: ReportKind::Keyboard,
+            enabled: true,
+        },
+        BridgeEvent::SelectOutputTarget {
+            target: OutputTarget::Ble(host_id),
+        },
+    ] {
+        owner
+            .process_input(RuntimeInput::BridgeEvent(event))
+            .unwrap();
+    }
+    owner
+        .process_input(management_request(
+            ManagementCommand::SetWiredHostLink {
+                ble_host: Some(host_id),
+            },
+            1,
+        ))
+        .unwrap();
+    owner
+        .process_input(RuntimeInput::StorageHealthChanged(
+            crate::storage::StorageHealth::Unavailable,
+        ))
+        .unwrap();
+
+    let disconnect = || RuntimeInput::ManagementRequest {
+        destination: ManagementDestination::Ble(host_id),
+        request: ManagementRequest {
+            request_id: 2,
+            command: ManagementCommand::DisconnectHost(host_id),
+        },
+        now_ms: 1_000,
+    };
+    owner.process_input(disconnect()).unwrap();
+    assert!(matches!(
+        owner.queues().ble.as_slice(),
+        [BleTaskCommand::ManagementResponse {
+            response: ManagementResponse {
+                result: ManagementResult::Unavailable,
+                ..
+            },
+            ..
+        },]
+    ));
+    assert!(owner.pending_storage_snapshot().unwrap().is_none());
+    assert!(!owner.runtime().management_status().hosts[0].reconnect_paused);
+    owner
+        .process_input(RuntimeInput::StorageHealthChanged(
+            crate::storage::StorageHealth::Persistent,
+        ))
+        .unwrap();
+    owner.process_input(disconnect()).unwrap();
+    assert!(matches!(owner.queues().ble.as_slice(), [
+        BleTaskCommand::Notify { report: BleHidReport::Keyboard(report), reason: NotifyReason::TargetSwitchRelease, .. },
+        BleTaskCommand::ManagementResponse { response: ManagementResponse { result: ManagementResult::Ok, request_id: 2, .. }, .. },
+        BleTaskCommand::SetHostReconnectPaused { paused: true, .. },
+    ] if *report == BleKeyboard6KroReport::release()));
+    let (snapshot, priority) = owner.pending_storage_snapshot().unwrap().unwrap();
+    assert_eq!(priority, StoragePersistPriority::Critical);
+    assert!(snapshot.hosts()[0].reconnect_paused);
+    assert_eq!(
+        owner.runtime().management_output_target_status().selected,
+        ManagementOutputTarget::Wired
+    );
+    owner.process_input(wired_ready()).unwrap();
+    assert_eq!(
+        owner.runtime().management_output_target_status().active,
+        Some(ManagementOutputTarget::Wired)
     );
 }
 
@@ -390,7 +836,7 @@ fn settings_batches_match_individual_reads_in_at_most_two_pages() {
     ] {
         let mut descriptors = crate::SETTING_DESCRIPTORS
             .iter()
-            .filter(|descriptor| descriptor.scope == target.scope());
+            .filter(|descriptor| descriptor.applies_to(target));
         let mut next_index = Some(0);
         for _ in 0..page_count {
             let start_index = next_index.unwrap();
@@ -1984,6 +2430,7 @@ fn management_host_name_is_returned_and_persisted() {
                 connected: true,
                 encrypted: false,
                 bonded: false,
+                reconnect_paused: false,
             },
             name,
             name_source: 2,
@@ -2941,6 +3388,7 @@ fn numbered_usb_keyboard_input(bytes: [u8; 2]) -> RealtimeInput {
                 usage_page: USAGE_PAGE_KEYBOARD,
                 usage_min: 0,
                 usage_max: 0x65,
+                array_usage_index: None,
                 bit_offset: 0,
                 bit_size: 8,
                 count: 1,
@@ -3630,8 +4078,9 @@ fn destination_platform_metadata_does_not_interrupt_current_input() {
 
 #[test]
 fn f14_shortcut_cycles_ready_targets_from_a_composite_usb_device() {
-    for (linked, targets) in [
+    for (linked, paused, targets) in [
         (
+            None,
             None,
             &[
                 OutputTarget::Ble(HostId(1)),
@@ -3641,20 +4090,27 @@ fn f14_shortcut_cycles_ready_targets_from_a_composite_usb_device() {
         ),
         (
             Some(HostId(1)),
+            None,
             &[OutputTarget::Ble(HostId(2)), OutputTarget::Wired][..],
         ),
+        (
+            None,
+            Some(HostId(2)),
+            &[OutputTarget::Ble(HostId(1)), OutputTarget::Wired][..],
+        ),
     ] {
-        exercise_usb_f14_shortcut(linked, targets, false);
+        exercise_usb_f14_shortcut(linked, paused, targets, false);
     }
 }
 
 #[test]
 fn f14_shortcut_works_on_the_first_press_after_a_destination_mapping_change() {
-    exercise_usb_f14_shortcut(None, &[OutputTarget::Ble(HostId(1))], true);
+    exercise_usb_f14_shortcut(None, None, &[OutputTarget::Ble(HostId(1))], true);
 }
 
 fn exercise_usb_f14_shortcut(
     linked: Option<HostId>,
+    paused: Option<HostId>,
     targets: &[OutputTarget],
     change_mapping: bool,
 ) {
@@ -3705,6 +4161,14 @@ fn exercise_usb_f14_shortcut(
             1,
         ))
         .unwrap();
+    if let Some(host_id) = paused {
+        owner
+            .process_input(management_request(
+                ManagementCommand::DisconnectHost(host_id),
+                6,
+            ))
+            .unwrap();
+    }
     let set_f14 = |profile, request_id| {
         management_request(
             ManagementCommand::SetSetting {
@@ -4173,6 +4637,7 @@ fn long_press_pairs_first_unregistered_host_without_replacing_active_bond() {
         .push_host(StoredHostProfile {
             host_id: HostId(1),
             bonded: true,
+            reconnect_paused: false,
             keyboard_cccd_enabled: true,
             mouse_cccd_enabled: false,
             consumer_cccd_enabled: false,

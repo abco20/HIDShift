@@ -3,9 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use embassy_usb_host::class::hid::ReportDescriptor as EmbassyReportDescriptor;
 use hidreport::{Field, Report, ReportDescriptor};
 use hidshift::usb_hid::frame::decode_standard_input_frame;
+use hidshift::usb_hid::host_interface::{find_hid_interfaces, select_hid_reader_slot};
+use hidshift::usb_hid::host_runtime::UsbHidInterfaceRuntimeSession;
 use hidshift::usb_hid::output::{KeyboardLedOutputError, KeyboardLedOutputReport};
-use hidshift::usb_hid::report::HidReportDescriptor;
-use hidshift::{DeviceId, InterfaceId, KeyUsage, ModifierState};
+use hidshift::usb_hid::report::{HidReportDescriptor, HidReportError};
+use hidshift::{
+    ConsumerUsage, DestinationMappingSettings, DeviceId, InputSettings, InterfaceId, KeyRemap,
+    KeyUsage, ModifierState, MouseButtons, transform_for_destination,
+};
+
+#[path = "../firmware/src/platform/usb_host/report_descriptor.rs"]
+mod report_descriptor;
 
 // Keep fixture coverage aligned with the fixed capacities used by production firmware.
 const EMBASSY_FIELDS_MAX: usize = 48;
@@ -75,7 +83,151 @@ impl DescriptorSummary {
 }
 
 #[test]
-fn realforce_nkro_descriptor_decodes_f14_and_other_keys() {
+fn lightspeed_style_receiver_keeps_standard_input_alongside_realforce_and_hidpp() {
+    // Receiver-style split: boot mouse, boot keyboard with extra report IDs,
+    // and a vendor endpoint for HID++ short and long reports.
+    let mouse = [
+        0x05, 1, 0x09, 2, 0xa1, 1, 0x05, 9, 0x19, 1, 0x29, 8, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 8,
+        0x81, 2, 0x05, 1, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 8, 0x95, 2, 0x81,
+        6, 0xc0,
+    ];
+    let mut keyboard = vec![
+        0x05, 1, 0x09, 6, 0xa1, 1, 0x85, 1, 0x05, 7, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0, 0x25, 1,
+        0x75, 1, 0x95, 8, 0x81, 2, // Modifiers
+        0x75, 8, 0x95, 1, 0x81, 1, // Reserved byte
+        0x19, 0, 0x29, 0x65, 0x25, 0x65, 0x95, 6, 0x81, 0, // Boot key array
+        0x05, 8, 0x19, 1, 0x29, 5, 0x25, 1, 0x75, 1, 0x95, 5, 0x91, 2, 0x95, 3, 0x91, 1,
+        0xc0, // LED output and padding
+        0x05, 0x0c, 0x09, 1, 0xa1, 1, 0x85, 3, 0x95, 1,
+    ];
+    for _ in 0..40 {
+        keyboard.extend([0x81, 1]); // Five bytes of Consumer report padding
+    }
+    keyboard.extend([
+        0x75, 8, 0x25, 3, 0x09, 0, 0x09, 0xcd, 0x19, 0xe9, 0x29, 0xea, 0x81, 0x40, 0x81, 1,
+        0xc0, // Trailing byte of padding
+        0x05, 1, 0x09, 0x80, 0xa1, 1, 0x85, 4, 0x15, 1, 0x25, 3, 0x09, 0x81, 0x09, 0x82, 0x09,
+        0x85, 0x81, 0x40, 0xc0, // Sparse System Array
+    ]);
+    let hidpp = [
+        0x06, 0, 0xff, 0x09, 1, 0xa1, 1, 0x85, 0x10, 0x75, 8, 0x95, 6, 0x81, 0, 0x91, 0, 0xc0,
+        0x09, 2, 0xa1, 1, 0x85, 0x11, 0x95, 19, 0x81, 0, 0x91, 0, 0xb1, 0, 0xc0,
+    ];
+    let descriptors = [&mouse[..], &keyboard[..], &hidpp[..]];
+    let mut config = vec![9, 2, 84, 0, 3, 1, 0, 0x80, 50];
+    for (index, (bytes, subclass, protocol)) in [
+        (&mouse[..], 1, 2),
+        (&keyboard[..], 1, 1),
+        (&hidpp[..], 0, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let index = index as u8;
+        let [length_low, length_high] = (bytes.len() as u16).to_le_bytes();
+        config.extend([9, 4, index, 0, 1, 3, subclass, protocol, 0]);
+        config.extend([9, 0x21, 0x11, 1, 0, 1, 0x22, length_low, length_high]);
+        config.extend([7, 5, 0x81 + index, 3, 32, 0, 1]);
+    }
+    let interfaces = find_hid_interfaces::<8>(&config).unwrap();
+    assert_eq!(interfaces.len(), 3);
+    let mut slots = [Some(true), Some(true), None, None, None]; // REALFORCE's two readers
+    let mut sessions = Vec::new();
+    for (index, (interface, bytes)) in interfaces.iter().zip(descriptors).enumerate() {
+        assert_eq!(usize::from(interface.report_descriptor_len), bytes.len());
+        let parsed = EmbassyReportDescriptor::<32>::try_parse(bytes).unwrap();
+        let descriptor = to_core_descriptor::<32, CORE_FIELDS_MAX>(&parsed);
+        let id = InterfaceId(index as u8);
+        let source = hidshift::UsbHidInterfaceSnapshot::new(
+            DeviceId(2),
+            id,
+            interface.interface_number,
+            0,
+            interface.interface_subclass,
+            interface.interface_protocol,
+            bytes,
+        )
+        .unwrap();
+        let session = UsbHidInterfaceRuntimeSession::<CORE_FIELDS_MAX, 32>::from_source_snapshot(
+            source,
+            descriptor,
+            interface.boot_keyboard_led_fallback_allowed(),
+        );
+        assert_eq!(session.source_snapshot().report_descriptor(), bytes);
+        let standard = session.device_kind_flags() != 0;
+        let slot = select_hid_reader_slot(slots, standard).unwrap();
+        slots[slot] = Some(standard);
+        sessions.push(session);
+    }
+    assert_eq!(
+        slots,
+        [Some(true), Some(true), Some(true), Some(true), Some(false)]
+    );
+    assert_eq!(
+        sessions
+            .iter()
+            .map(|session| session.device_kind_flags())
+            .collect::<Vec<_>>(),
+        [4, 10, 0]
+    );
+
+    let input_frame = |index: usize, packet: &[u8]| {
+        let session = &sessions[index];
+        session
+            .input_frame(session.capture_input_report(packet).unwrap())
+            .unwrap()
+    };
+    let mouse = input_frame(0, &[0x18, 5, 0xfe]).mouse.unwrap();
+    assert_eq!(mouse.buttons.bits(), 0x18);
+    assert_eq!((mouse.movement.x, mouse.movement.y), (5, -2));
+    assert_eq!(
+        input_frame(0, &[0; 3]).mouse.unwrap().buttons,
+        MouseButtons::empty()
+    );
+
+    let keyboard = &sessions[1];
+    assert_eq!(keyboard.led_output().unwrap().report_id, Some(1));
+    // Keyboard-mapped extra buttons can use extended usages beyond the boot maximum.
+    assert_eq!(
+        input_frame(1, &[1, 0, 0, 0x68, 0x69, 0, 0, 0, 0])
+            .keyboard
+            .unwrap()
+            .keys_down(),
+        &[KeyUsage(0x68), KeyUsage(0x69)]
+    );
+    assert!(
+        input_frame(1, &[1, 0, 0, 0, 0, 0, 0, 0, 0])
+            .keyboard
+            .unwrap()
+            .keys_down()
+            .is_empty()
+    );
+    for (selector, usage) in [
+        (0, None),
+        (1, Some(0xcd)),
+        (2, Some(0xe9)),
+        (3, Some(0xea)),
+        (4, None),
+    ] {
+        let frame = input_frame(1, &[3, 0, 0, 0, 0, 0, selector, 0]);
+        assert_eq!(frame.consumer.unwrap().active, usage.map(ConsumerUsage));
+        assert!(frame.keyboard.is_none());
+    }
+    let system = input_frame(1, &[4, 3]);
+    assert!(system.consumer.is_none() && system.keyboard.is_none() && system.mouse.is_none());
+    assert_eq!(
+        keyboard.descriptor().report_id_for(&[3, 0, 0, 0, 0, 0, 1]),
+        Err(HidReportError::TruncatedReport)
+    );
+    assert_eq!(
+        keyboard.descriptor().report_id_for(&[0x10]),
+        Err(HidReportError::UnknownReportId)
+    );
+    assert!(input_frame(2, &[0x10, 1, 2, 3, 4, 5, 6]).keyboard.is_none());
+}
+
+#[test]
+fn realforce_nkro_descriptor_decodes_f14_and_supports_modifier_remaps() {
     // Captured from USB interface 1 on a REALFORCE 91 JP (0853:0151).
     let bytes = [
         0x05, 0x01, 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75,
@@ -87,25 +239,41 @@ fn realforce_nkro_descriptor_decodes_f14_and_other_keys() {
         0x75, 0x01, 0x0a, 0x23, 0x02, 0x0a, 0x8a, 0x01, 0x0a, 0x92, 0x01, 0x0a, 0x83, 0x01, 0x0a,
         0x94, 0x01, 0x0a, 0x2a, 0x02, 0x81, 0x02, 0x95, 0x02, 0x75, 0x01, 0x81, 0x01, 0xc0,
     ];
-    let embassy = EmbassyReportDescriptor::<EMBASSY_FIELDS_MAX>::parse(&bytes);
-    let descriptor = to_core_descriptor::<EMBASSY_FIELDS_MAX, CORE_FIELDS_MAX>(&embassy);
+    let descriptor =
+        report_descriptor::parse_core_descriptor::<EMBASSY_FIELDS_MAX, CORE_FIELDS_MAX>(&bytes)
+            .unwrap();
 
     let mut report = [0; 31];
     report[0] = 2;
-    for usage in [0x04, 0x69, 0xe7] {
+    for usage in [0x04, 0x39, 0x69, 0xe7] {
         report[2 + usage / 8] |= 1 << (usage % 8);
     }
-    let keyboard = decode_standard_input_frame::<CORE_FIELDS_MAX, 8>(
+    let mut frame = decode_standard_input_frame::<CORE_FIELDS_MAX, 8>(
         DeviceId(2),
         InterfaceId(2),
         &descriptor,
         &report,
     )
-    .unwrap()
-    .keyboard
     .unwrap();
-    assert_eq!(keyboard.keys_down(), &[KeyUsage(0x04), KeyUsage(0x69)]);
+    let keyboard = frame.keyboard.unwrap();
+    assert_eq!(
+        keyboard.keys_down(),
+        &[KeyUsage(0x04), KeyUsage(0x39), KeyUsage(0x69)]
+    );
     assert_eq!(keyboard.modifiers, ModifierState::RIGHT_GUI);
+
+    let mut source = InputSettings::DEFAULT;
+    source.key_corrections[0] = KeyRemap {
+        from: KeyUsage(0x39),
+        to: KeyUsage(0xe0),
+    };
+    transform_for_destination(&source, &DestinationMappingSettings::DEFAULT, &mut frame);
+    let keyboard = frame.keyboard.unwrap();
+    assert_eq!(keyboard.keys_down(), &[KeyUsage(0x04), KeyUsage(0x69)]);
+    assert_eq!(
+        keyboard.modifiers,
+        ModifierState::LEFT_CTRL | ModifierState::RIGHT_GUI
+    );
 
     report[2..].fill(0);
     let keyboard = decode_standard_input_frame::<CORE_FIELDS_MAX, 8>(
@@ -419,13 +587,7 @@ fn report_len_for_core_descriptor<const N: usize>(
     descriptor: &HidReportDescriptor<N>,
     report_id: u8,
 ) -> usize {
-    let max_bit = descriptor
-        .fields()
-        .filter(|field| field.report_id == report_id)
-        .map(|field| field.bit_offset as usize + field.bit_size as usize * field.count as usize)
-        .max()
-        .unwrap_or(0);
-    let payload_len = max_bit.div_ceil(8);
+    let payload_len = descriptor.input_report_bits(report_id).unwrap().div_ceil(8) as usize;
     if descriptor.has_report_ids {
         1 + payload_len
     } else {
@@ -436,22 +598,5 @@ fn report_len_for_core_descriptor<const N: usize>(
 fn to_core_descriptor<const SRC: usize, const DST: usize>(
     descriptor: &EmbassyReportDescriptor<SRC>,
 ) -> HidReportDescriptor<DST> {
-    let mut core_descriptor = HidReportDescriptor::new(descriptor.has_report_ids);
-    for field in descriptor.fields() {
-        core_descriptor
-            .push(hidshift::usb_hid::report::ReportField {
-                report_id: field.report_id,
-                usage_page: field.usage_page,
-                usage_min: field.usage_min,
-                usage_max: field.usage_max,
-                bit_offset: field.bit_offset,
-                bit_size: field.bit_size,
-                count: field.count,
-                flags: field.flags,
-                logical_min: field.logical_min,
-                logical_max: field.logical_max,
-            })
-            .unwrap();
-    }
-    core_descriptor
+    report_descriptor::to_core_descriptor(descriptor).unwrap()
 }

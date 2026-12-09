@@ -19,6 +19,7 @@ pub const STORED_BOND_LEN: usize = 48;
 pub struct StoredHostProfile {
     pub host_id: HostId,
     pub bonded: bool,
+    pub reconnect_paused: bool,
     pub keyboard_cccd_enabled: bool,
     pub mouse_cccd_enabled: bool,
     pub consumer_cccd_enabled: bool,
@@ -33,6 +34,7 @@ impl StoredHostProfile {
         Self {
             host_id: HostId(0),
             bonded: false,
+            reconnect_paused: false,
             keyboard_cccd_enabled: false,
             mouse_cccd_enabled: false,
             consumer_cccd_enabled: false,
@@ -182,6 +184,7 @@ impl StorageState {
 pub enum StorageError {
     HostCapacity,
     InvalidHostId,
+    InvalidHostFlags,
     InvalidOutputTarget,
     DuplicateHostId,
     ActiveHostMissing,

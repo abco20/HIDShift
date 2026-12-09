@@ -227,10 +227,10 @@ impl<B: UsbBus> DynamicUsb<'_, B> {
                 }
             }
             DeviceLinkEvent::ControlResponse(response) => self.enqueue_control_response(response),
-            DeviceLinkEvent::ManagementResponse(response) => {
-                self.enqueue_management_response(response)
+            DeviceLinkEvent::ManagementResponse(payload) => {
+                self.enqueue_management_response(payload)
             }
-            DeviceLinkEvent::ManagementEvent(event) => self.enqueue_management_event(event),
+            DeviceLinkEvent::ManagementEvent(payload) => self.enqueue_management_event(payload),
             _ => {}
         }
     }

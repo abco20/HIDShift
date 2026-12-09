@@ -1,3 +1,4 @@
+use super::target::TargetTransition;
 use super::{Bridge, BridgeError, BridgeEvent};
 use crate::output_target::{OutputTarget, OutputTargetAvailability};
 
@@ -53,7 +54,7 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
                 demand = if self.state.output_target.active == Some(OutputTarget::Ble(host_id))
                     && let Some(target) = self.next_ready_output_target()
                 {
-                    self.transition_demand(target, false, led_sinks)?
+                    self.transition_demand(target, TargetTransition::LinkLost, led_sinks)?
                 } else {
                     ControlDemand {
                         status: 1,
@@ -71,11 +72,13 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
                 let current = self.state.hosts.host(host_id);
                 let current_bond = current.and_then(|host| host.bond);
                 let was_bonded = current.is_some_and(|host| host.bonded);
+                let pairing_completed = bonded && pairable == Some(host_id);
                 demand.storage = usize::from(
                     was_bonded != (bonded || current_bond.is_some())
-                        || (bond.is_some() && bond != current_bond),
+                        || (bond.is_some() && bond != current_bond)
+                        || (pairing_completed && current.is_some_and(|host| host.reconnect_paused)),
                 );
-                demand.ble = usize::from(bonded && pairable == Some(host_id));
+                demand.ble = usize::from(pairing_completed);
                 demand.status = 1;
             }
             BridgeEvent::CccdChanged {
@@ -129,6 +132,12 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
             }
             BridgeEvent::EnterPairingMode { session } => {
                 demand.ble = 1 + usize::from(pairable.is_some_and(|host| host != session.host_id));
+                demand.storage = usize::from(
+                    self.state
+                        .hosts
+                        .host(session.host_id)
+                        .is_some_and(|host| host.reconnect_paused),
+                );
                 demand.status = 1;
             }
             BridgeEvent::PairingModeExpired { host_id } => {
@@ -149,8 +158,26 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
                     demand.status = 1;
                 }
             }
+            BridgeEvent::SetHostReconnectPaused { host_id, paused } => {
+                if let Some(host) = self.state.hosts.host(host_id) {
+                    demand.status = 1;
+                    let changed = host.reconnect_paused != paused;
+                    if paused
+                        && changed
+                        && let Some(target) = self.manual_disconnect_fallback(host_id)
+                    {
+                        demand = self.transition_demand(
+                            target,
+                            TargetTransition::ManualDisconnect,
+                            led_sinks,
+                        )?;
+                    }
+                    demand.ble += usize::from(!paused || changed);
+                    demand.storage += usize::from(changed);
+                }
+            }
             BridgeEvent::SelectOutputTarget { target } => {
-                demand = self.transition_demand(target, true, led_sinks)?;
+                demand = self.transition_demand(target, TargetTransition::Selection, led_sinks)?;
             }
             BridgeEvent::WiredAvailabilityChanged { availability } => {
                 if selected == OutputTarget::Wired
@@ -185,7 +212,7 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
     fn transition_demand(
         &self,
         target: OutputTarget,
-        release: bool,
+        transition: TargetTransition,
         led_sinks: usize,
     ) -> Result<ControlDemand, BridgeError> {
         target
@@ -201,13 +228,15 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
         if let OutputTarget::Ble(host) = target {
             self.state.hosts.validate_upsert(host)?;
         }
-        if release && let Some(active) = self.state.output_target.active {
+        if transition.release_previous()
+            && let Some(active) = self.state.output_target.active
+        {
             match active {
                 OutputTarget::Wired => demand.device = 3,
                 OutputTarget::Ble(_) => demand.ble = self.report_readiness(active).len(),
             }
         }
-        demand.storage = 1;
+        demand.storage = usize::from(transition.persist_selection());
         demand.device += 1;
         match target {
             OutputTarget::Ble(_) => {
