@@ -14,6 +14,9 @@ permissions:
   contents: read
 
 env:
+  # Keep in sync with the esp:install task in mise.toml. Newer releases
+  # fail to link esp-hal's __pre_init (l32r literal placed after use).
+  ESP_TOOLCHAIN_VERSION: 1.97.0.0
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 jobs:
@@ -57,6 +60,7 @@ jobs:
         uses: esp-rs/xtensa-toolchain@v1.7.0
         with:
           buildtargets: esp32s3
+          version: ${{ env.ESP_TOOLCHAIN_VERSION }}
           default: false
           ldproxy: false
       - uses: Swatinem/rust-cache@v2

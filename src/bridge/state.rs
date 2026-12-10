@@ -4,6 +4,7 @@ use super::{
 use crate::dataplane::DataPlane;
 use crate::ids::HostId;
 use crate::input::KeyboardLedState;
+use crate::output_target::routing::{RoutingInputs, computer_selection};
 use crate::output_target::{
     OutputTarget, OutputTargetAvailability, OutputTargetState, StoredOutputTarget,
     StoredPresentationConfig,
@@ -22,6 +23,7 @@ pub struct BridgeState<const HOSTS: usize, const USB: usize = BRIDGE_USB_HID_INT
     pub pairing: Option<PairingSession>,
     pub output_target: OutputTargetState,
     pub wired_availability: OutputTargetAvailability,
+    pub(super) wired_unconfigured_timed_out: bool,
     pub wired_keyboard_leds: KeyboardLedState,
     pub wired_ble_host: Option<HostId>,
     pub mirror_target: Option<crate::output_target::StoredMirrorTarget>,
@@ -36,9 +38,19 @@ impl<const HOSTS: usize, const USB: usize> BridgeState<HOSTS, USB> {
             pairing: None,
             output_target: OutputTargetState::new(),
             wired_availability: OutputTargetAvailability::Unavailable,
+            wired_unconfigured_timed_out: false,
             wired_keyboard_leds: KeyboardLedState::empty(),
             wired_ble_host: None,
             mirror_target: None,
+        }
+    }
+
+    pub(super) fn routing_inputs(&self) -> RoutingInputs {
+        RoutingInputs {
+            selected: self.output_target.selected,
+            linked: self.wired_ble_host,
+            wired: self.wired_availability,
+            unconfigured_timed_out: self.wired_unconfigured_timed_out,
         }
     }
 
@@ -59,6 +71,12 @@ impl<const HOSTS: usize, const USB: usize> Default for BridgeState<HOSTS, USB> {
 impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
     pub fn storage_state(&self, generation: u32) -> Result<StorageState, StorageError> {
         let mut storage = self.state.hosts.storage_state(generation)?;
+        storage.last_active_host = match self.state.output_target.selected {
+            OutputTarget::Wired => None,
+            OutputTarget::Ble(host) => {
+                Some(host).filter(|host| self.state.hosts.host(*host).is_some())
+            }
+        };
         storage.presentation = StoredPresentationConfig {
             output_target: match self.state.output_target.selected {
                 OutputTarget::Wired => StoredOutputTarget::Wired,
@@ -84,11 +102,10 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
         storage: &StorageState,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
-        let selected = match (storage.presentation.output_target, storage.last_active_host) {
-            (StoredOutputTarget::Wired, Some(host_id)) => OutputTarget::Ble(host_id),
-            (stored, _) => stored.as_output_target(),
-        };
-        self.restore_storage_with_target(storage, storage.last_active_host, selected)?;
+        let selected = storage
+            .presentation
+            .restored_target(storage.last_active_host);
+        self.restore_storage_with_target(storage, selected)?;
         self.configure_data_route(
             crate::key_mapping::DestinationMappingSettings::DEFAULT,
             None,
@@ -100,35 +117,27 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
     pub(crate) fn restore_storage_with_target(
         &mut self,
         storage: &StorageState,
-        last_active_host: Option<HostId>,
         selected: OutputTarget,
     ) -> Result<(), BridgeError> {
         storage.validate()?;
-        self.state
-            .hosts
-            .restore_with_active(storage, last_active_host)?;
+        self.state.hosts.restore_with_active(storage, None)?;
         self.state.output_target = OutputTargetState::new();
-        self.state.output_target.selected = match selected {
-            OutputTarget::Ble(host_id)
+        self.state.mirror_target = storage.presentation.mirror_target;
+        self.state.wired_ble_host = storage.presentation.wired_ble_host.map(HostId::from);
+        let selected = computer_selection(selected, self.state.wired_ble_host);
+        let selected = match selected {
+            OutputTarget::Ble(host)
                 if self
                     .state
                     .hosts
-                    .host(host_id)
-                    .is_some_and(|host| host.reconnect_paused) =>
+                    .host(host)
+                    .is_none_or(|host| host.reconnect_paused) =>
             {
                 OutputTarget::Wired
             }
             _ => selected,
         };
-        self.state.mirror_target = storage.presentation.mirror_target;
-        self.state.wired_ble_host = storage
-            .presentation
-            .wired_ble_host
-            .map(|slot| HostId(slot.get()));
-        if self.state.output_target.selected == OutputTarget::Wired {
-            self.state.hosts.clear_active_target();
-        }
         self.state.pairing = None;
-        Ok(())
+        self.resolve_restored_target(selected)
     }
 }

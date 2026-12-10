@@ -1,5 +1,5 @@
 use super::{MANAGEMENT_HOST_NAME_LEN, ManagementClientSession, ManagementSettingsBatch};
-use crate::ids::HostId;
+use crate::ids::{BondGeneration, HostId};
 use crate::input_profile::InputProfileId;
 use crate::output_target::{OutputTarget, OutputTargetAvailability, UsbPresentation};
 use crate::settings::{
@@ -25,6 +25,7 @@ pub enum ManagementCommand {
         host_id: HostId,
         name: ManagementHostName,
     },
+    SetBondHostName(ManagementBondHostName),
     CancelPairing,
     GetUsbDevice {
         index: u8,
@@ -33,6 +34,7 @@ pub enum ManagementCommand {
     GetDiagnostics,
     GetHostTiming(HostId),
     GetClientSession,
+    GetBondState,
     GetHistory {
         index: u8,
     },
@@ -49,6 +51,7 @@ pub enum ManagementCommand {
         id: SettingId,
         target: SettingTarget,
         value: i32,
+        expected_generation: Option<BondGeneration>,
     },
     SelectOutputTarget(ManagementOutputTarget),
     GetOutputTargetStatus,
@@ -57,6 +60,7 @@ pub enum ManagementCommand {
     ClearMirrorTarget,
     SetWiredHostLink {
         ble_host: Option<HostId>,
+        expected_generation: Option<BondGeneration>,
     },
     EnterDeviceUpdateMode(crate::interchip::DeviceUpdateMode),
 }
@@ -105,6 +109,7 @@ pub enum ManagementResponsePayload {
     SettingsBatch(ManagementSettingsBatch),
     HostTiming(ManagementHostTiming),
     ClientSession(ManagementClientSession),
+    BondState(super::ManagementBondState),
     OutputTargetStatus(ManagementOutputTargetStatus),
     MirrorCandidate(ManagementMirrorCandidate),
 }
@@ -121,6 +126,7 @@ pub enum ManagementResult {
     InvalidSetting = 6,
     NotFound = 7,
     Unavailable = 8,
+    BondChanged = 9,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -312,6 +318,59 @@ pub struct ManagementHostTiming {
 pub struct ManagementHostName {
     pub(super) len: u8,
     pub(super) bytes: [u8; MANAGEMENT_HOST_NAME_LEN],
+}
+
+/// Automatic rename carries a unique bond generation and a NUL-padded ASCII name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManagementBondHostName {
+    generation: [u8; 3],
+    name: [u8; MANAGEMENT_HOST_NAME_LEN],
+}
+
+impl ManagementBondHostName {
+    pub fn new(generation: BondGeneration, name: ManagementHostName) -> Self {
+        let mut update = Self {
+            generation: [0; 3],
+            name: [0; MANAGEMENT_HOST_NAME_LEN],
+        };
+        BondGeneration::encode(Some(generation), &mut update.generation);
+        update.name[..name.as_bytes().len()].copy_from_slice(name.as_bytes());
+        update
+    }
+
+    pub fn generation(self) -> Option<BondGeneration> {
+        BondGeneration::decode(&self.generation)
+    }
+
+    pub fn name(self) -> ManagementHostName {
+        let len = self
+            .name
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(self.name.len());
+        ManagementHostName {
+            len: len as u8,
+            bytes: self.name,
+        }
+    }
+
+    pub(super) fn decode(
+        generation: [u8; 3],
+        name: [u8; MANAGEMENT_HOST_NAME_LEN],
+    ) -> Result<Self, ManagementProtocolError> {
+        let update = Self { generation, name };
+        let len = update.name().len;
+        if update.generation().is_none() || name[len as usize..].iter().any(|&byte| byte != 0) {
+            return Err(ManagementProtocolError::InvalidArgument);
+        }
+        ManagementHostName::from_parts(len, name)?;
+        Ok(update)
+    }
+
+    pub(super) fn encode(self, generation: &mut [u8], name: &mut [u8]) {
+        generation.copy_from_slice(&self.generation);
+        name.copy_from_slice(&self.name);
+    }
 }
 
 impl ManagementHostName {

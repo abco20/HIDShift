@@ -57,7 +57,9 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
 ) where
     C: Controller,
 {
-    let host_id = ble_command_host_id(command);
+    let Some(host_id) = ble_command_host_id(command) else {
+        return;
+    };
     let Some(slot_index) = slots
         .dispatch_slot_for_host(host_id)
         .map(|slot| slot.index())
@@ -106,7 +108,7 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
                 log::warn!("firmware: ble set_bondable(true) failed: {:?}", err);
             }
         }
-        BleTaskCommand::ActivateInput { .. } => {}
+        BleTaskCommand::ActivateInput { .. } | BleTaskCommand::SetAutoReconnect { .. } => {}
         BleTaskCommand::SetHostReconnectPaused { paused: false, .. } => {}
         BleTaskCommand::SetHostReconnectPaused { paused: true, .. } => {
             // Give the controller a chance to transmit the preceding releases
@@ -260,7 +262,7 @@ fn log_missing_ble_slot(host_id: HostId) {
     log::debug!("firmware: no ble slot for host_id={}", host_id.0);
 }
 
-fn ble_command_host_id(command: BleTaskCommand) -> HostId {
+fn ble_command_host_id(command: BleTaskCommand) -> Option<HostId> {
     match command {
         BleTaskCommand::Notify { host_id, .. }
         | BleTaskCommand::AllowPairing { host_id }
@@ -269,47 +271,8 @@ fn ble_command_host_id(command: BleTaskCommand) -> HostId {
         | BleTaskCommand::SetHostReconnectPaused { host_id, .. }
         | BleTaskCommand::ActivateInput { host_id }
         | BleTaskCommand::ManagementResponse { host_id, .. }
-        | BleTaskCommand::ManagementEvent { host_id, .. } => host_id,
-    }
-}
-
-pub(super) fn log_ble_command_without_connection(command: BleTaskCommand) {
-    match command {
-        BleTaskCommand::SetHostReconnectPaused { .. } => {}
-        BleTaskCommand::Notify {
-            host_id, reason, ..
-        } => {
-            log::debug!(
-                "firmware: dropping ble notify without connection host={} reason={:?}",
-                host_id.0,
-                reason
-            );
-        }
-        BleTaskCommand::AllowPairing { host_id } => {
-            log::info!(
-                "firmware: pairing enabled for host={} without active connection",
-                host_id.0
-            );
-        }
-        BleTaskCommand::RejectPairing { host_id } => {
-            log::info!(
-                "firmware: pairing disabled for host={} without active connection",
-                host_id.0
-            );
-        }
-        BleTaskCommand::ClearBond { host_id, .. } => {
-            log::info!("firmware: clear bond requested for host={}", host_id.0);
-        }
-        BleTaskCommand::ActivateInput { host_id } => {
-            log::debug!("firmware: input activated for host={}", host_id.0);
-        }
-        BleTaskCommand::ManagementResponse { host_id, .. } => {
-            log::debug!(
-                "firmware: dropping management response without connection host={}",
-                host_id.0
-            );
-        }
-        BleTaskCommand::ManagementEvent { .. } => {}
+        | BleTaskCommand::ManagementEvent { host_id, .. } => Some(host_id),
+        BleTaskCommand::SetAutoReconnect { .. } => None,
     }
 }
 

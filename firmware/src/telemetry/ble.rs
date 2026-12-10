@@ -1,54 +1,21 @@
-use bt_hci::cmd::le::LeAddDeviceToFilterAcceptList;
-use bt_hci::controller::ControllerCmdSync;
 #[cfg(feature = "hardware-e2e")]
 use embassy_time::Instant;
 use trouble_host::prelude::*;
 
 #[inline(always)]
-pub(crate) fn primary_pairing_peer_allowed(_peer: impl FnOnce() -> [u8; 6]) -> bool {
+pub(crate) fn pairing_peer_allowed(
+    _host: hidshift::ids::HostId,
+    _peer: hidshift::BlePeerIdentity,
+) -> bool {
     #[cfg(feature = "hardware-e2e")]
-    return hidshift::e2e::primary_pairing_peer_allowed(
+    return hidshift::e2e::pairing_peer_allowed(
+        _host,
         option_env!("HIDSHIFT_E2E_LINUX_ONLY") == Some("1"),
-        _peer(),
-        e2e_linux_address().map(|address| address.into_inner()),
+        _peer,
+        e2e_linux_address(),
     );
     #[cfg(not(feature = "hardware-e2e"))]
     true
-}
-
-#[inline(always)]
-pub(crate) async fn configure_e2e_accept_list<C, P>(_stack: &Stack<'_, C, P>)
-where
-    C: Controller + ControllerCmdSync<LeAddDeviceToFilterAcceptList>,
-    P: PacketPool,
-{
-    #[cfg(feature = "hardware-e2e")]
-    {
-        let address = BdAddr::new(hidshift::e2e::E2E_PROBE_BLE_ADDRESS_RAW);
-        if let Err(error) = _stack
-            .command(LeAddDeviceToFilterAcceptList::new(
-                AddrKind::RANDOM,
-                address,
-            ))
-            .await
-        {
-            log::error!("firmware: E2E accept-list add failed: {:?}", error);
-        }
-        match e2e_linux_address() {
-            Some(address) => {
-                if let Err(error) = _stack
-                    .command(LeAddDeviceToFilterAcceptList::new(
-                        AddrKind::PUBLIC,
-                        address,
-                    ))
-                    .await
-                {
-                    log::error!("firmware: E2E Linux accept-list add failed: {:?}", error);
-                }
-            }
-            None => log::error!("firmware: E2E Linux controller address is missing"),
-        }
-    }
 }
 
 #[inline(always)]
@@ -66,7 +33,7 @@ where
 }
 
 #[cfg(feature = "hardware-e2e")]
-fn e2e_linux_address() -> Option<BdAddr> {
+fn e2e_linux_address() -> Option<[u8; 6]> {
     let value = option_env!("HIDSHIFT_E2E_LINUX_ADDRESS")?;
     let mut visible = [0u8; 6];
     let mut parts = value.split(':');
@@ -77,7 +44,7 @@ fn e2e_linux_address() -> Option<BdAddr> {
         return None;
     }
     visible.reverse();
-    Some(BdAddr::new(visible))
+    Some(visible)
 }
 
 #[inline(always)]

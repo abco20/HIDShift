@@ -15,17 +15,22 @@ pub const E2E_LINE_LEN: usize = E2E_LINE_PREFIX.len() + E2E_PACKET_LEN * 2;
 /// Raw little-endian HCI address used by the dedicated test probe.
 pub const E2E_PROBE_BLE_ADDRESS_RAW: [u8; 6] = [0x01, 0xe2, 0xe2, 0xe2, 0xe2, 0xc2];
 
-/// Restricts fresh host-1 pairing to the receiver selected by the E2E image.
-/// Production firmware never calls this policy.
-pub fn primary_pairing_peer_allowed(
+/// Restricts fresh hardware-E2E pairing to the configured receivers.
+pub fn pairing_peer_allowed(
+    host: crate::ids::HostId,
     linux_only: bool,
-    peer_address: [u8; 6],
+    peer: crate::BlePeerIdentity,
     linux_address: Option<[u8; 6]>,
 ) -> bool {
-    if linux_only {
-        matches!(linux_address, Some(address) if address == peer_address)
+    use crate::storage::StoredAddressKind;
+    let probe = peer.peer_address_kind == StoredAddressKind::Random
+        && peer.peer_address == E2E_PROBE_BLE_ADDRESS_RAW;
+    let linux = peer.peer_address_kind == StoredAddressKind::Public
+        && linux_address == Some(peer.peer_address);
+    if host.0 == 1 {
+        if linux_only { linux } else { probe }
     } else {
-        peer_address == E2E_PROBE_BLE_ADDRESS_RAW
+        probe || linux
     }
 }
 
@@ -734,18 +739,46 @@ mod tests {
     }
 
     #[test]
-    fn primary_pairing_selects_probe_or_linux_without_accepting_another_peer() {
-        let linux = [1, 0, 0, 0, 0, 2];
-        let other = [1, 2, 3, 4, 5, 6];
-
-        assert!(primary_pairing_peer_allowed(
+    fn pairing_admits_only_e2e_receivers_with_the_expected_address_kind() {
+        use crate::ids::HostId;
+        use crate::storage::StoredAddressKind::{Public, Random};
+        let peer = |peer_address, peer_address_kind| crate::BlePeerIdentity {
+            peer_address,
+            peer_address_kind,
+            peer_irk: None,
+        };
+        let linux = [0x44, 0x20, 0xa6, 0x38, 0x23, 0x4c];
+        let probe = peer(E2E_PROBE_BLE_ADDRESS_RAW, Random);
+        let linux_peer = peer(linux, Public);
+        let other = peer([1; 6], Public);
+        assert!(pairing_peer_allowed(HostId(1), false, probe, Some(linux)));
+        assert!(!pairing_peer_allowed(
+            HostId(1),
             false,
-            E2E_PROBE_BLE_ADDRESS_RAW,
+            linux_peer,
             Some(linux)
         ));
-        assert!(!primary_pairing_peer_allowed(false, linux, Some(linux)));
-        assert!(primary_pairing_peer_allowed(true, linux, Some(linux)));
-        assert!(!primary_pairing_peer_allowed(true, other, Some(linux)));
-        assert!(!primary_pairing_peer_allowed(true, linux, None));
+        assert!(pairing_peer_allowed(
+            HostId(1),
+            true,
+            linux_peer,
+            Some(linux)
+        ));
+        assert!(!pairing_peer_allowed(HostId(1), true, probe, Some(linux)));
+        assert!(!pairing_peer_allowed(HostId(1), true, linux_peer, None));
+        assert!(pairing_peer_allowed(
+            HostId(2),
+            false,
+            linux_peer,
+            Some(linux)
+        ));
+        assert!(pairing_peer_allowed(HostId(2), false, probe, Some(linux)));
+        assert!(!pairing_peer_allowed(HostId(2), false, other, Some(linux)));
+        assert!(!pairing_peer_allowed(
+            HostId(2),
+            false,
+            peer(linux, Random),
+            Some(linux)
+        ));
     }
 }

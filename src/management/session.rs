@@ -1,5 +1,5 @@
 use super::{MANAGEMENT_EVENT_LEN, MANAGEMENT_PROTOCOL_VERSION, ManagementProtocolError};
-use crate::ids::HostId;
+use crate::ids::{BondGeneration, HOST_SLOT_COUNT, HostId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManagementDestination {
@@ -11,6 +11,21 @@ pub enum ManagementDestination {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ManagementClientSession {
     pub host_id: Option<HostId>,
+    pub device_id: [u8; 6],
+    pub bond_generation: Option<BondGeneration>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManagementBondState {
+    pub generations: [Option<BondGeneration>; HOST_SLOT_COUNT],
+    pub wired_host: Option<HostId>,
+}
+
+impl ManagementBondState {
+    pub fn generation(self, host_id: HostId) -> Option<BondGeneration> {
+        let slot = host_id.validated().ok()?;
+        self.generations[usize::from(slot.get() - 1)]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

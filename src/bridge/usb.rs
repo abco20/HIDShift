@@ -64,11 +64,16 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
         self.emit_input_removal_updates(&previous_input, out)
     }
 
+    pub(super) fn uses_wired_leds(&self) -> bool {
+        self.state.output_target.selected == OutputTarget::Wired
+            && self.state.hosts.active_target().is_none()
+    }
+
     pub(super) fn apply_active_host_leds<const ACTIONS: usize>(
         &self,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
-        if self.state.output_target.selected == OutputTarget::Wired {
+        if self.uses_wired_leds() {
             return self.push_usb_keyboard_leds(self.state.wired_keyboard_leds, out);
         }
         let Some(active_target) = self.state.hosts.active_target() else {

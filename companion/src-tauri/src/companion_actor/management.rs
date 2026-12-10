@@ -1,7 +1,5 @@
 use btleplug::api::{Peripheral as _, WriteType};
-use hidshift::{
-    MANAGEMENT_EVENT_UUID, MANAGEMENT_RESPONSE_UUID, ManagementClientSession, ManagementHostInfo,
-};
+use hidshift::{MANAGEMENT_EVENT_UUID, MANAGEMENT_RESPONSE_UUID, ManagementHostInfo};
 use uuid::Uuid;
 
 use super::*;
@@ -9,57 +7,39 @@ use super::*;
 impl HostNames {
     fn clear(&mut self, index: usize) {
         self.values[index] = None;
-        self.manually_named[index] = false;
         self.loaded[index] = false;
     }
 
-    pub(super) fn initial_name_command(
-        &self,
-        host_id: HostId,
-        hostname: &str,
-    ) -> Option<ManagementCommand> {
-        let index = host_index(host_id)?;
-        if !self.loaded[index] || self.manually_named[index] {
-            return None;
-        }
-        let name = firmware_host_name(hostname)?;
-        Some(ManagementCommand::SetHostName { host_id, name })
-    }
-
-    fn observe(&mut self, info: ManagementHostInfo, queued: &mut VecDeque<QueuedRequest>) -> bool {
+    fn observe(&mut self, info: ManagementHostInfo) -> bool {
         let Some(index) = host_index(info.host_id) else {
             return false;
         };
         let name = core::str::from_utf8(info.name.as_bytes())
             .ok()
             .map(str::to_owned);
-        // HostInfo shares the low name-source bit with reconnect_paused.
-        let manually_named = info.name_source & 0b10 != 0;
-        let changed = self.values[index] != name || self.manually_named[index] != manually_named;
+        let changed = self.values[index] != name;
         self.values[index] = name;
-        self.manually_named[index] = manually_named;
         self.loaded[index] = true;
-        if manually_named {
-            // A hostname initialization queued before this acknowledgement would overwrite the rename.
-            queued.retain(|request| {
-                !(request.internal
-                    && matches!(request.command,
-                    ManagementCommand::SetHostName { host_id, .. } if host_id == info.host_id))
-            });
-        }
         changed
     }
 }
 
 impl QueuedRequest {
     fn internal(command: ManagementCommand, automatic_route: Option<AutomaticRouteSwitch>) -> Self {
-        let (reply, _) = oneshot::channel();
         Self {
             command,
             fresh: true,
-            internal: true,
-            reply,
+            computer_sync: false,
+            reply: None,
             automatic_route,
+        }
+    }
+
+    pub(super) fn reply(self, result: Result<ManagementResponse, String>) {
+        if let Some(reply) = self.reply {
+            let _ = reply.send(result);
+        } else if let Err(error) = result {
+            eprintln!("management request {:?}: {error}", self.command);
         }
     }
 }
@@ -101,9 +81,28 @@ impl CompanionActor {
         if self.current_request.is_some() || self.pending_usb.is_some() {
             return;
         }
-        while let Some(request) = self.queued.pop_front() {
+        loop {
+            let request = if let Some(request) = self.queued.pop_front() {
+                request
+            } else if self.connection.is_some() {
+                let wired = self.usb_connected() && self.local_wired_present;
+                let Some(command) = self.computer_sync.next(tokio::time::Instant::now(), wired)
+                else {
+                    return;
+                };
+                QueuedRequest {
+                    computer_sync: true,
+                    ..QueuedRequest::internal(command, None)
+                }
+            } else {
+                return;
+            };
             let command = request.command;
-            if request.reply.is_closed() && !request.internal {
+            if request
+                .reply
+                .as_ref()
+                .is_some_and(|reply| reply.is_closed())
+            {
                 continue;
             }
             if matches!(command, ManagementCommand::GetSettingsBatch { .. })
@@ -115,11 +114,11 @@ impl CompanionActor {
             if !request.fresh
                 && let Some(response) = self.cache.get(command)
             {
-                let _ = request.reply.send(Ok(response));
+                request.reply(Ok(response));
                 continue;
             }
             let Some(connection) = self.connection.as_ref() else {
-                let _ = request.reply.send(Err("disconnected".into()));
+                request.reply(Err("disconnected".into()));
                 reject_requests(&mut self.queued, "disconnected");
                 return;
             };
@@ -210,6 +209,7 @@ impl CompanionActor {
         }
         self.management_revision = self.management_revision.wrapping_add(1);
         self.cache.invalidate_inventory();
+        self.computer_sync.refresh(tokio::time::Instant::now());
         self.host_names.loaded = [false; 4];
         self.publish_snapshot();
         self.queue_summary().await;
@@ -283,7 +283,19 @@ impl CompanionActor {
         request: QueuedRequest,
         result: Result<ManagementResponse, String>,
     ) {
+        if request.computer_sync {
+            let previous = self.computer_sync.identity();
+            let context = self.computer_sync_context();
+            self.computer_sync.complete(
+                request.command,
+                result.as_ref().ok().copied(),
+                context,
+                tokio::time::Instant::now(),
+            );
+            self.observe_computer_identity_change(previous != self.computer_sync.identity());
+        }
         if let Ok(response) = result {
+            let previous_bonds = self.cache.bond_state();
             self.cache.observe(request.command, response);
             if response.result == ManagementResult::Ok {
                 if matches!(request.command, ManagementCommand::SelectOutputTarget(_)) {
@@ -301,23 +313,55 @@ impl CompanionActor {
                     });
                 }
                 self.observe_response(response);
+                if let Some(bonds) = self.cache.bond_state()
+                    && Some(bonds) != previous_bonds
+                {
+                    if let Some(previous) = previous_bonds {
+                        for (index, generation) in bonds.generations.iter().enumerate() {
+                            if *generation != previous.generations[index] {
+                                self.host_names.clear(index);
+                                if generation.is_some() {
+                                    self.push_internal(ManagementCommand::GetHostInfo(HostId(
+                                        index as u8 + 1,
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    self.publish_snapshot();
+                }
+                if request.computer_sync
+                    && matches!(request.command, ManagementCommand::SetSetting { .. })
+                {
+                    self.management_revision = self.management_revision.wrapping_add(1);
+                    self.publish_snapshot();
+                }
                 queue_host_connection_readback(&mut self.queued, request.command);
+                if !request.computer_sync
+                    && matches!(
+                        request.command,
+                        ManagementCommand::ForgetHost(_)
+                            | ManagementCommand::SetWiredHostLink { .. }
+                            | ManagementCommand::SetHostName { .. }
+                            | ManagementCommand::SetSetting { .. }
+                    )
+                {
+                    self.computer_sync.refresh(tokio::time::Instant::now());
+                }
+            } else if request.reply.is_none() {
+                eprintln!(
+                    "management request {:?}: {:?}",
+                    request.command, response.result
+                );
             }
         } else {
             self.cache.invalidate_unconfirmed_write(request.command);
         }
-        if let Err(Err(error)) = request.reply.send(result) {
-            eprintln!("management request {:?}: {error}", request.command);
-        }
+        request.reply(result);
     }
 
     fn observe_response(&mut self, response: ManagementResponse) {
         match response.payload {
-            ManagementResponsePayload::ClientSession(ManagementClientSession {
-                host_id: Some(host),
-            }) => self.set_local_ble_host(host),
-            ManagementResponsePayload::ClientSession(ManagementClientSession { host_id: None }) => {
-            }
             ManagementResponsePayload::Status(status) => {
                 self.reconnect_backoff.reset();
                 let changed = self.status != Some(status);
@@ -332,8 +376,11 @@ impl CompanionActor {
                         }
                     }
                 }
-                self.observe_local_host_registration(status);
                 self.status = Some(status);
+                let previous = self.computer_sync.identity();
+                self.computer_sync
+                    .observe_registration(status, tokio::time::Instant::now());
+                self.observe_computer_identity_change(previous != self.computer_sync.identity());
                 if changed {
                     self.publish_snapshot();
                 }
@@ -345,22 +392,13 @@ impl CompanionActor {
                 let automatic = take_activated_automatic_route(&mut self.auto_notification, status);
                 self.notify_target_change(change, automatic);
                 self.reconcile_local_route();
-                self.maybe_sync_local_computer_metadata();
                 if changed {
                     self.publish_snapshot();
                 }
             }
-            ManagementResponsePayload::Schema(schema) => {
-                self.computer_target_links = schema.capabilities
-                    & hidshift::MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS
-                    != 0;
-                self.maybe_register_wired_host_link();
-                self.maybe_sync_local_computer_metadata();
-            }
             ManagementResponsePayload::HostInfo(info) => {
                 // SetHostName returns the saved HostInfo before the command reply goes to the caller.
-                let changed = self.host_names.observe(info, &mut self.queued);
-                self.maybe_write_local_host_name();
+                let changed = self.host_names.observe(info);
                 if changed {
                     self.publish_snapshot();
                 }
@@ -384,7 +422,8 @@ fn queue_host_connection_readback(
     // before serving cached reads, and recompute automatic switches from it.
     let readback = ManagementCommand::GetOutputTargetStatus;
     queued.retain(|request| {
-        request.automatic_route.is_none() && !(request.internal && request.command == readback)
+        request.automatic_route.is_none()
+            && !(request.reply.is_none() && request.command == readback)
     });
     queued.push_front(QueuedRequest::internal(readback, None));
 }
@@ -414,27 +453,13 @@ mod tests {
     use hidshift::{ManagementHostName, ManagementUsbPresentationKind, OutputTargetAvailability};
 
     #[test]
-    fn rename_acknowledgement_updates_tray_names_and_prevents_local_overwrite() {
+    fn rename_acknowledgement_updates_tray_names() {
         let host = HostId(2);
         let mut status = ManagementStatus::empty(4);
         status.hosts[1].known = true;
         status.hosts[1].bonded = true;
         status.hosts[1].connected = true;
         let mut names = HostNames::default();
-        let mut queued = VecDeque::new();
-        names.observe(
-            ManagementHostInfo {
-                host_id: host,
-                status: status.hosts[1],
-                name: ManagementHostName::from_ascii("Previous").unwrap(),
-                name_source: 1,
-            },
-            &mut queued,
-        );
-        let auto_name = names.initial_name_command(host, "OS hostname").unwrap();
-        queued.push_back(QueuedRequest::internal(auto_name, None));
-        queued.push_back(QueuedRequest::internal(ManagementCommand::GetStatus, None));
-
         let name = ManagementHostName::from_ascii("Work PC").unwrap();
         let mut paused = status.hosts[1];
         paused.connected = false;
@@ -453,12 +478,9 @@ mod tests {
         let ManagementResponsePayload::HostInfo(info) = decoded.payload else {
             unreachable!();
         };
-        assert!(names.observe(info, &mut queued));
+        assert!(names.observe(info));
 
         assert_eq!(names.values, [None, Some("Work PC".into()), None, None]);
-        assert_eq!(names.initial_name_command(host, "OS hostname"), None);
-        assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].command, ManagementCommand::GetStatus);
         let mut computer = LocalComputer {
             identity: LocalComputerIdentity {
                 ble_host: Some(host),
@@ -520,8 +542,8 @@ mod tests {
                 QueuedRequest {
                     command: readback,
                     fresh: false,
-                    internal: false,
-                    reply,
+                    computer_sync: false,
+                    reply: Some(reply),
                     automatic_route: None,
                 },
                 QueuedRequest::internal(select_destination_command(switch.route), Some(switch)),

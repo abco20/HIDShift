@@ -651,7 +651,8 @@ pub(super) mod tests {
         let mut flash = TestNorFlash::<STORAGE_FLASH_LEN>::new();
         let older = StorageState::new(6);
         let mut mismatched = encode_storage_image(&StorageState::new(7)).unwrap();
-        mismatched[4..6].copy_from_slice(&2u16.to_le_bytes());
+        mismatched[4..6]
+            .copy_from_slice(&(crate::storage::STORAGE_SCHEMA_VERSION + 1).to_le_bytes());
         assert_eq!(
             decode_storage_image(&mismatched),
             Err(StorageError::UnsupportedVersion)

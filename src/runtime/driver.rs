@@ -361,6 +361,7 @@ mod tests {
             request: crate::management::ManagementRequest {
                 request_id: 9,
                 command: crate::management::ManagementCommand::SetSetting {
+                    expected_generation: None,
                     id: crate::settings::SettingId::LogLevel,
                     target: crate::settings::SettingTarget::Global,
                     value: 1,

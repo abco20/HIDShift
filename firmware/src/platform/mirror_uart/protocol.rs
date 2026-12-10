@@ -42,7 +42,7 @@ pub(super) struct HostLink {
     usb_state: Option<UsbState>,
     last_peer_ms: Option<u64>,
     pub(super) last_sent_ms: u64,
-    reported_availability: Option<OutputTargetAvailability>,
+    reported_usb: Option<DeviceUsbObservation>,
     pending: ProcessedRecords,
     pub(super) traces: LinkTrace,
 }
@@ -63,7 +63,7 @@ impl HostLink {
             usb_state: None,
             last_peer_ms: None,
             last_sent_ms: 0,
-            reported_availability: None,
+            reported_usb: None,
             pending: ProcessedRecords::default(),
             traces: LinkTrace::new(),
         }
@@ -156,7 +156,6 @@ impl HostLink {
             self.pending.management_request = processed
                 .management_request
                 .or(self.pending.management_request);
-            self.pending.usb_state = processed.usb_state.or(self.pending.usb_state);
         }
         if !self.hello_confirmed && self.delivery.has_inflight() {
             self.reset_outbound();
@@ -164,33 +163,35 @@ impl HostLink {
     }
 
     pub(super) fn report_to_runtime(&mut self, runtime: &RuntimeSender, now_ms: u64) -> bool {
-        let desired = availability(
-            self.hello_confirmed,
-            self.usb_state,
-            self.last_peer_ms,
-            now_ms,
-        );
-        if self.reported_availability == Some(desired) && self.pending.is_empty() {
+        let observation = match (self.last_peer_ms, self.hello_confirmed, self.usb_state) {
+            (None, _, _) => DeviceUsbObservation::LinkLost,
+            (Some(_), true, Some(state)) => DeviceUsbObservation::State(state),
+            _ => DeviceUsbObservation::AwaitingState,
+        };
+        if self.reported_usb == Some(observation) && self.pending.is_empty() {
             return false;
         }
-        self.send_runtime_reports(runtime, desired, now_ms);
-        self.reported_availability != Some(desired) || !self.pending.is_empty()
+        self.send_runtime_reports(runtime, observation, now_ms);
+        self.reported_usb != Some(observation) || !self.pending.is_empty()
     }
 
     #[inline(never)]
     fn send_runtime_reports(
         &mut self,
         runtime: &RuntimeSender,
-        desired: OutputTargetAvailability,
+        observation: DeviceUsbObservation,
         now_ms: u64,
     ) {
-        report_availability(runtime, desired, &mut self.reported_availability);
         report_wired_leds(runtime, &mut self.pending.wired_leds);
+        // Runtime needs the accepted profile before interpreting the USB presentation.
         report_profile_result(runtime, &mut self.pending.profile_result);
+        if self.reported_usb != Some(observation) && runtime.try_send(observation.message()).is_ok()
+        {
+            self.reported_usb = Some(observation);
+        }
         report_raw_endpoint_out(runtime, &mut self.pending.raw_endpoint_out);
         report_control_request(runtime, &mut self.pending.control_request);
         report_management_request(runtime, &mut self.pending.management_request, now_ms);
-        report_device_usb_state(runtime, &mut self.pending.usb_state);
     }
 
     pub(super) fn can_receive_update(&self) -> bool {
@@ -372,7 +373,6 @@ struct ProcessedRecords {
     raw_endpoint_out: Option<RawEndpointReport>,
     control_request: Option<MirrorControlRequest>,
     management_request: Option<ManagementRequest>,
-    usb_state: Option<UsbState>,
 }
 
 impl ProcessedRecords {
@@ -383,14 +383,12 @@ impl ProcessedRecords {
             raw_endpoint_out,
             control_request,
             management_request,
-            usb_state,
         } = self;
         wired_leds.is_none()
             && profile_result.is_none()
             && raw_endpoint_out.is_none()
             && control_request.is_none()
             && management_request.is_none()
-            && usb_state.is_none()
     }
 }
 
@@ -435,7 +433,6 @@ fn process_records(
             RECORD_USB_STATE => {
                 let state = UsbState::decode(record.data).map_err(|_| ())?;
                 *usb_state = Some(state);
-                processed.usb_state = Some(state);
             }
             RECORD_LINK_RESET => {
                 *hello_confirmed = false;
@@ -488,43 +485,21 @@ fn process_records(
     Ok(processed)
 }
 
-fn availability(
-    hello_confirmed: bool,
-    usb_state: Option<UsbState>,
-    last_peer_ms: Option<u64>,
-    now_ms: u64,
-) -> OutputTargetAvailability {
-    if last_peer_ms.is_none_or(|last| now_ms.saturating_sub(last) >= LINK_LOSS_TIMEOUT_MS)
-        || !hello_confirmed
-    {
-        return OutputTargetAvailability::Unavailable;
-    }
-    match usb_state {
-        Some(state) if state.healthy && state.attached && state.configured => {
-            OutputTargetAvailability::Ready
-        }
-        Some(state) if !state.healthy => OutputTargetAvailability::Unavailable,
-        _ => OutputTargetAvailability::ConnectedNotReady,
-    }
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DeviceUsbObservation {
+    LinkLost,
+    AwaitingState,
+    State(UsbState),
 }
 
-fn report_availability(
-    sender: &crate::runtime_task::ControlSender,
-    desired: OutputTargetAvailability,
-    reported: &mut Option<OutputTargetAvailability>,
-) {
-    if *reported == Some(desired) {
-        return;
-    }
-    if sender
-        .try_send(ControlMessage::BridgeEvent(
-            BridgeEvent::WiredAvailabilityChanged {
-                availability: desired,
-            },
-        ))
-        .is_ok()
-    {
-        *reported = Some(desired);
+impl DeviceUsbObservation {
+    fn message(self) -> ControlMessage {
+        let availability = match self {
+            Self::LinkLost => OutputTargetAvailability::Unavailable,
+            Self::AwaitingState => OutputTargetAvailability::ConnectedNotReady,
+            Self::State(state) => return ControlMessage::DeviceUsbState(state),
+        };
+        ControlMessage::BridgeEvent(BridgeEvent::WiredAvailabilityChanged { availability })
     }
 }
 
@@ -607,21 +582,6 @@ fn report_management_request(
             request,
             now_ms,
         })
-        .is_ok()
-    {
-        *pending = None;
-    }
-}
-
-fn report_device_usb_state(
-    sender: &crate::runtime_task::ControlSender,
-    pending: &mut Option<UsbState>,
-) {
-    let Some(state) = *pending else {
-        return;
-    };
-    if sender
-        .try_send(ControlMessage::DeviceUsbState(state))
         .is_ok()
     {
         *pending = None;

@@ -285,7 +285,8 @@ const fn result_message(result: ManagementResult) -> &'static str {
         ManagementResult::InvalidName => "invalid host name",
         ManagementResult::InvalidSetting => "invalid setting, target, or value",
         ManagementResult::NotFound => "requested item was not found",
-        ManagementResult::Unavailable => "requested feature is unavailable in this firmware",
+        ManagementResult::Unavailable => "the requested operation is unavailable",
+        ManagementResult::BondChanged => "the BLE bond changed since it was read",
     }
 }
 

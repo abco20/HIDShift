@@ -1539,6 +1539,8 @@ fn storage_state_snapshot_contains_bond_cccd_and_last_active_host() {
     assert_eq!(
         snapshot.hosts(),
         &[StoredHostProfile {
+            bond_generation: crate::BondGeneration::new(1),
+            automatic_name: false,
             host_id: HOST_A,
             bonded: true,
             reconnect_paused: false,
@@ -1559,6 +1561,8 @@ fn restore_storage_state_recovers_bond_cccd_and_last_active_without_connecting_h
     stored.last_active_host = Some(HOST_B);
     stored
         .push_host(StoredHostProfile {
+            bond_generation: None,
+            automatic_name: false,
             host_id: HOST_B,
             bonded: true,
             reconnect_paused: false,
@@ -1585,6 +1589,8 @@ fn restore_storage_state_recovers_bond_cccd_and_last_active_without_connecting_h
     assert_eq!(
         snapshot.hosts(),
         &[StoredHostProfile {
+            bond_generation: None,
+            automatic_name: false,
             host_id: HOST_B,
             bonded: true,
             reconnect_paused: false,

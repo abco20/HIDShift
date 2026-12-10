@@ -1,12 +1,12 @@
 mod advertising;
 mod connection;
+mod controller_lists;
 mod gatt;
 mod notify;
 
 use crate::telemetry;
-use bt_hci::cmd::le::{LeAddDeviceToFilterAcceptList, LeClearFilterAcceptList};
-use bt_hci::controller::ControllerCmdSync;
 use connection::accept_ble_connections;
+use controller_lists::PrivacyController;
 use core::sync::atomic::AtomicUsize;
 use embassy_futures::join::join;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -16,7 +16,6 @@ use embassy_time::Timer;
 use esp_hal::rng::{Trng, TrngSource};
 use esp_radio::ble::Config as BleControllerConfig;
 use esp_radio::ble::controller::BleConnector;
-use hidshift::BlePairingBackoff;
 use hidshift::runtime::{
     BleTaskCommand, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY, RUNTIME_HOSTS_MAX,
 };
@@ -71,7 +70,7 @@ pub async fn ble_host_event_task(
         BleTaskCommand,
         RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY,
     >,
-    restore_receiver: Receiver<'static, CriticalSectionRawMutex, Option<StorageState>, 1>,
+    restore_receiver: Receiver<'static, CriticalSectionRawMutex, Option<&'static StorageState>, 1>,
     resources: BleTaskResources,
     server: &'static Server<'static>,
 ) {
@@ -109,7 +108,7 @@ pub async fn ble_host_event_task(
         sender,
         control_receiver,
         server,
-        restored_state.as_ref(),
+        restored_state,
     )
     .await;
 }
@@ -127,9 +126,7 @@ async fn run_ble_host_events<'server, C>(
     server: &'server Server<'server>,
     restored_state: Option<&StorageState>,
 ) where
-    C: Controller
-        + ControllerCmdSync<LeClearFilterAcceptList>
-        + ControllerCmdSync<LeAddDeviceToFilterAcceptList>,
+    C: PrivacyController,
 {
     let mut resources: HostResources<
         DefaultPacketPool,
@@ -148,7 +145,6 @@ async fn run_ble_host_events<'server, C>(
     }
 
     log::info!("firmware: ble advertising as {}", BLE_DEVICE_NAME);
-    let mut pairing_backoff = BlePairingBackoff::new();
     let accept = accept_ble_connections(
         &stack,
         &mut peripheral,
@@ -156,7 +152,6 @@ async fn run_ble_host_events<'server, C>(
         sender,
         control_receiver,
         restored_state,
-        &mut pairing_backoff,
     );
     // Poll application/GATT work before the controller runner. A notification
     // queued by `accept` can then be drained by the runner in the same executor
@@ -170,12 +165,10 @@ where
     C: Controller,
     P: PacketPool,
 {
-    loop {
-        let result = telemetry::run_ble(&mut runner).await;
-        if let Err(err) = result {
-            log::error!("firmware: ble runner failed: {:?}", err);
-            // A persistent controller failure can return synchronously on every retry.
-            Timer::after_millis(50).await;
-        }
-    }
+    let result = telemetry::run_ble(&mut runner).await;
+    // A runner restart resets the controller and loses its lists. Restart
+    // the policy owner together with the runner so its applied set is fresh.
+    log::error!("firmware: BLE runner stopped: {:?}; resetting", result);
+    Timer::after_millis(50).await;
+    esp_hal::system::software_reset();
 }

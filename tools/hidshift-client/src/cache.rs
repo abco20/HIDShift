@@ -1,5 +1,5 @@
 use hidshift::{
-    HostId, ManagementCommand, ManagementCommand::*, ManagementResponse,
+    HostId, ManagementBondState, ManagementCommand, ManagementCommand::*, ManagementResponse,
     ManagementResponsePayload as Payload, ManagementResult, ManagementSchema, ManagementSetting,
     ManagementSettingsBatch, ManagementStatus, ManagementUsbDevice, OutputTarget, SettingId,
     SettingTarget,
@@ -14,6 +14,7 @@ use crate::inventory::{
 #[derive(Default)]
 pub struct ManagementCache {
     entries: Vec<(ManagementCommand, ManagementResponse)>,
+    bond_state: Option<ManagementBondState>,
 }
 
 impl ManagementCache {
@@ -43,6 +44,26 @@ impl ManagementCache {
             Payload::Schema(schema) => Some(schema),
             _ => None,
         }
+    }
+
+    pub fn bond_state(&self) -> Option<ManagementBondState> {
+        self.bond_state
+    }
+
+    pub fn store_bond_state(&mut self, state: ManagementBondState) -> [bool; 4] {
+        let Some(previous) = self.bond_state.replace(state) else {
+            return [false; 4];
+        };
+        if previous.wired_host != state.wired_host {
+            self.remove(GetOutputTargetStatus);
+        }
+        core::array::from_fn(|index| {
+            let changed = previous.generations[index] != state.generations[index];
+            if changed {
+                self.invalidate_host(HostId(index as u8 + 1));
+            }
+            changed
+        })
     }
 
     pub fn settings_schema_matches(&self) -> bool {
@@ -91,8 +112,20 @@ impl ManagementCache {
 
     /// A write with no trustworthy acknowledgement may already have applied.
     pub fn invalidate_unconfirmed_write(&mut self, command: ManagementCommand) {
-        if let SetSetting { id, target, .. } = command {
-            self.remove(GetSetting { id, target });
+        match command {
+            SetSetting { id, target, .. } => self.remove(GetSetting { id, target }),
+            SetHostName { host_id, .. } => self.remove(GetHostInfo(host_id)),
+            SetBondHostName(update) => {
+                if let Some(state) = self.bond_state
+                    && let Some(index) = state.generations.iter().position(|&generation| {
+                        generation.is_some() && generation == update.generation()
+                    })
+                {
+                    self.remove(GetHostInfo(HostId(index as u8 + 1)));
+                }
+            }
+            SetWiredHostLink { .. } => self.remove(GetOutputTargetStatus),
+            _ => {}
         }
     }
 
@@ -131,6 +164,10 @@ impl ManagementCache {
             return;
         }
         let key = match (command, response.payload) {
+            (GetBondState, Payload::BondState(state)) => {
+                self.store_bond_state(state);
+                return;
+            }
             (GetSetting { id, target } | SetSetting { id, target, .. }, payload) => {
                 let read = GetSetting { id, target };
                 if setting_from_payload(payload, id, target).is_none() {
@@ -303,6 +340,39 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_bond_invalidates_that_slots_cached_settings_and_name() {
+        let mut cache = ManagementCache::default();
+        let host = HostId(2);
+        let target = SettingTarget::Destination(OutputTarget::Ble(host));
+        let wired = SettingTarget::Destination(OutputTarget::Wired);
+        let id = SettingId::DestinationPlatform;
+        let state = |generation| ManagementBondState {
+            generations: [None, hidshift::BondGeneration::new(generation), None, None],
+            wired_host: Some(host),
+        };
+
+        cache.observe(GetBondState, response(Payload::BondState(state(1))));
+        for (target, value) in [(target, 3), (wired, 2)] {
+            cache.store_setting(ManagementSetting { id, target, value });
+        }
+        cache.observe(
+            GetHostInfo(host),
+            response(Payload::HostInfo(hidshift::ManagementHostInfo {
+                host_id: host,
+                status: hidshift::ManagementHostStatus::empty(),
+                name: hidshift::ManagementHostName::from_ascii("Previous PC").unwrap(),
+                name_source: 1,
+            })),
+        );
+
+        cache.observe(GetBondState, response(Payload::BondState(state(2))));
+        assert_eq!(cache.bond_state(), Some(state(2)));
+        assert_eq!(cache.setting(id, target), None);
+        assert_eq!(cache.get(GetHostInfo(host)), None);
+        assert_eq!(cache.setting(id, wired), Some(2));
+    }
+
+    #[test]
     fn settings_are_cached_by_target_and_follow_confirmed_writes() {
         let mut cache = ManagementCache::default();
         let id = SettingId::DestinationPlatform;
@@ -310,6 +380,7 @@ mod tests {
         let other = SettingTarget::Destination(OutputTarget::Ble(HostId(1)));
         let read = GetSetting { id, target };
         let write = SetSetting {
+            expected_generation: None,
             id,
             target,
             value: 2,
@@ -376,6 +447,7 @@ mod tests {
         }));
         cache.observe(
             SetSetting {
+                expected_generation: None,
                 id,
                 target,
                 value: 42,

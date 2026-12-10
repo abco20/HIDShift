@@ -122,6 +122,11 @@ also specified.
 does not grant read/write access to `/dev/hidraw*`; evdev cases still run.
 Use `--reuse-firmware --link-loss-only` for a short T26 run against existing
 hardware-E2E images. The link resumes automatically after the fault.
+`--auto-route-only --ble-address <addr>` runs T27–T29: it links the Wired route
+to the bonded BLE slot on the same Linux PC, then checks that UART link loss
+falls back to BLE and that link recovery returns to Wired. It unlinks the slot
+afterwards. Without `--reuse-firmware` it flashes only the Host image and needs
+`--linux-controller-address`.
 
 For latency measurements, use the Host serial port. The runner finds the
 Super Mini USB-Serial-JTAG port and, if needed, asks the running Host to

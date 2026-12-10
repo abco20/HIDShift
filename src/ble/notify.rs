@@ -78,6 +78,7 @@ where
         | BleTaskCommand::RejectPairing { .. }
         | BleTaskCommand::ClearBond { .. }
         | BleTaskCommand::SetHostReconnectPaused { .. }
+        | BleTaskCommand::SetAutoReconnect { .. }
         | BleTaskCommand::ActivateInput { .. }
         | BleTaskCommand::ManagementResponse { .. }
         | BleTaskCommand::ManagementEvent { .. } => Ok(()),

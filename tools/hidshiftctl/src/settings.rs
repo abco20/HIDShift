@@ -193,6 +193,7 @@ pub(super) fn setting_command(
     };
     Ok(match value {
         Some(value) => ManagementCommand::SetSetting {
+            expected_generation: None,
             id: descriptor.id,
             target,
             value,

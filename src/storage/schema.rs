@@ -1,4 +1,4 @@
-use crate::ids::{HOST_SLOT_COUNT, HostId};
+use crate::ids::{BondGeneration, HOST_SLOT_COUNT, HostId};
 use crate::input_profile::InputProfileRegistry;
 use crate::key_mapping::DestinationMappingSettings;
 use crate::output_target::StoredPresentationConfig;
@@ -7,7 +7,7 @@ use crate::settings::GlobalSettings;
 pub const MAX_HOST_NAME_LEN: usize = 32;
 pub const STORED_HOSTS_MAX: usize = HOST_SLOT_COUNT;
 pub const STORAGE_MAGIC: [u8; 4] = *b"E32B";
-pub const STORAGE_SCHEMA_VERSION: u16 = 1;
+pub const STORAGE_SCHEMA_VERSION: u16 = 2;
 pub const STORAGE_IMAGE_LEN: usize = 1024;
 pub const STORAGE_HEADER_LEN: usize = 16;
 pub const STORAGE_BODY_PREFIX_LEN: usize = 480;
@@ -26,6 +26,8 @@ pub struct StoredHostProfile {
     pub keyboard_output_cccd_enabled: bool,
     pub name: FixedName,
     pub bond: Option<StoredBond>,
+    pub bond_generation: Option<BondGeneration>,
+    pub automatic_name: bool,
     pub mapping: DestinationMappingSettings,
 }
 
@@ -41,6 +43,8 @@ impl StoredHostProfile {
             keyboard_output_cccd_enabled: false,
             name: FixedName::empty(),
             bond: None,
+            bond_generation: None,
+            automatic_name: false,
             mapping: DestinationMappingSettings::DEFAULT,
         }
     }
@@ -123,6 +127,7 @@ impl FixedName {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StorageState {
     pub generation: u32,
+    pub(crate) last_bond_generation: u32,
     pub last_active_host: Option<HostId>,
     pub global_settings: GlobalSettings,
     pub input_profiles: InputProfileRegistry,
@@ -135,6 +140,7 @@ impl StorageState {
     pub const fn new(generation: u32) -> Self {
         Self {
             generation,
+            last_bond_generation: 0,
             last_active_host: None,
             global_settings: GlobalSettings::DEFAULT,
             input_profiles: InputProfileRegistry::new(),
@@ -157,7 +163,7 @@ impl StorageState {
     pub fn validate(&self) -> Result<(), StorageError> {
         let mut seen = [false; STORED_HOSTS_MAX];
 
-        for host in self.hosts.iter().copied() {
+        for (record, host) in self.hosts.iter().copied().enumerate() {
             let Some(index) = host.host_id.0.checked_sub(1).map(|index| index as usize) else {
                 return Err(StorageError::InvalidHostId);
             };
@@ -168,6 +174,15 @@ impl StorageState {
                 return Err(StorageError::DuplicateHostId);
             }
             seen[index] = true;
+            if let Some(generation) = host.bond_generation
+                && (generation.get() > self.last_bond_generation
+                    || !(host.bonded || host.bond.is_some())
+                    || self.hosts[..record]
+                        .iter()
+                        .any(|previous| previous.bond_generation == Some(generation)))
+            {
+                return Err(StorageError::InvalidBondGeneration);
+            }
         }
 
         if let Some(active_host) = self.last_active_host
@@ -185,6 +200,7 @@ pub enum StorageError {
     HostCapacity,
     InvalidHostId,
     InvalidHostFlags,
+    InvalidBondGeneration,
     InvalidOutputTarget,
     DuplicateHostId,
     ActiveHostMissing,

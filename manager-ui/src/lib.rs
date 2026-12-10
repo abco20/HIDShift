@@ -2,7 +2,7 @@
 
 use hidshift::{
     HostId, HostPlatform, KeyUsage, KeyboardShortcut, ManagementCommand, ManagementOutputTarget,
-    ManagementOutputTargetStatus, ManagementStatus, ModifierState, OutputTarget,
+    ManagementOutputTargetStatus, ManagementStatus, ModifierState,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,25 +45,6 @@ pub struct LocalComputerMetadata {
 pub struct LocalComputer {
     pub metadata: LocalComputerMetadata,
     pub identity: LocalComputerIdentity,
-}
-
-impl LocalComputer {
-    /// Returns every firmware destination represented by this computer. The
-    /// fixed-size result keeps consumers independent of allocation and leaves
-    /// room for USB and Bluetooth to describe one logical computer.
-    pub const fn destination_targets(&self) -> [Option<OutputTarget>; 2] {
-        [
-            if self.identity.wired {
-                Some(OutputTarget::Wired)
-            } else {
-                None
-            },
-            match self.identity.ble_host {
-                Some(host) => Some(OutputTarget::Ble(host)),
-                None => None,
-            },
-        ]
-    }
 }
 
 /// Returns whether a physical output route belongs to the computer running
@@ -128,6 +109,7 @@ pub fn ready_destinations(
 ) -> Vec<DestinationView> {
     let active = output.active;
     let selected = output.selected;
+    let selected_ble = selected_ble_host(output);
     let local_ble = local.and_then(|value| value.identity.ble_host);
     let local_wired = local.is_some_and(|value| value.identity.wired)
         && output.wired_ready
@@ -143,10 +125,8 @@ pub fn ready_destinations(
             }
             _ => None,
         };
-        let is_selected = match selected {
-            ManagementOutputTarget::Wired => local_wired,
-            ManagementOutputTarget::Ble(host) => Some(host) == local_ble,
-        };
+        let is_selected = selected == ManagementOutputTarget::Wired && local_wired
+            || local_ble.is_some_and(|host| selected_ble == Some(host));
         destinations.push(DestinationView {
             id: DestinationId::ThisComputer,
             name: local
@@ -190,7 +170,7 @@ pub fn ready_destinations(
             ble_host: Some(host),
             active_route: (active == Some(ManagementOutputTarget::Ble(host)))
                 .then_some(DestinationRoute::Ble(host)),
-            selected: selected == ManagementOutputTarget::Ble(host),
+            selected: selected_ble == Some(host),
         });
     }
     destinations
@@ -205,6 +185,7 @@ pub fn ready_routes(
     names: &[String; 4],
     local: Option<&LocalComputer>,
 ) -> Vec<ReadyRouteView> {
+    let selected_ble = selected_ble_host(output);
     let mut routes = Vec::new();
 
     for destination in ready_destinations(status, output, names, local) {
@@ -225,12 +206,20 @@ pub fn ready_routes(
                 name: destination.name,
                 this_computer: destination.this_computer,
                 active: destination.active_route == Some(route),
-                selected: output.selected == route.target(),
+                selected: selected_ble == Some(host),
             });
         }
     }
 
     routes
+}
+
+fn selected_ble_host(output: ManagementOutputTargetStatus) -> Option<HostId> {
+    match (output.selected, output.active) {
+        (ManagementOutputTarget::Ble(host), _)
+        | (ManagementOutputTarget::Wired, Some(ManagementOutputTarget::Ble(host))) => Some(host),
+        _ => None,
+    }
 }
 
 pub const fn select_destination_command(route: DestinationRoute) -> ManagementCommand {
@@ -497,21 +486,6 @@ mod tests {
     }
 
     #[test]
-    fn local_computer_exposes_all_firmware_destinations() {
-        assert_eq!(
-            local_computer(Some(HostId(2)), true).destination_targets(),
-            [
-                Some(OutputTarget::Wired),
-                Some(OutputTarget::Ble(HostId(2)))
-            ]
-        );
-        assert_eq!(
-            local_computer(None, false).destination_targets(),
-            [None, None]
-        );
-    }
-
-    #[test]
     fn browser_codes_map_to_layout_independent_hid_usages() {
         assert_eq!(code_to_usage("KeyA"), Some(0x04));
         assert_eq!(code_to_usage("KeyZ"), Some(0x1d));
@@ -586,6 +560,28 @@ mod tests {
             Some(DestinationRoute::Wired)
         );
         assert_eq!(destinations[1].id, DestinationId::Ble(HostId(2)));
+    }
+
+    #[test]
+    fn linked_bluetooth_fallback_displays_the_active_computer_as_selected() {
+        let mut output = ready_output();
+        output.selected = ManagementOutputTarget::Wired;
+        output.active = Some(ManagementOutputTarget::Ble(HostId(1)));
+        output.wired_ready = false;
+        let local = local_computer(Some(HostId(1)), false);
+        let names = ["Desk".into(), "Laptop".into(), "".into(), "".into()];
+
+        for local in [Some(&local), None] {
+            let destinations = ready_destinations(connected_status(), output, &names, local);
+            assert_eq!(
+                destinations[0].active_route,
+                Some(DestinationRoute::Ble(HostId(1)))
+            );
+            assert!(destinations[0].selected);
+            let routes = ready_routes(connected_status(), output, &names, local);
+            assert!(routes[0].active && routes[0].selected);
+            assert!(!routes[1].selected);
+        }
     }
 
     #[test]

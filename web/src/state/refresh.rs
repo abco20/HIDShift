@@ -1,4 +1,4 @@
-use hidshift::{ManagementHostInfo, MirrorCandidateId, OutputTarget};
+use hidshift::{ManagementBondState, ManagementHostInfo, MirrorCandidateId, OutputTarget};
 use hidshift_client::{
     UsbNamePageError, changed_host_slots, host_index, mirror_inventory_changed, usb_name_page_end,
 };
@@ -115,7 +115,7 @@ impl AppState {
             _ => {}
         }
         if self.page.get_untracked() == page {
-            self.load_visible_settings(manual);
+            self.load_visible_settings(mode >= RefreshMode::Event);
         }
         Ok(())
     }
@@ -157,6 +157,25 @@ impl AppState {
                 return Err(error);
             }
         }
+        if !crate::transport::is_tauri()
+            && self.cache.with_untracked(|cache| {
+                cache.schema().is_some_and(|schema| {
+                    schema.capabilities & hidshift::MANAGEMENT_CAPABILITY_GUARDED_COMPUTER_SYNC != 0
+                })
+            })
+            && (fresh
+                || self
+                    .cache
+                    .with_untracked(|cache| cache.bond_state().is_none()))
+        {
+            let payload = self
+                .read(connection, ManagementCommand::GetBondState, true)
+                .await?;
+            let ManagementResponsePayload::BondState(state) = payload else {
+                return Err(missing_payload("bond state"));
+            };
+            self.update_bond_state(state);
+        }
         if let Some(status) = self.status.get_untracked() {
             for (index, slot) in status
                 .hosts
@@ -197,16 +216,36 @@ impl AppState {
             for (index, registration_changed) in changed_host_slots(&previous, &status) {
                 self.timings.update(|timings| timings[index] = None);
                 if registration_changed {
-                    self.hosts_loaded.update(|loaded| loaded[index] = false);
-                    self.names.update(|names| names[index].clear());
-                    self.clear_target(SettingTarget::Destination(OutputTarget::Ble(HostId(
-                        index as u8 + 1,
-                    ))));
+                    self.invalidate_host_slot(index);
                 }
             }
         }
         self.summary_failed.set(false);
         self.status.set(Some(status));
+    }
+
+    pub(super) fn update_bond_state(&self, state: ManagementBondState) {
+        if self.cache.with_untracked(|cache| cache.bond_state()) == Some(state) {
+            return;
+        }
+        let changed = self
+            .cache
+            .try_update(|cache| cache.store_bond_state(state))
+            .unwrap_or_default();
+        for (index, changed) in changed.into_iter().enumerate() {
+            if changed {
+                self.timings.update(|timings| timings[index] = None);
+                self.invalidate_host_slot(index);
+            }
+        }
+    }
+
+    fn invalidate_host_slot(&self, index: usize) {
+        self.hosts_loaded.update(|loaded| loaded[index] = false);
+        self.names.update(|names| names[index].clear());
+        self.clear_target(SettingTarget::Destination(OutputTarget::Ble(HostId(
+            index as u8 + 1,
+        ))));
     }
 
     pub(super) fn update_output(&self, output: ManagementOutputTargetStatus) {

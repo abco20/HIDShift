@@ -45,26 +45,45 @@ Capability bit 1 (`companion_events`) exposes the Event characteristic and
 `GET_CLIENT_SESSION`. A status event contains a wrapping 16-bit sequence and
 only invalidates the client's snapshot; clients fetch status again before
 showing a route-change notification. The same event is emitted as an HID input
-report, so a USB-connected Companion does not poll for normal changes. Initial
-synchronization and reconnection establish a silent baseline.
+report. Initial synchronization and reconnection establish a silent baseline.
 
 Clients select Wired USB and BLE destinations with `SELECT_OUTPUT_TARGET`
 and read their state with `GET_OUTPUT_TARGET_STATUS`. Mirror configuration uses
 `GET_MIRROR_CANDIDATE`, `SET_MIRROR_TARGET`, and `CLEAR_MIRROR_TARGET`.
 
-Output and Mirror selections are independent persisted values. Selecting BLE
-keeps the Mirror target but presents neutral Fallback USB. Mirror operations
-are asynchronous. Status reports
-selected/active targets, availability, presentation, and operation ID.
+A slot linked by `SET_WIRED_HOST_LINK` shares the Wired selection. Status
+reports `selected=Wired` for that PC and identifies the active transport in
+`active`. Selecting a separate BLE PC presents neutral Fallback USB. Mirror
+configuration is persisted separately and takes effect asynchronously.
+
+Capability bit 3 enables guarded Companion synchronization. `GET_CLIENT_SESSION`
+(`0x12`, response tag `0x0b`) returns the slot byte, the Host S3's six-byte eFuse
+MAC, and the slot's three-byte bond generation. USB and BLE report the same
+device ID. USB and UART return slot zero and generation zero. `GET_BOND_STATE`
+(`0x1a`, tag `0x0d`) returns the current Wired-linked slot, followed by four
+three-byte generations in slot order. A slot byte of zero means no link, and
+generation zero means no current generation. Generation values are little-endian.
+
+The manual `SET_WIRED_HOST_LINK` (`0x15`) takes a slot byte or zero to clear it.
+The guarded form appends the expected generation. Guarded `SET_SETTING`
+appends it to the BLE destination write. Guarded `SET_HOST_NAME` (`0x06`)
+takes the generation followed by 12 NUL-padded ASCII bytes. The firmware
+resolves the slot from that generation and preserves manual names.
+A stale generation returns `BondChanged` (9). Host Info keeps reconnect pause
+in bit 4, manual name source in bit 5, and automatic name source in bit 6.
+With `hidshiftctl`, use `wired link` to inspect the association,
+`wired link <slot>` to set it, and `wired unlink` to clear it.
 
 `DISCONNECT_HOST` (`0x18`) pauses reconnects for a bonded BLE slot and ends
-its link while preserving the bond. If the slot was selected, the device sends
-release reports and switches to the next ready destination, or selects Wired
-when none is ready. `CONNECT_HOST` (`0x19`) resumes connections for the slot
+its link while preserving the bond. If the slot was active, the device sends
+release reports before disconnecting. It uses another ready route for the
+selected PC or switches to the next ready PC. When none is ready, it selects
+Wired. `CONNECT_HOST` (`0x19`) resumes connections for the slot
 without selecting it. The pause state is saved per slot and restored at boot.
-Global `auto_reconnect` controls automatic reconnects for unpaused slots.
+Global `auto_reconnect` takes effect immediately for unpaused slots.
 `CONNECT_HOST` also lets a slot reconnect for the current boot when global
-automatic reconnect is disabled.
+automatic reconnect is disabled. Forget clears the slot's live bond. Open a new
+pairing window to pair it again without restarting HIDShift.
 
 Both commands take one host-slot byte and return status. An out-of-range slot
 returns `InvalidHost`, and an empty or unbonded slot returns `HostNotFound`.

@@ -44,6 +44,7 @@ pub enum BridgeEvent {
     SetHostName {
         host_id: HostId,
         name: crate::storage::FixedName,
+        automatic: bool,
     },
     EnterPairingMode {
         session: super::PairingSession,
@@ -63,6 +64,11 @@ pub enum BridgeEvent {
     },
     WiredAvailabilityChanged {
         availability: OutputTargetAvailability,
+    },
+    WiredUnconfiguredTimedOut,
+    WiredPresentationChanging,
+    SetWiredHostLink {
+        host: Option<HostId>,
     },
     WiredKeyboardLedChanged {
         leds: KeyboardLedState,

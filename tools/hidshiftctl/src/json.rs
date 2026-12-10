@@ -263,6 +263,12 @@ fn response_json(response: ManagementResponse) -> serde_json::Value {
         }),
         ManagementResponsePayload::ClientSession(value) => serde_json::json!({
             "host_id": value.host_id.map(|host| host.0),
+            "device_id": value.device_id,
+            "bond_generation": value.bond_generation.map(hidshift::BondGeneration::get),
+        }),
+        ManagementResponsePayload::BondState(value) => serde_json::json!({
+            "wired_host_id": value.wired_host.map(|host| host.0),
+            "slot_bond_generations": value.generations.map(|generation| generation.map(hidshift::BondGeneration::get)),
         }),
         ManagementResponsePayload::OutputTargetStatus(value) => serde_json::json!({
             "selected": output_target_json(value.selected),

@@ -369,6 +369,9 @@ impl AppState {
             if let Some(status) = snapshot.status {
                 self.update_status(status);
             }
+            if let Some(bonds) = snapshot.bond_state {
+                self.update_bond_state(bonds);
+            }
             if let Some(output) = snapshot.output_status {
                 self.update_output(output);
             }
@@ -377,10 +380,10 @@ impl AppState {
                 self.names.set(names);
             }
         }
-        if previous
+        let inventory_changed = previous
             .as_ref()
-            .is_some_and(|old| old.management_revision != snapshot.management_revision)
-        {
+            .is_some_and(|old| old.management_revision != snapshot.management_revision);
+        if inventory_changed {
             self.invalidate_input_inventory();
         }
         let connected = snapshot.connected;
@@ -389,7 +392,11 @@ impl AppState {
             if !self.connected.get_untracked() && !self.busy.get_untracked() {
                 self.connect(true);
             } else {
-                self.queue_refresh(RefreshMode::Cached);
+                self.queue_refresh(if inventory_changed {
+                    RefreshMode::Event
+                } else {
+                    RefreshMode::Cached
+                });
             }
         }
     }

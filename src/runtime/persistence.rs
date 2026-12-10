@@ -1,6 +1,6 @@
 use super::{BridgeRuntime, RuntimeCommand, RuntimeEffect, RuntimeError, push_command};
 use crate::ids::HostId;
-use crate::output_target::{OutputTarget, StoredOutputTarget};
+use crate::output_target::OutputTarget;
 use crate::storage::{STORED_HOSTS_MAX, StorageError, StoragePersistPriority, StorageState};
 
 impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_INTERFACES> {
@@ -33,25 +33,16 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         if COMMANDS == 0 {
             return Err(RuntimeError::CommandCapacity);
         }
-        let boot_host = if storage.global_settings.boot_target != 0 {
-            Some(HostId(storage.global_settings.boot_target))
+        let selected = if storage.global_settings.boot_target != 0 {
+            OutputTarget::Ble(HostId(storage.global_settings.boot_target))
         } else if storage.global_settings.restore_last_target {
-            match storage.presentation.output_target {
-                // Older images stored BLE selection only in last_active_host.
-                StoredOutputTarget::Wired => storage.last_active_host,
-                StoredOutputTarget::Ble(slot) => Some(slot.into()),
-            }
+            storage
+                .presentation
+                .restored_target(storage.last_active_host)
         } else {
-            None
+            OutputTarget::Wired
         };
-        let boot_slot = boot_host
-            .filter(|selected| storage.hosts().iter().any(|host| host.host_id == *selected))
-            .and_then(|host| host.validated().ok());
-        self.bridge.restore_storage_with_target(
-            storage,
-            boot_slot.map(HostId::from),
-            boot_slot.map_or(OutputTarget::Wired, |slot| OutputTarget::Ble(slot.into())),
-        )?;
+        self.bridge.restore_storage_with_target(storage, selected)?;
         self.storage_generation = storage.generation;
         self.global_settings = storage.global_settings;
         self.input_profiles = storage.input_profiles.clone();

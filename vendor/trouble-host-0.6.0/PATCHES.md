@@ -31,6 +31,17 @@ Redistributed under the MIT option in [LICENSE-MIT](LICENSE-MIT).
   host emits `BondedEncryptionEstablished` through both the connection and
   GATT event APIs without waiting for ATT activity. Unit tests cover bonded
   reconnection and identity address types.
+- The single pairing session records its connection handle. Only that link's
+  disconnect clears it, and SMP from another link starts a fresh session.
+  Upstream cleared the session on any disconnect, so rejected reconnect
+  attempts from other bonded peers aborted an in-progress pairing.
+- `Stack::remove_bond_information` removes a live bond in one fallible
+  security-manager borrow. It reports a retryable `Busy` error during a borrow
+  conflict. The unit test covers contention, removal, and replacement without
+  disturbing the other bond or the active pairing session.
+- `Peripheral::wait_for_advertising_idle` waits for the runner's HCI Disable
+  Advertising acknowledgement after cancellation so the application can
+  safely update controller filter and resolving lists.
 
 The Host S3 firmware selects this copy through `[patch.crates-io]`. The crate's
 standalone `tests/gatt.rs` requires a platform-specific serial adapter argument.

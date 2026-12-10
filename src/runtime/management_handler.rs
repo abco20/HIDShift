@@ -6,12 +6,13 @@ mod status;
 use super::control::start_pairing_event;
 use super::{BleTaskCommand, BridgeRuntime, RuntimeCommand, RuntimeError, push_command};
 use crate::bridge::BridgeEvent;
-use crate::ids::HostId;
+use crate::ids::{BondGeneration, HostId};
 use crate::management::{
     ManagementCommand, ManagementDestination, ManagementRequest, ManagementResponse,
     ManagementResponsePayload, ManagementResult, ManagementSettingsBatch,
 };
 use crate::output_target::{OutputTarget, StoredMirrorTarget};
+use crate::settings::SettingTarget;
 use crate::storage::{FixedName, StoragePersistPriority};
 
 impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_INTERFACES> {
@@ -68,6 +69,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             && !self.storage_health.allows_persistent_mutation()
         {
             ManagementResult::Unavailable
+        } else if let Err(result) = self.check_management_bond(command) {
+            result
         } else if let Some(event) = self.management_bridge_event(command, now_ms) {
             match event {
                 Ok(event) => {
@@ -92,7 +95,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 ManagementCommand::GetDiagnostics
                 | ManagementCommand::GetHistory { .. }
                 | ManagementCommand::GetSchema
-                | ManagementCommand::GetClientSession => ManagementResult::Ok,
+                | ManagementCommand::GetClientSession
+                | ManagementCommand::GetBondState => ManagementResult::Ok,
                 ManagementCommand::GetHostTiming(host_id) => {
                     if valid_management_host::<HOSTS>(host_id) {
                         ManagementResult::Ok
@@ -126,7 +130,9 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                         },
                     );
                 }
-                ManagementCommand::SetSetting { id, target, value } => {
+                ManagementCommand::SetSetting {
+                    id, target, value, ..
+                } => {
                     self.apply_management_setting::<COMMANDS, ACTIONS>(id, target, value, commands)?
                 }
                 ManagementCommand::StartPairing(_)
@@ -134,6 +140,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 | ManagementCommand::DisconnectHost(_)
                 | ManagementCommand::ConnectHost(_)
                 | ManagementCommand::SetHostName { .. }
+                | ManagementCommand::SetBondHostName(_)
                 | ManagementCommand::CancelPairing
                 | ManagementCommand::SelectOutputTarget(_) => {
                     unreachable!("handled by management_bridge_event")
@@ -172,19 +179,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     }
                     ManagementResult::Ok
                 }
-                ManagementCommand::SetWiredHostLink { ble_host } => {
-                    if ble_host.is_some_and(|host| {
-                        !valid_management_host::<HOSTS>(host)
-                            || self.bridge.state().hosts.host(host).is_none()
-                    }) {
-                        ManagementResult::HostNotFound
-                    } else {
-                        if self.bridge.state().wired_ble_host != ble_host {
-                            self.bridge.set_wired_host_link(ble_host);
-                            self.push_storage_snapshot(commands, StoragePersistPriority::Critical)?;
-                        }
-                        ManagementResult::Ok
-                    }
+                ManagementCommand::SetWiredHostLink { .. } => {
+                    unreachable!("handled by management_bridge_event")
                 }
             }
         };
@@ -208,11 +204,22 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     || matches!(target, OutputTarget::Ble(host) if !valid_management_host::<HOSTS>(host))
                 {
                     Err(ManagementResult::InvalidHost)
-                } else if matches!(target, OutputTarget::Ble(host_id) if hosts.host(host_id).is_some_and(|host| host.reconnect_paused))
+                } else if matches!(target, OutputTarget::Ble(host_id)
+                    if self.bridge.state().wired_ble_host != Some(host_id)
+                        && hosts.host(host_id).is_some_and(|host| host.reconnect_paused))
                 {
                     Err(ManagementResult::Unavailable)
                 } else {
                     Ok(BridgeEvent::SelectOutputTarget { target })
+                }
+            }
+            ManagementCommand::SetWiredHostLink { ble_host, .. } => {
+                if ble_host.is_some_and(|host| {
+                    !valid_management_host::<HOSTS>(host) || hosts.host(host).is_none()
+                }) {
+                    Err(ManagementResult::HostNotFound)
+                } else {
+                    Ok(BridgeEvent::SetWiredHostLink { host: ble_host })
                 }
             }
             ManagementCommand::StartPairing(host_id) => {
@@ -250,17 +257,85 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 }
             }
             ManagementCommand::SetHostName { host_id, name } => {
-                match self.management_host_result(host_id) {
-                    ManagementResult::Ok => core::str::from_utf8(name.as_bytes())
-                        .ok()
-                        .and_then(FixedName::from_ascii)
-                        .map(|name| BridgeEvent::SetHostName { host_id, name })
-                        .ok_or(ManagementResult::InvalidName),
-                    error => Err(error),
-                }
+                self.host_name_event(host_id, name, false)
             }
+            ManagementCommand::SetBondHostName(update) => self
+                .host_for_generation(update.generation())
+                .ok_or(ManagementResult::BondChanged)
+                .and_then(|host_id| self.host_name_event(host_id, update.name(), true)),
             _ => return None,
         })
+    }
+
+    fn host_name_event(
+        &self,
+        host_id: HostId,
+        name: crate::ManagementHostName,
+        automatic: bool,
+    ) -> Result<BridgeEvent, ManagementResult> {
+        let status = self.management_host_result(host_id);
+        if status != ManagementResult::Ok {
+            return Err(status);
+        }
+        if automatic
+            && self
+                .bridge
+                .state()
+                .hosts
+                .host(host_id)
+                .is_some_and(|host| !host.automatic_name && !host.name.as_bytes().is_empty())
+        {
+            return Err(ManagementResult::Unavailable);
+        }
+        let name = core::str::from_utf8(name.as_bytes())
+            .ok()
+            .and_then(FixedName::from_ascii)
+            .ok_or(ManagementResult::InvalidName)?;
+        Ok(BridgeEvent::SetHostName {
+            host_id,
+            name,
+            automatic,
+        })
+    }
+
+    fn host_for_generation(&self, generation: Option<BondGeneration>) -> Option<HostId> {
+        let generation = generation?;
+        self.bridge
+            .state()
+            .hosts
+            .hosts()
+            .iter()
+            .flatten()
+            .find(|host| host.bond_generation == Some(generation))
+            .map(|host| host.host_id)
+    }
+
+    pub(super) fn check_management_bond(
+        &self,
+        command: ManagementCommand,
+    ) -> Result<(), ManagementResult> {
+        let (host, generation) = match command {
+            ManagementCommand::SetWiredHostLink {
+                ble_host,
+                expected_generation: Some(generation),
+            } => (ble_host.ok_or(ManagementResult::InvalidHost)?, generation),
+            ManagementCommand::SetSetting {
+                target,
+                expected_generation: Some(generation),
+                ..
+            } => {
+                let SettingTarget::Destination(OutputTarget::Ble(host)) = target else {
+                    return Err(ManagementResult::InvalidSetting);
+                };
+                (host, generation)
+            }
+            _ => return Ok(()),
+        };
+        if self.bond_generation(host) == Some(generation) {
+            Ok(())
+        } else {
+            Err(ManagementResult::BondChanged)
+        }
     }
 
     fn management_host_result(&self, host_id: HostId) -> ManagementResult {
@@ -300,6 +375,7 @@ pub(super) const fn management_command_requires_storage(command: &ManagementComm
             | ManagementCommand::DisconnectHost(_)
             | ManagementCommand::ConnectHost(_)
             | ManagementCommand::SetHostName { .. }
+            | ManagementCommand::SetBondHostName(_)
             | ManagementCommand::SetSetting { .. }
             | ManagementCommand::SelectOutputTarget(_)
             | ManagementCommand::SetMirrorTarget(_)

@@ -173,6 +173,9 @@ impl PendingRequest {
             ManagementCommand::GetClientSession => {
                 matches!(payload, ManagementResponsePayload::ClientSession(_))
             }
+            ManagementCommand::GetBondState => {
+                matches!(payload, ManagementResponsePayload::BondState(_))
+            }
             ManagementCommand::GetSchema => matches!(payload, ManagementResponsePayload::Schema(_)),
             ManagementCommand::GetStatus => matches!(payload, ManagementResponsePayload::Status(_)),
             ManagementCommand::GetSettingsBatch {
@@ -529,6 +532,8 @@ mod tests {
             (
                 ManagementCommand::GetClientSession,
                 ManagementResponsePayload::ClientSession(hidshift::ManagementClientSession {
+                    device_id: [1, 2, 3, 4, 5, 6],
+                    bond_generation: None,
                     host_id: Some(HostId(2)),
                 }),
             ),

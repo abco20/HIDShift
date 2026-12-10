@@ -6,7 +6,7 @@ mod constants;
 pub(crate) mod crypto;
 mod pairing;
 mod types;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::future::{poll_fn, Future};
 use core::ops::DerefMut;
 
@@ -181,6 +181,8 @@ pub struct SecurityManager<const BOND_COUNT: usize> {
     state: RefCell<SecurityManagerData<BOND_COUNT>>,
     /// State of an ongoing pairing as a peripheral
     pairing_sm: RefCell<Option<Pairing>>,
+    /// Connection that owns `pairing_sm`; other links must not reset it.
+    pairing_handle: Cell<Option<ConnHandle>>,
     /// Received events
     events: Channel<NoopRawMutex, SecurityEventData, 2>,
     /// Io capabilities
@@ -196,6 +198,7 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
             state: RefCell::new(SecurityManagerData::new()),
             events: Channel::new(),
             pairing_sm: RefCell::new(None),
+            pairing_handle: Cell::new(None),
             io_capabilities: RefCell::new(IoCapabilities::NoInputNoOutput),
         }
     }
@@ -271,19 +274,16 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
     /// Remove a bonded device
     pub(crate) fn remove_bond_information(&self, identity: Identity) -> Result<(), Error> {
         trace!("[security manager] Remove bond for {:?}", identity);
-        let index = self
-            .state
-            .borrow_mut()
+        // Runner bond reads and writes are synchronous. Keep the entire removal
+        // in one borrow and return a retryable error even if a caller overlaps it.
+        let mut state = self.state.try_borrow_mut().map_err(|_| Error::Busy)?;
+        let index = state
             .bond
             .iter()
-            .position(|bond| bond.identity.match_identity(&identity));
-        match index {
-            Some(index) => {
-                self.state.borrow_mut().bond.remove(index);
-                Ok(())
-            }
-            None => Err(Error::NotFound),
-        }
+            .position(|bond| bond.identity.match_identity(&identity))
+            .ok_or(Error::NotFound)?;
+        state.bond.remove(index);
+        Ok(())
     }
 
     /// Get bonded devices
@@ -330,12 +330,15 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
 
         let address = {
             let mut state_machine = self.pairing_sm.borrow_mut();
-            if state_machine.is_none() {
+            // Pairing state belongs to one link; a stale session from another
+            // link must not reject this peer's first SMP command.
+            if state_machine.is_none() || self.pairing_handle.get() != Some(handle) {
                 *state_machine = Some(Pairing::new_peripheral(
                     self.state.borrow().local_address.unwrap(),
                     peer_address,
                     *self.io_capabilities.borrow(),
                 ));
+                self.pairing_handle.set(Some(handle));
             }
 
             let state_machine = state_machine.as_ref().unwrap();
@@ -347,7 +350,7 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
 
         if address != peer_address {
             // TODO Is this correct?
-            self.pairing_sm.replace(None);
+            self.clear_pairing();
             return Err(Error::InvalidValue);
         }
 
@@ -404,12 +407,15 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
 
         let address = {
             let mut state_machine = self.pairing_sm.borrow_mut();
-            if state_machine.is_none() {
+            // Pairing state belongs to one link; a stale session from another
+            // link must not reject this peer's first SMP command.
+            if state_machine.is_none() || self.pairing_handle.get() != Some(handle) {
                 *state_machine = Some(Pairing::new_central(
                     self.state.borrow().local_address.unwrap(),
                     peer_address,
                     *self.io_capabilities.borrow(),
                 ));
+                self.pairing_handle.set(Some(handle));
             }
 
             let state_machine = state_machine.as_ref().unwrap();
@@ -421,7 +427,7 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
 
         if address != peer_address {
             // TODO Is this correct?
-            self.pairing_sm.replace(None);
+            self.clear_pairing();
             return Err(Error::InvalidValue);
         }
 
@@ -528,6 +534,7 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
                 storage,
                 peer_identity,
             };
+            self.pairing_handle.set(Some(handle));
             if role == LeConnRole::Peripheral {
                 *pairing_sm = Some(Pairing::initiate_peripheral(
                     local_address,
@@ -550,6 +557,11 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
         }
     }
 
+    fn clear_pairing(&self) {
+        self.pairing_sm.replace(None);
+        self.pairing_handle.set(None);
+    }
+
     /// Cancel pairing after timeout
     pub(crate) fn cancel_timeout(&self) {
         if let Some(pairing) = self.pairing_sm.borrow().as_ref() {
@@ -559,7 +571,10 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
 
     /// Channel disconnected
     pub(crate) fn disconnect(&self, handle: ConnHandle, identity: Option<Identity>) -> Result<(), Error> {
-        self.pairing_sm.replace(None);
+        // A rejected or unrelated link must not abort another peer's pairing.
+        if self.pairing_handle.get().is_none_or(|owner| owner == handle) {
+            self.clear_pairing();
+        }
         if let Some(identity) = identity {
             self.state
                 .borrow_mut()
@@ -836,5 +851,79 @@ impl<'sm, 'cm, 'cm2, 'cs, const B: usize, P: PacketPool> PairingOps<P> for Pairi
             let _ = self.security_manager.events.try_send(SecurityEventData::TimerChange);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bt_hci::param::BdAddr;
+
+    use super::*;
+    use crate::Address;
+
+    fn start_pairing(manager: &SecurityManager<2>, handle: ConnHandle) {
+        let address = |byte| Address {
+            kind: AddrKind::PUBLIC,
+            addr: BdAddr::new([byte; 6]),
+        };
+        manager.pairing_sm.replace(Some(Pairing::new_peripheral(
+            address(1),
+            address(2),
+            IoCapabilities::NoInputNoOutput,
+        )));
+        manager.pairing_handle.set(Some(handle));
+    }
+
+    #[test]
+    fn live_bond_removal_handles_contention_and_allows_repairing() {
+        let manager = SecurityManager::<2>::new();
+        let retained = Identity {
+            bd_addr: BdAddr::new([1; 6]),
+            irk: None,
+        };
+        let forgotten = Identity {
+            bd_addr: BdAddr::new([2; 6]),
+            irk: Some(IdentityResolvingKey::new(1)),
+        };
+        let add_bond = |identity, ltk| {
+            manager
+                .add_bond_information(BondInformation::new(
+                    identity,
+                    AddrKind::PUBLIC,
+                    LongTermKey::from_le_bytes([ltk; 16]),
+                    SecurityLevel::Encrypted,
+                    true,
+                ))
+                .unwrap();
+        };
+        add_bond(retained, 1);
+        add_bond(forgotten, 2);
+        start_pairing(&manager, ConnHandle::new(3));
+
+        let runner_borrow = manager.state.borrow();
+        assert!(matches!(manager.remove_bond_information(forgotten), Err(Error::Busy)));
+        drop(runner_borrow);
+        manager.remove_bond_information(forgotten).unwrap();
+
+        assert!(manager.get_peer_long_term_key(&forgotten).is_none());
+        assert_eq!(manager.get_peer_long_term_key(&retained).unwrap().to_le_bytes(), [1; 16]);
+        assert!(matches!(manager.remove_bond_information(forgotten), Err(Error::NotFound)));
+        assert_eq!(manager.pairing_handle.get(), Some(ConnHandle::new(3)));
+
+        add_bond(forgotten, 3);
+        assert_eq!(manager.get_peer_long_term_key(&forgotten).unwrap().to_le_bytes(), [3; 16]);
+    }
+
+    #[test]
+    fn unrelated_disconnect_keeps_the_active_pairing() {
+        let manager = SecurityManager::<2>::new();
+        start_pairing(&manager, ConnHandle::new(2));
+
+        manager.disconnect(ConnHandle::new(1), None).unwrap();
+        assert!(manager.pairing_sm.borrow().is_some());
+
+        manager.disconnect(ConnHandle::new(2), None).unwrap();
+        assert!(manager.pairing_sm.borrow().is_none());
+        assert_eq!(manager.pairing_handle.get(), None);
     }
 }

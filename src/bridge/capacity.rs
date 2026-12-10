@@ -1,6 +1,6 @@
-use super::target::TargetTransition;
+use super::target::TargetUpdate;
 use super::{Bridge, BridgeError, BridgeEvent};
-use crate::output_target::{OutputTarget, OutputTargetAvailability};
+use crate::output_target::OutputTarget;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ControlDemand {
@@ -33,6 +33,14 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
         event: &BridgeEvent,
         capacity: usize,
     ) -> Result<ControlDemand, BridgeError> {
+        Ok(self.prepare_control_event(event, capacity)?.0)
+    }
+
+    pub(crate) fn prepare_control_event(
+        &self,
+        event: &BridgeEvent,
+        capacity: usize,
+    ) -> Result<(ControlDemand, Option<TargetUpdate>), BridgeError> {
         let mut demand = ControlDemand::default();
         let led_sinks = self
             .state
@@ -41,7 +49,6 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
             .flatten()
             .filter(|sink| sink.led_output.is_some())
             .count();
-        let selected = self.state.output_target.selected;
         let active_host = self.state.hosts.active_target();
         let pairable = self.state.pairable_host();
         match *event {
@@ -50,18 +57,7 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
                 self.state.hosts.validate_upsert(host_id)?;
                 demand.status = 1;
             }
-            BridgeEvent::HostDisconnected { host_id } => {
-                demand = if self.state.output_target.active == Some(OutputTarget::Ble(host_id))
-                    && let Some(target) = self.next_ready_output_target()
-                {
-                    self.transition_demand(target, TargetTransition::LinkLost, led_sinks)?
-                } else {
-                    ControlDemand {
-                        status: 1,
-                        ..ControlDemand::default()
-                    }
-                };
-            }
+            BridgeEvent::HostDisconnected { .. } => demand.status = 1,
             BridgeEvent::HostSecurityChanged {
                 host_id,
                 bonded,
@@ -104,7 +100,7 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
                 if existing.is_none() && self.state.usb_hid_interfaces.iter().all(Option::is_some) {
                     return Err(BridgeError::UsbHidInterfaceCapacity);
                 }
-                if selected == OutputTarget::Wired || active_host.is_some() {
+                if self.uses_wired_leds() || active_host.is_some() {
                     demand.usb = led_sinks + usize::from(led_output.is_some())
                         - usize::from(existing.is_some_and(|sink| sink.led_output.is_some()));
                 }
@@ -116,18 +112,22 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
                 }
             }
             BridgeEvent::WiredKeyboardLedChanged { .. } => {
-                if selected == OutputTarget::Wired {
+                if self.uses_wired_leds() {
                     demand.usb = led_sinks;
                 }
             }
-            BridgeEvent::SetHostName { host_id, name } => {
+            BridgeEvent::SetHostName {
+                host_id,
+                name,
+                automatic,
+            } => {
                 self.state.hosts.validate_upsert(host_id)?;
-                let previous = self
-                    .state
-                    .hosts
-                    .host(host_id)
-                    .map_or(crate::storage::FixedName::empty(), |host| host.name);
-                demand.storage = usize::from(name != previous);
+                let previous = self.state.hosts.host(host_id);
+                demand.storage = usize::from(
+                    previous
+                        .is_some_and(|host| host.name != name || host.automatic_name != automatic)
+                        || (previous.is_none() && (automatic || !name.as_bytes().is_empty())),
+                );
                 demand.status = 1;
             }
             BridgeEvent::EnterPairingMode { session } => {
@@ -147,56 +147,48 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
                 }
             }
             BridgeEvent::ClearHost { host_id } => {
-                demand.ble = usize::from(pairable == Some(host_id));
-                if active_host == Some(host_id) {
-                    demand.ble += self.report_readiness(OutputTarget::Ble(host_id)).len();
-                    demand.usb = led_sinks;
-                }
-                if self.state.hosts.host(host_id).is_some() {
-                    demand.ble += 1;
-                    demand.storage = 1;
-                    demand.status = 1;
-                }
+                let known = self.state.hosts.host(host_id).is_some();
+                demand.ble = usize::from(known) + usize::from(pairable == Some(host_id));
+                demand.storage = usize::from(known);
+                demand.status = usize::from(known || pairable == Some(host_id));
             }
             BridgeEvent::SetHostReconnectPaused { host_id, paused } => {
                 if let Some(host) = self.state.hosts.host(host_id) {
-                    demand.status = 1;
                     let changed = host.reconnect_paused != paused;
-                    if paused
-                        && changed
-                        && let Some(target) = self.manual_disconnect_fallback(host_id)
-                    {
-                        demand = self.transition_demand(
-                            target,
-                            TargetTransition::ManualDisconnect,
-                            led_sinks,
-                        )?;
-                    }
-                    demand.ble += usize::from(!paused || changed);
-                    demand.storage += usize::from(changed);
+                    demand.status = 1;
+                    demand.ble = usize::from(!paused || changed);
+                    demand.storage = usize::from(changed);
                 }
             }
-            BridgeEvent::SelectOutputTarget { target } => {
-                demand = self.transition_demand(target, TargetTransition::Selection, led_sinks)?;
-            }
-            BridgeEvent::WiredAvailabilityChanged { availability } => {
-                if selected == OutputTarget::Wired
-                    && availability == OutputTargetAvailability::Ready
-                {
-                    demand.device = 3;
-                    demand.usb = led_sinks;
+            BridgeEvent::SetWiredHostLink { host } => {
+                if let Some(host) = host {
+                    host.validated()
+                        .map_err(|_| BridgeError::InvalidOutputTarget)?;
                 }
-                demand.status = 1;
+                demand.storage = usize::from(self.state.wired_ble_host != host);
+                demand.status = demand.storage;
             }
+            BridgeEvent::SelectOutputTarget { .. }
+            | BridgeEvent::WiredAvailabilityChanged { .. }
+            | BridgeEvent::WiredUnconfiguredTimedOut
+            | BridgeEvent::WiredPresentationChanging => demand.status = 1,
             BridgeEvent::UsbDeviceRemoved { .. } | BridgeEvent::ResetInputDevice { .. } => {
                 demand = self.input_removal_demand();
                 demand.status = usize::from(matches!(event, BridgeEvent::UsbDeviceRemoved { .. }));
             }
         }
+        let update = self.plan_target_update(event)?;
+        if let Some(update) = &update {
+            let routing = update.demand(led_sinks);
+            demand.append(ControlDemand {
+                storage: routing.storage.saturating_sub(demand.storage),
+                ..routing
+            });
+        }
         if demand.total() > capacity {
             return Err(BridgeError::ActionCapacity);
         }
-        Ok(demand)
+        Ok((demand, update))
     }
 
     pub(crate) fn input_removal_demand(&self) -> ControlDemand {
@@ -207,50 +199,5 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
             None => {}
         }
         demand
-    }
-
-    fn transition_demand(
-        &self,
-        target: OutputTarget,
-        transition: TargetTransition,
-        led_sinks: usize,
-    ) -> Result<ControlDemand, BridgeError> {
-        target
-            .validate()
-            .map_err(|_| BridgeError::InvalidOutputTarget)?;
-        let mut demand = ControlDemand {
-            status: 1,
-            ..ControlDemand::default()
-        };
-        if self.state.output_target.selected == target {
-            return Ok(demand);
-        }
-        if let OutputTarget::Ble(host) = target {
-            self.state.hosts.validate_upsert(host)?;
-        }
-        if transition.release_previous()
-            && let Some(active) = self.state.output_target.active
-        {
-            match active {
-                OutputTarget::Wired => demand.device = 3,
-                OutputTarget::Ble(_) => demand.ble = self.report_readiness(active).len(),
-            }
-        }
-        demand.storage = usize::from(transition.persist_selection());
-        demand.device += 1;
-        match target {
-            OutputTarget::Ble(_) => {
-                demand.ble += 1;
-                demand.usb = led_sinks;
-            }
-            OutputTarget::Wired
-                if self.state.wired_availability == OutputTargetAvailability::Ready =>
-            {
-                demand.device += 3;
-                demand.usb = led_sinks;
-            }
-            OutputTarget::Wired => {}
-        }
-        Ok(demand)
     }
 }

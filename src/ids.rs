@@ -1,6 +1,31 @@
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct HostId(pub u8);
 
+/// A nonzero, persisted pairing sequence number. The wire format uses three bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct BondGeneration(core::num::NonZeroU32);
+
+impl BondGeneration {
+    pub const fn new(value: u32) -> Option<Self> {
+        match core::num::NonZeroU32::new(value) {
+            Some(value) if value.get() <= 0x00ff_ffff => Some(Self(value)),
+            _ => None,
+        }
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    pub(crate) fn encode(value: Option<Self>, bytes: &mut [u8]) {
+        bytes.copy_from_slice(&value.map_or(0, Self::get).to_le_bytes()[..3]);
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        Self::new(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]))
+    }
+}
+
 pub const HOST_SLOT_MIN: u8 = 1;
 pub const HOST_SLOT_MAX: u8 = 4;
 pub const HOST_SLOT_COUNT: usize = (HOST_SLOT_MAX - HOST_SLOT_MIN + 1) as usize;

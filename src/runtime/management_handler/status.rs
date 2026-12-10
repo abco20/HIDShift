@@ -1,13 +1,13 @@
 //! Management wire payloads derived from runtime state.
 
 use crate::bridge::HostRuntimeState;
-use crate::ids::HostId;
+use crate::ids::{BondGeneration, HostId};
 use crate::management::{
-    ManagementCommand, ManagementDestination, ManagementHostInfo, ManagementHostName,
-    ManagementHostStatus, ManagementHostTiming, ManagementMirrorCandidate, ManagementOutputTarget,
-    ManagementOutputTargetStatus, ManagementResponsePayload, ManagementResult, ManagementSchema,
-    ManagementSetting, ManagementStatus, ManagementUsbDevice, ManagementUsbPresentationKind,
-    ManagementUsbStatus,
+    ManagementBondState, ManagementCommand, ManagementDestination, ManagementHostInfo,
+    ManagementHostName, ManagementHostStatus, ManagementHostTiming, ManagementMirrorCandidate,
+    ManagementOutputTarget, ManagementOutputTargetStatus, ManagementResponsePayload,
+    ManagementResult, ManagementSchema, ManagementSetting, ManagementStatus, ManagementUsbDevice,
+    ManagementUsbPresentationKind, ManagementUsbStatus,
 };
 use crate::output_target::MirrorCandidateId;
 use crate::runtime::{BridgeRuntime, RUNTIME_HISTORY_CAPACITY};
@@ -39,6 +39,13 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     .map(ManagementResponsePayload::HostInfo)
                     .unwrap_or(ManagementResponsePayload::None)
             }
+            ManagementCommand::SetBondHostName(update) if result == ManagementResult::Ok => self
+                .host_for_generation(update.generation())
+                .and_then(|host_id| self.management_host_info(host_id))
+                .map_or(
+                    ManagementResponsePayload::None,
+                    ManagementResponsePayload::HostInfo,
+                ),
             ManagementCommand::GetDiagnostics => {
                 ManagementResponsePayload::Diagnostics(self.diagnostics_state.diagnostics)
             }
@@ -74,18 +81,30 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 firmware_minor: crate::FIRMWARE_VERSION_MINOR,
                 firmware_patch: crate::FIRMWARE_VERSION_PATCH,
                 capabilities: crate::management::MANAGEMENT_CAPABILITY_COMPANION_EVENTS
-                    | crate::management::MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS,
+                    | crate::management::MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS
+                    | crate::management::MANAGEMENT_CAPABILITY_GUARDED_COMPUTER_SYNC,
             }),
-            ManagementCommand::GetClientSession => ManagementResponsePayload::ClientSession(
-                crate::management::ManagementClientSession {
-                    host_id: match destination {
-                        ManagementDestination::Ble(host_id) => Some(host_id),
-                        ManagementDestination::WiredHid | ManagementDestination::DebugSerial => {
-                            None
-                        }
+            ManagementCommand::GetClientSession => {
+                let host_id = match destination {
+                    ManagementDestination::Ble(host_id) => Some(host_id),
+                    ManagementDestination::WiredHid | ManagementDestination::DebugSerial => None,
+                };
+                ManagementResponsePayload::ClientSession(
+                    crate::management::ManagementClientSession {
+                        host_id,
+                        device_id: self.device_id,
+                        bond_generation: host_id.and_then(|host| self.bond_generation(host)),
                     },
-                },
-            ),
+                )
+            }
+            ManagementCommand::GetBondState => {
+                ManagementResponsePayload::BondState(ManagementBondState {
+                    generations: core::array::from_fn(|index| {
+                        self.bond_generation(HostId(index as u8 + 1))
+                    }),
+                    wired_host: self.bridge.state().wired_ble_host,
+                })
+            }
             ManagementCommand::GetSetting { id, target }
             | ManagementCommand::SetSetting { id, target, .. }
                 if result == ManagementResult::Ok =>
@@ -112,6 +131,10 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             }
             _ => ManagementResponsePayload::Status(self.management_status()),
         }
+    }
+
+    pub(super) fn bond_generation(&self, host: HostId) -> Option<BondGeneration> {
+        self.bridge.state().hosts.host(host)?.bond_generation
     }
 
     pub fn management_status(&self) -> ManagementStatus {
@@ -174,7 +197,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         let (selected_name, name_source) = if host.name.as_bytes().is_empty() {
             (host.discovered_name, 1)
         } else {
-            (host.name, 2)
+            (host.name, if host.automatic_name { 1 } else { 2 })
         };
         let name = core::str::from_utf8(selected_name.as_bytes())
             .ok()

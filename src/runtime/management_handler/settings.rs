@@ -3,7 +3,9 @@
 use crate::key_mapping::{HostKeyboardLayout, HostPlatform, ModifierPreset};
 use crate::management::ManagementResult;
 use crate::output_target::OutputTarget;
-use crate::runtime::{BridgeRuntime, RuntimeCommand, RuntimeEffect, RuntimeError, push_command};
+use crate::runtime::{
+    BleTaskCommand, BridgeRuntime, RuntimeCommand, RuntimeEffect, RuntimeError, push_command,
+};
 use crate::settings::{
     SettingId, SettingTarget, destination_setting_value, validate_setting_value,
 };
@@ -33,12 +35,18 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 _ => {}
             }
             self.push_storage_snapshot(commands, StoragePersistPriority::Critical)?;
-            if id == SettingId::LogLevel {
-                push_command(
-                    commands,
-                    RuntimeCommand::ApplyEffect(RuntimeEffect::SetLogLevel(value as u8)),
-                )?;
-            }
+            let runtime_command = match id {
+                SettingId::LogLevel => {
+                    RuntimeCommand::ApplyEffect(RuntimeEffect::SetLogLevel(value as u8))
+                }
+                SettingId::AutoReconnect => {
+                    RuntimeCommand::BleCommand(BleTaskCommand::SetAutoReconnect {
+                        enabled: value != 0,
+                    })
+                }
+                _ => return Ok(ManagementResult::Ok),
+            };
+            push_command(commands, runtime_command)?;
         }
         Ok(ManagementResult::Ok)
     }

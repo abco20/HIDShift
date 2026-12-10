@@ -108,105 +108,6 @@ impl Default for BleNotifyHealth {
     }
 }
 
-/// An address-only controller accept list can cover every bond only when
-/// there is at least one bond and none of the peers can reconnect with an RPA.
-pub fn bonded_peers_fit_accept_list(bonds: impl IntoIterator<Item = StoredBond>) -> bool {
-    let mut bonds = bonds.into_iter().peekable();
-    bonds.peek().is_some() && bonds.all(|bond| bond.peer_irk.is_none())
-}
-
-pub const fn restrict_advertising_to_bonded_peers(
-    accept_list_ready: bool,
-    bonded_peer_count: usize,
-    pairing_open: bool,
-) -> bool {
-    accept_list_ready && bonded_peer_count != 0 && !pairing_open
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReconnectMode {
-    Automatic,
-    Paused,
-    Resumed,
-}
-
-/// Session policy for retained bonds, independent of the selected input route.
-pub struct BleReconnectPolicy<const HOSTS: usize> {
-    modes: [ReconnectMode; HOSTS],
-    auto_reconnect: bool,
-}
-
-impl<const HOSTS: usize> BleReconnectPolicy<HOSTS> {
-    pub fn from_storage(storage: Option<&StorageState>) -> Self {
-        let mut policy = Self {
-            modes: [ReconnectMode::Automatic; HOSTS],
-            auto_reconnect: storage.is_none_or(|state| state.global_settings.auto_reconnect),
-        };
-        if let Some(storage) = storage {
-            for host in storage.hosts().iter().filter(|host| host.reconnect_paused) {
-                policy.set_paused(host.host_id, true);
-            }
-        }
-        policy
-    }
-
-    pub fn set_paused(&mut self, host_id: HostId, paused: bool) {
-        if let Some(index) = host_index::<HOSTS>(host_id) {
-            self.modes[index] = if paused {
-                ReconnectMode::Paused
-            } else {
-                ReconnectMode::Resumed
-            };
-        }
-    }
-
-    pub fn reset_host(&mut self, host_id: HostId) {
-        if let Some(index) = host_index::<HOSTS>(host_id) {
-            self.modes[index] = ReconnectMode::Automatic;
-        }
-    }
-
-    fn allows_reconnect(&self, host_id: HostId, pairing: bool) -> bool {
-        match host_index::<HOSTS>(host_id).map(|index| self.modes[index]) {
-            Some(ReconnectMode::Automatic) => self.auto_reconnect || pairing,
-            Some(ReconnectMode::Resumed) => true,
-            Some(ReconnectMode::Paused) | None => false,
-        }
-    }
-
-    /// Resolve the peer against all bonds, including paused ones, before
-    /// considering an open pairing slot for an unknown peer.
-    pub fn admit_bonded_peer<'a>(
-        &self,
-        profiles: &'a [StoredHostProfile],
-        peer: BlePeerIdentity,
-        pairing_host: Option<HostId>,
-    ) -> Result<Option<&'a StoredHostProfile>, HostId> {
-        let host = resolve_bonded_peer(profiles.iter(), peer);
-        if let Some(host) = host
-            && !self.allows_reconnect(host.host_id, pairing_host == Some(host.host_id))
-        {
-            return Err(host.host_id);
-        }
-        Ok(host)
-    }
-
-    pub fn should_advertise<const SLOTS: usize>(
-        &self,
-        profiles: &[StoredHostProfile],
-        slots: &BleConnectionSlots<SLOTS>,
-        pairing_open: bool,
-    ) -> bool {
-        slots.should_advertise()
-            && (pairing_open
-                || profiles.iter().any(|host| {
-                    host.bond.is_some()
-                        && self.allows_reconnect(host.host_id, false)
-                        && slots.dispatch_slot_for_host(host.host_id).is_none()
-                }))
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BleConnectionTiming {
     pub interval_min_us: u32,
@@ -285,7 +186,7 @@ pub const fn connection_timing_update_required(
         || timeout_us <= minimum_timeout_us
 }
 
-fn host_index<const HOSTS: usize>(host_id: HostId) -> Option<usize> {
+pub(super) fn host_index<const HOSTS: usize>(host_id: HostId) -> Option<usize> {
     let index = host_id.validated().ok()?.get().checked_sub(1)? as usize;
     (index < HOSTS).then_some(index)
 }
@@ -307,12 +208,16 @@ pub struct BlePeerIdentity {
 }
 
 impl BlePeerIdentity {
-    pub fn matches_bond(self, bond: StoredBond) -> bool {
-        self.matches_peer(Self {
+    pub fn from_bond(bond: StoredBond) -> Self {
+        Self {
             peer_address: bond.peer_address,
             peer_address_kind: bond.peer_address_kind,
-            peer_irk: bond.peer_irk,
-        })
+            peer_irk: bond.peer_irk.filter(|irk| *irk != [0; 16]),
+        }
+    }
+
+    pub fn matches_bond(self, bond: StoredBond) -> bool {
+        self.matches_peer(Self::from_bond(bond))
     }
 
     pub fn matches_peer(self, other: Self) -> bool {
@@ -351,53 +256,6 @@ impl BlePeerIdentity {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BleBondRevocations<const HOSTS: usize> {
-    bonds: [Option<StoredBond>; HOSTS],
-}
-
-impl<const HOSTS: usize> BleBondRevocations<HOSTS> {
-    pub const fn new() -> Self {
-        Self {
-            bonds: [None; HOSTS],
-        }
-    }
-
-    /// Blocks a removed bond until the live BLE stack is rebuilt from the
-    /// updated storage snapshot. Mutating trouble-host's bond table while its
-    /// runner is active can overlap an internal `RefCell` borrow and panic.
-    pub fn revoke(&mut self, host_id: HostId, bond: Option<StoredBond>) {
-        if let Some(index) = host_index::<HOSTS>(host_id) {
-            self.bonds[index] = bond;
-        }
-    }
-
-    pub fn blocks(&self, peer: BlePeerIdentity) -> bool {
-        self.bonds
-            .iter()
-            .flatten()
-            .any(|bond| peer.matches_bond(*bond))
-    }
-
-    pub fn contains_host(&self, host_id: HostId) -> bool {
-        host_index::<HOSTS>(host_id)
-            .and_then(|index| self.bonds.get(index))
-            .is_some_and(Option::is_some)
-    }
-
-    pub fn clear_host(&mut self, host_id: HostId) {
-        if let Some(index) = host_index::<HOSTS>(host_id) {
-            self.bonds[index] = None;
-        }
-    }
-}
-
-impl<const HOSTS: usize> Default for BleBondRevocations<HOSTS> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 pub const BLE_PAIRING_BACKOFF_STEPS_MS: [u64; 4] = [2_000, 5_000, 15_000, 30_000];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -424,6 +282,15 @@ impl<const CAPACITY: usize> BlePairingBackoff<CAPACITY> {
             (entry.peer.matches_peer(peer) && entry.blocked_until_ms > now_ms)
                 .then(|| entry.blocked_until_ms - now_ms)
         })
+    }
+
+    /// Returns whether this rejection starts a new backoff interval.
+    pub fn record_rejection(&mut self, peer: BlePeerIdentity, now_ms: u64) -> bool {
+        if self.blocked_remaining_ms(peer, now_ms).is_some() {
+            return false;
+        }
+        self.record_failure(peer, now_ms);
+        true
     }
 
     pub fn record_failure(&mut self, peer: BlePeerIdentity, now_ms: u64) -> u64 {
@@ -614,7 +481,14 @@ impl<const SLOTS: usize> BleConnectionSlots<SLOTS> {
         self.entries.get(slot).copied().flatten()
     }
 
-    pub fn should_advertise(&self) -> bool {
+    pub(super) fn contains_peer(&self, peer: BlePeerIdentity) -> bool {
+        self.entries
+            .iter()
+            .flatten()
+            .any(|entry| entry.peer_identity.matches_peer(peer))
+    }
+
+    pub fn has_free_slot(&self) -> bool {
         self.entries.iter().any(Option::is_none)
     }
 
@@ -686,26 +560,11 @@ pub fn resolve_bonded_peer<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-
-    #[test]
-    fn address_only_filter_requires_a_bond_and_must_cover_every_peer() {
-        let public = stored_host(1, address_peer(1)).bond.unwrap();
-        let private = stored_host(2, peer(2)).bond.unwrap();
-        assert!(!bonded_peers_fit_accept_list([]));
-        assert!(bonded_peers_fit_accept_list([public]));
-        assert!(!bonded_peers_fit_accept_list([private]));
-        let mixed_list_eligible = bonded_peers_fit_accept_list([public, private]);
-        assert!(!restrict_advertising_to_bonded_peers(
-            mixed_list_eligible,
-            2,
-            false
-        ));
-        assert!(restrict_advertising_to_bonded_peers(true, 1, false));
-        assert!(!restrict_advertising_to_bonded_peers(true, 1, true));
-        assert!(!restrict_advertising_to_bonded_peers(true, 0, false));
-    }
+    use crate::ble::reconnect::{
+        BleAdvertisingMode, BleListCapacity, BlePeerAdmission, BleReconnectPolicy,
+    };
 
     #[test]
     fn low_latency_policy_skips_only_idle_connection_events() {
@@ -765,7 +624,7 @@ mod tests {
 
     use crate::storage::{FixedName, StoredHostProfile, StoredSecurityLevel};
 
-    fn peer(index: u8) -> BlePeerIdentity {
+    pub(in crate::ble) fn peer(index: u8) -> BlePeerIdentity {
         BlePeerIdentity {
             peer_address: [index, 2, 3, 4, 5, 6],
             peer_address_kind: StoredAddressKind::Public,
@@ -773,7 +632,7 @@ mod tests {
         }
     }
 
-    fn address_peer(index: u8) -> BlePeerIdentity {
+    pub(in crate::ble) fn address_peer(index: u8) -> BlePeerIdentity {
         BlePeerIdentity {
             peer_address: [index, 2, 3, 4, 5, 6],
             peer_address_kind: StoredAddressKind::Public,
@@ -781,8 +640,10 @@ mod tests {
         }
     }
 
-    fn stored_host(host_id: u8, identity: BlePeerIdentity) -> StoredHostProfile {
+    pub(in crate::ble) fn stored_host(host_id: u8, identity: BlePeerIdentity) -> StoredHostProfile {
         StoredHostProfile {
+            bond_generation: None,
+            automatic_name: false,
             host_id: HostId(host_id),
             bonded: true,
             reconnect_paused: false,
@@ -815,7 +676,7 @@ mod tests {
         assert_eq!(second.index(), 1);
         assert_eq!(second.host_id(), HostId(1));
         assert_eq!(slots.connected_count(), 2);
-        assert!(!slots.should_advertise());
+        assert!(!slots.has_free_slot());
         assert_eq!(
             slots.connect_first_free(HostId(2), peer(2)),
             Err(BleConnectionSlotError::NoFreeSlot)
@@ -839,7 +700,7 @@ mod tests {
             slots.set_disconnected(0).unwrap(),
             Some(BleConnectionSlot::new(0, HostId(3)))
         );
-        assert!(slots.should_advertise());
+        assert!(slots.has_free_slot());
 
         let reconnected = slots.connect_first_free(HostId(2), peer(2)).unwrap();
 
@@ -858,9 +719,21 @@ mod tests {
         storage.push_host(second).unwrap();
         let mut policy = BleReconnectPolicy::<4>::from_storage(Some(&storage));
         let mut slots = BleConnectionSlots::<2>::new();
-        let advertise = |policy: &BleReconnectPolicy<4>, slots: &BleConnectionSlots<2>, pairing| {
-            policy.should_advertise(storage.hosts(), slots, pairing)
-        };
+        let advertise =
+            |policy: &BleReconnectPolicy<4>, slots: &BleConnectionSlots<2>, pairing: bool| {
+                policy
+                    .evaluate(storage.hosts(), slots, pairing.then_some(HostId(2)))
+                    .advertising_plan(
+                        storage.hosts(),
+                        BleListCapacity {
+                            accept: 4,
+                            resolving: 4,
+                        },
+                        None,
+                    )
+                    .mode
+                    != BleAdvertisingMode::Off
+            };
         assert!(advertise(&policy, &slots, false));
         slots.connect_first_free(HostId(1), peer(1)).unwrap();
         assert!(!advertise(&policy, &slots, false));
@@ -888,15 +761,80 @@ mod tests {
         let host = HostId(1);
         let mut policy = BleReconnectPolicy::<4>::from_storage(Some(&storage));
         let mut slots = BleConnectionSlots::<2>::new();
-        assert!(!policy.should_advertise(storage.hosts(), &slots, false));
+        assert!(
+            !(policy
+                .evaluate(storage.hosts(), &slots, None)
+                .advertising_plan(
+                    storage.hosts(),
+                    BleListCapacity {
+                        accept: 4,
+                        resolving: 4
+                    },
+                    None
+                )
+                .mode
+                == BleAdvertisingMode::Filtered)
+        );
         policy.set_paused(host, false);
-        assert!(policy.should_advertise(storage.hosts(), &slots, false));
+        assert!(
+            (policy
+                .evaluate(storage.hosts(), &slots, None)
+                .advertising_plan(
+                    storage.hosts(),
+                    BleListCapacity {
+                        accept: 4,
+                        resolving: 4
+                    },
+                    None
+                )
+                .mode
+                == BleAdvertisingMode::Filtered)
+        );
         let slot = slots.connect_first_free(host, peer(1)).unwrap();
-        assert!(!policy.should_advertise(storage.hosts(), &slots, false));
+        assert!(
+            !(policy
+                .evaluate(storage.hosts(), &slots, None)
+                .advertising_plan(
+                    storage.hosts(),
+                    BleListCapacity {
+                        accept: 4,
+                        resolving: 4
+                    },
+                    None
+                )
+                .mode
+                == BleAdvertisingMode::Filtered)
+        );
         slots.set_disconnected(slot.index()).unwrap();
-        assert!(policy.should_advertise(storage.hosts(), &slots, false));
+        assert!(
+            (policy
+                .evaluate(storage.hosts(), &slots, None)
+                .advertising_plan(
+                    storage.hosts(),
+                    BleListCapacity {
+                        accept: 4,
+                        resolving: 4
+                    },
+                    None
+                )
+                .mode
+                == BleAdvertisingMode::Filtered)
+        );
         policy.reset_host(host);
-        assert!(!policy.should_advertise(storage.hosts(), &slots, false));
+        assert!(
+            !(policy
+                .evaluate(storage.hosts(), &slots, None)
+                .advertising_plan(
+                    storage.hosts(),
+                    BleListCapacity {
+                        accept: 4,
+                        resolving: 4
+                    },
+                    None
+                )
+                .mode
+                == BleAdvertisingMode::Filtered)
+        );
     }
 
     #[test]
@@ -934,7 +872,7 @@ mod tests {
             slots.dispatch_slot_for_host(HostId(4)),
             Some(BleConnectionSlot::new(3, HostId(4)))
         );
-        assert!(!slots.should_advertise());
+        assert!(!slots.has_free_slot());
     }
 
     #[test]
@@ -965,8 +903,7 @@ mod tests {
         let mut storage = StorageState::new(3);
         storage.push_host(stored_host(1, peer(1))).unwrap();
         storage.push_host(stored_host(3, identity)).unwrap();
-        let mut revocations = BleBondRevocations::<4>::new();
-        revocations.revoke(HostId(3), storage.hosts()[1].bond);
+        let slots = BleConnectionSlots::<4>::new();
         let mut reconnect = BleReconnectPolicy::<4>::from_storage(Some(&storage));
 
         for peer_address in [
@@ -983,23 +920,25 @@ mod tests {
                 resolve_host_id(Some(&storage), peer, Some(HostId(2))),
                 Some(HostId(3))
             );
-            assert!(revocations.blocks(peer));
 
             reconnect.set_paused(HostId(3), true);
             assert_eq!(
-                reconnect.admit_bonded_peer(storage.hosts(), peer, Some(HostId(2))),
-                Err(HostId(3))
+                reconnect
+                    .evaluate(storage.hosts(), &slots, Some(HostId(2)))
+                    .admit(storage.hosts(), peer),
+                BlePeerAdmission::RejectBonded(&storage.hosts()[1])
             );
             reconnect.set_paused(HostId(3), false);
             assert_eq!(
-                reconnect.admit_bonded_peer(storage.hosts(), peer, None),
-                Ok(Some(&storage.hosts()[1]))
+                reconnect
+                    .evaluate(storage.hosts(), &slots, None)
+                    .admit(storage.hosts(), peer),
+                BlePeerAdmission::Reconnect(&storage.hosts()[1])
             );
 
             let mut unknown = peer;
             unknown.peer_address[0] ^= 1;
             assert_eq!(resolve_host_id(Some(&storage), unknown, None), None);
-            assert!(!revocations.blocks(unknown));
 
             let public = BlePeerIdentity {
                 peer_address_kind: StoredAddressKind::Public,
@@ -1038,48 +977,6 @@ mod tests {
             resolve_host_id(Some(&storage), peer(9), Some(HostId(2))),
             Some(HostId(2))
         );
-    }
-
-    #[test]
-    fn revoked_bond_blocks_reconnect_until_the_stack_is_rebuilt() {
-        let identity = peer(2);
-        let bond = stored_host(2, identity).bond.unwrap();
-        let mut revocations = BleBondRevocations::<4>::new();
-
-        assert!(!revocations.blocks(identity));
-
-        revocations.revoke(HostId(2), Some(bond));
-
-        assert!(revocations.blocks(identity));
-        assert!(revocations.contains_host(HostId(2)));
-    }
-
-    #[test]
-    fn revoked_bond_matches_a_rotated_private_address_by_irk() {
-        let identity = peer(2);
-        let bond = stored_host(2, identity).bond.unwrap();
-        let mut revocations = BleBondRevocations::<4>::new();
-        revocations.revoke(HostId(2), Some(bond));
-        let rotated = BlePeerIdentity {
-            peer_address: [9, 8, 7, 6, 5, 4],
-            peer_address_kind: StoredAddressKind::Random,
-            peer_irk: identity.peer_irk,
-        };
-
-        assert!(revocations.blocks(rotated));
-    }
-
-    #[test]
-    fn successful_repair_clears_the_runtime_revocation() {
-        let identity = peer(2);
-        let bond = stored_host(2, identity).bond.unwrap();
-        let mut revocations = BleBondRevocations::<4>::new();
-        revocations.revoke(HostId(2), Some(bond));
-
-        revocations.clear_host(HostId(2));
-
-        assert!(!revocations.blocks(identity));
-        assert!(!revocations.contains_host(HostId(2)));
     }
 
     #[test]

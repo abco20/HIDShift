@@ -8,6 +8,7 @@ pub(crate) use hidshift::ManagementSetting as SettingEdit;
 
 fn setting_write(edit: SettingEdit) -> ManagementCommand {
     ManagementCommand::SetSetting {
+        expected_generation: None,
         id: edit.id,
         target: edit.target,
         value: edit.value,
@@ -465,6 +466,28 @@ mod tests {
             assert!(!state.has_edit(old_job, edit));
             assert!(state.has_setting_job((new_job, edit.target)));
             assert!(state.has_edit(new_job, edit));
+        });
+    }
+
+    #[test]
+    fn a_new_bond_generation_discards_the_previous_slots_pending_edit() {
+        Owner::new().with(|| {
+            let state = AppState::with_preferences(Locale::En, Theme::System);
+            let edit = edit();
+            let bonds = |generation| hidshift::ManagementBondState {
+                generations: [hidshift::BondGeneration::new(generation), None, None, None],
+                wired_host: None,
+            };
+            state.update_bond_state(bonds(1));
+            let job = state.next_setting_job();
+            state.store_setting(edit);
+            state.setting_edits.set(vec![(job, edit)]);
+            state.setting_jobs.set(vec![(job, edit.target)]);
+            state.update_bond_state(bonds(2));
+
+            assert!(!state.has_setting_job((job, edit.target)));
+            assert!(!state.has_edit(job, edit));
+            assert_eq!(state.setting_value(edit.id, edit.target), None);
         });
     }
 

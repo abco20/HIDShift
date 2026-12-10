@@ -34,16 +34,13 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         let event = |event: &BridgeEvent| {
             self.bridge
                 .validate_event(event, ACTIONS)
+                .map(|demand| self.bridge_demand_with_storage(event, demand))
                 .map_err(RuntimeError::from)
         };
         let mut demand = ControlDemand::default();
         match input {
-            RuntimeInput::BridgeEvent(BridgeEvent::WiredAvailabilityChanged {
-                availability: OutputTargetAvailability::Ready,
-            }) if self.mirror.presentation_transition_pending => {
-                demand = event(&BridgeEvent::WiredAvailabilityChanged {
-                    availability: OutputTargetAvailability::ConnectedNotReady,
-                })?;
+            RuntimeInput::BridgeEvent(BridgeEvent::WiredAvailabilityChanged { availability }) => {
+                demand = event(&self.mirror.wired_availability_event(*availability))?;
             }
             RuntimeInput::BleHostEvent {
                 host_id,
@@ -79,6 +76,9 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             RuntimeInput::Tick { now_ms } => {
                 if let Some(expiry) = self.pairing_expiry(*now_ms) {
                     demand = event(&expiry)?;
+                }
+                if let Some(expiry) = self.mirror.unconfigured_expiry(*now_ms) {
+                    demand.append(event(&expiry)?);
                 }
                 let mut power = self.usb_host_power;
                 demand.usb += usize::from(
@@ -236,15 +236,15 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         command: ManagementCommand,
         now_ms: u64,
     ) -> Result<ControlDemand, RuntimeError> {
-        use super::management_handler::{
-            management_command_requires_storage, valid_management_host,
-        };
+        use super::management_handler::management_command_requires_storage;
         if management_command_requires_storage(&command)
             && !self.storage_health.allows_persistent_mutation()
         {
             return Ok(ControlDemand::default());
         }
-        let hosts = &self.bridge.state().hosts;
+        if self.check_management_bond(command).is_err() {
+            return Ok(ControlDemand::default());
+        }
         let selected = self.bridge.state().output_target.selected;
         if let Some(event) = self.management_bridge_event(command, now_ms) {
             return match event {
@@ -254,11 +254,12 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         }
         let mut demand = ControlDemand::default();
         match command {
-            ManagementCommand::SetSetting { id, target, value }
-                if validate_setting_value(id, value)
-                    && self
-                        .setting_value(id, target)
-                        .is_some_and(|previous| previous != value) =>
+            ManagementCommand::SetSetting {
+                id, target, value, ..
+            } if validate_setting_value(id, value)
+                && self
+                    .setting_value(id, target)
+                    .is_some_and(|previous| previous != value) =>
             {
                 demand.storage = 1;
                 demand.effects = usize::from(id == SettingId::LogLevel);
@@ -300,14 +301,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 } else {
                     0
                 };
-            }
-            ManagementCommand::SetWiredHostLink { ble_host }
-                if self.bridge.state().wired_ble_host != ble_host
-                    && ble_host.is_none_or(|host| {
-                        valid_management_host::<HOSTS>(host) && hosts.host(host).is_some()
-                    }) =>
-            {
-                demand.storage = 1;
             }
             _ => {}
         }
@@ -365,12 +358,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             }
             RuntimeInput::BridgeEvent(event) => {
                 let event = match event {
-                    BridgeEvent::WiredAvailabilityChanged {
-                        availability: OutputTargetAvailability::Ready,
-                    } if self.mirror.presentation_transition_pending => {
-                        BridgeEvent::WiredAvailabilityChanged {
-                            availability: OutputTargetAvailability::ConnectedNotReady,
-                        }
+                    BridgeEvent::WiredAvailabilityChanged { availability } => {
+                        self.mirror.wired_availability_event(availability)
                     }
                     event => event,
                 };
@@ -399,6 +388,11 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 if let Some(event) = self.pairing_expiry(now_ms) {
                     self.apply_bridge_event::<COMMANDS, ACTIONS>(event, commands)?;
                 }
+                if let Some(event) = self.mirror.unconfigured_expiry(now_ms) {
+                    self.apply_bridge_event::<COMMANDS, ACTIONS>(event, commands)?;
+                    self.mirror.finish_unconfigured_grace();
+                }
+                self.mirror.start_unconfigured_grace(now_ms);
                 Ok(())
             }
             RuntimeInput::BleHostEvent { host_id, event } => {

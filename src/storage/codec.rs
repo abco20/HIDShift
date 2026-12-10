@@ -4,7 +4,7 @@ use super::schema::{
     STORED_HOSTS_MAX, STORED_INPUT_PROFILE_LEN, StorageError, StorageState, StoredAddressKind,
     StoredBond, StoredHostProfile, StoredSecurityLevel,
 };
-use crate::ids::{HostId, HostSlot};
+use crate::ids::{BondGeneration, HostId, HostSlot};
 use crate::input_profile::{INPUT_PROFILE_CAPACITY, InputIdentity, InputProfile, InputProfileId};
 use crate::key_mapping::{
     ChordRemap, ConsumerRemap, DestinationMappingSettings, HostKeyboardLayout, HostPlatform,
@@ -17,6 +17,9 @@ use crate::output_target::{
 use crate::settings::{GlobalSettings, InputSettings};
 
 const HOST_RECONNECT_PAUSED: u8 = 0x01;
+const HOST_AUTOMATIC_NAME: u8 = 0x02;
+const BOND_SEQUENCE_OFFSET: usize = 34;
+const HOST_BOND_GENERATION_OFFSET: usize = 83;
 
 pub fn encode_storage_image(state: &StorageState) -> Result<[u8; STORAGE_IMAGE_LEN], StorageError> {
     state.validate()?;
@@ -48,6 +51,8 @@ pub fn encode_storage_image(state: &StorageState) -> Result<[u8; STORAGE_IMAGE_L
     encode_destination_mapping(state.wired_mapping, &mut image[448..480]);
     encode_output_target(state.presentation.output_target, &mut image[32..33]);
     encode_wired_ble_host(state.presentation.wired_ble_host, &mut image[33..34]);
+    image[BOND_SEQUENCE_OFFSET..BOND_SEQUENCE_OFFSET + 3]
+        .copy_from_slice(&state.last_bond_generation.to_le_bytes()[..3]);
     encode_mirror_target(state.presentation.mirror_target, &mut image[40..64]);
     for (index, profile) in state.input_profiles.profiles().iter().enumerate() {
         let offset = 64 + index * STORED_INPUT_PROFILE_LEN;
@@ -76,7 +81,7 @@ pub fn decode_storage_image(image: &[u8]) -> Result<StorageState, StorageError> 
     }
 
     let version = read_u16(&image[4..6]);
-    if version != STORAGE_SCHEMA_VERSION {
+    if version != 1 && version != STORAGE_SCHEMA_VERSION {
         return Err(StorageError::UnsupportedVersion);
     }
 
@@ -92,7 +97,7 @@ pub fn decode_storage_image(image: &[u8]) -> Result<StorageState, StorageError> 
         return Err(StorageError::CrcMismatch);
     }
 
-    // All v1 writers program the entire fixed-size record, including its zero padding.
+    // All writers program the entire fixed-size record, including its zero padding.
     // Without this check a torn write of only the CRC-covered prefix can look committed.
     if image[total_len..STORAGE_IMAGE_LEN]
         .iter()
@@ -110,6 +115,10 @@ pub fn decode_storage_image(image: &[u8]) -> Result<StorageState, StorageError> 
     }
 
     let mut state = StorageState::new(read_u32(&image[8..12]));
+    if version >= 2 {
+        state.last_bond_generation =
+            BondGeneration::decode(&image[BOND_SEQUENCE_OFFSET..]).map_or(0, BondGeneration::get);
+    }
     state.last_active_host = match image[17] {
         0xff => None,
         id => Some(HostId(id)),
@@ -136,9 +145,16 @@ pub fn decode_storage_image(image: &[u8]) -> Result<StorageState, StorageError> 
 
     for index in 0..host_count {
         let offset = STORAGE_HEADER_LEN + STORAGE_BODY_PREFIX_LEN + index * STORED_HOST_RECORD_LEN;
-        state.push_host(decode_host_record(
+        let mut host = decode_host_record(
             &image[offset..offset + STORED_HOST_RECORD_LEN],
-        )?)?;
+            version >= 2,
+        )?;
+        if version == 1 && (host.bonded || host.bond.is_some()) {
+            // V1 had no generations. Assign one per retained slot before accepting guarded writes.
+            host.bond_generation = BondGeneration::new(u32::from(host.host_id.0));
+            state.last_bond_generation = state.last_bond_generation.max(u32::from(host.host_id.0));
+        }
+        state.push_host(host)?;
     }
 
     state.validate()?;
@@ -219,13 +235,14 @@ fn encode_host_record(host: StoredHostProfile, out: &mut [u8]) -> Result<(), Sto
     out[4] = bool_byte(host.consumer_cccd_enabled);
     out[5] = bool_byte(host.keyboard_output_cccd_enabled);
     out[6] = host.name.as_bytes().len() as u8;
-    out[7] = if host.reconnect_paused {
-        HOST_RECONNECT_PAUSED
-    } else {
-        0
-    };
+    out[7] = (u8::from(host.reconnect_paused) * HOST_RECONNECT_PAUSED)
+        | (u8::from(host.automatic_name) * HOST_AUTOMATIC_NAME);
     out[8..8 + MAX_HOST_NAME_LEN].copy_from_slice(host.name.storage_bytes());
     encode_bond(host.bond, &mut out[40..40 + STORED_BOND_LEN])?;
+    BondGeneration::encode(
+        host.bond_generation,
+        &mut out[HOST_BOND_GENERATION_OFFSET..HOST_BOND_GENERATION_OFFSET + 3],
+    );
     encode_destination_mapping(host.mapping, &mut out[88..120]);
     Ok(())
 }
@@ -432,8 +449,17 @@ fn decode_input_profile(bytes: &[u8]) -> Result<InputProfile, StorageError> {
     ))
 }
 
-fn decode_host_record(record: &[u8]) -> Result<StoredHostProfile, StorageError> {
-    if record[7] & !HOST_RECONNECT_PAUSED != 0 {
+fn decode_host_record(
+    record: &[u8],
+    has_bond_generations: bool,
+) -> Result<StoredHostProfile, StorageError> {
+    let allowed_flags = HOST_RECONNECT_PAUSED
+        | if has_bond_generations {
+            HOST_AUTOMATIC_NAME
+        } else {
+            0
+        };
+    if record[7] & !allowed_flags != 0 {
         return Err(StorageError::InvalidHostFlags);
     }
     let name_len = record[6] as usize;
@@ -452,6 +478,12 @@ fn decode_host_record(record: &[u8]) -> Result<StoredHostProfile, StorageError> 
         keyboard_output_cccd_enabled: record[5] != 0,
         name,
         bond: decode_bond(&record[40..40 + STORED_BOND_LEN])?,
+        bond_generation: if has_bond_generations {
+            BondGeneration::decode(&record[HOST_BOND_GENERATION_OFFSET..])
+        } else {
+            None
+        },
+        automatic_name: record[7] & HOST_AUTOMATIC_NAME != 0,
         mapping: decode_destination_mapping(&record[88..120])?,
     })
 }
@@ -575,12 +607,46 @@ mod tests {
     #[test]
     fn unsupported_version_is_rejected_even_with_a_matching_crc() {
         let mut image = encode_storage_image(&StorageState::new(u32::MAX)).unwrap();
-        write_u16(&mut image[4..6], 2);
+        write_u16(&mut image[4..6], STORAGE_SCHEMA_VERSION + 1);
         let crc = crc32_without_header_crc(&image[..STORAGE_HEADER_LEN + STORAGE_BODY_PREFIX_LEN]);
         write_u32(&mut image[12..16], crc);
         assert_eq!(
             decode_storage_image(&image),
             Err(StorageError::UnsupportedVersion)
+        );
+    }
+
+    #[test]
+    fn v1_bonds_names_and_wired_link_are_restored_with_generations() {
+        let host_id = HostId(2);
+        let mut state = StorageState::new(7);
+        state.presentation.wired_ble_host = Some(host_id.validated().unwrap());
+        let name = FixedName::from_ascii("Existing PC").unwrap();
+        state
+            .push_host(StoredHostProfile {
+                host_id,
+                bonded: true,
+                reconnect_paused: true,
+                name,
+                ..StoredHostProfile::empty()
+            })
+            .unwrap();
+        let mut image = encode_storage_image(&state).unwrap();
+        write_u16(&mut image[4..6], 1);
+        let len = STORAGE_HEADER_LEN + storage_body_len(1);
+        let crc = crc32_without_header_crc(&image[..len]);
+        write_u32(&mut image[12..16], crc);
+
+        let restored = decode_storage_image(&image).unwrap();
+        assert_eq!(restored.presentation, state.presentation);
+        assert_eq!(restored.last_bond_generation, 2);
+        assert_eq!(restored.hosts()[0].bond_generation, BondGeneration::new(2));
+        assert_eq!(restored.hosts()[0].name, name);
+        assert!(restored.hosts()[0].reconnect_paused);
+        assert!(!restored.hosts()[0].automatic_name);
+        assert_eq!(
+            decode_storage_image(&encode_storage_image(&restored).unwrap()),
+            Ok(restored)
         );
     }
 
@@ -602,20 +668,20 @@ mod tests {
     }
 
     #[test]
-    fn v1_host_record_rejects_unknown_flags() {
+    fn host_record_rejects_unknown_flags() {
         let mut record = [0; STORED_HOST_RECORD_LEN];
         record[0] = 1;
-        for flags in [0x02, 0x03, 0x80] {
+        for flags in [0x04, 0x05, 0x80] {
             record[7] = flags;
             assert_eq!(
-                decode_host_record(&record),
+                decode_host_record(&record, true),
                 Err(StorageError::InvalidHostFlags)
             );
         }
     }
 
     #[test]
-    fn v1_host_reconnect_pause_uses_bit_zero() {
+    fn host_reconnect_pause_uses_bit_zero() {
         let flags_offset = STORAGE_HEADER_LEN + STORAGE_BODY_PREFIX_LEN + 7;
         for (reconnect_paused, expected_flags) in [(false, 0), (true, 0x01)] {
             let mut state = StorageState::new(42);
@@ -628,7 +694,7 @@ mod tests {
                 })
                 .unwrap();
             let image = encode_storage_image(&state).unwrap();
-            assert_eq!(&image[4..6], &[1, 0]);
+            assert_eq!(&image[4..6], &STORAGE_SCHEMA_VERSION.to_le_bytes());
             assert_eq!(image[flags_offset], expected_flags);
             assert_eq!(decode_storage_image(&image), Ok(state));
         }
@@ -640,6 +706,8 @@ mod tests {
         state.last_active_host = Some(HostId(1));
         state
             .push_host(StoredHostProfile {
+                bond_generation: None,
+                automatic_name: false,
                 host_id: HostId(1),
                 bonded: true,
                 reconnect_paused: false,
@@ -752,6 +820,8 @@ mod tests {
         state.wired_mapping.platform = HostPlatform::Linux;
         state
             .push_host(StoredHostProfile {
+                bond_generation: None,
+                automatic_name: false,
                 host_id: HostId(1),
                 bonded: true,
                 reconnect_paused: false,

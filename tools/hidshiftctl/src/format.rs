@@ -205,12 +205,27 @@ pub(super) fn print_response(response: ManagementResponse) {
         }
         ManagementResponsePayload::ClientSession(session) => {
             println!(
-                "client session: {}",
+                "client session: {} (device {:02X?}, bond generation {:?})",
                 session
                     .host_id
                     .map(|host| host.0.to_string())
-                    .unwrap_or_else(|| "wired".into())
+                    .unwrap_or_else(|| "wired".into()),
+                session.device_id,
+                session.bond_generation.map(hidshift::BondGeneration::get),
             );
+        }
+        ManagementResponsePayload::BondState(state) => {
+            println!(
+                "Wired linked slot: {}",
+                state
+                    .wired_host
+                    .map_or_else(|| "none".into(), |host| host.0.to_string())
+            );
+            for (index, generation) in state.generations.iter().enumerate() {
+                if let Some(generation) = generation {
+                    println!("Slot {} bond generation: {}", index + 1, generation.get());
+                }
+            }
         }
         ManagementResponsePayload::None => {}
     }

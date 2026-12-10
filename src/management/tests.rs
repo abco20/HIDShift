@@ -1,5 +1,5 @@
 use super::*;
-use crate::ids::HostId;
+use crate::ids::{BondGeneration, HostId};
 use crate::input_profile::InputProfileId;
 use crate::output_target::{OutputTarget, OutputTargetAvailability};
 use crate::settings::{SettingId, SettingTarget};
@@ -78,11 +78,13 @@ fn every_request_round_trips_in_one_att_packet() {
             start_index: 10,
         },
         ManagementCommand::SetSetting {
+            expected_generation: None,
             id: SettingId::MouseSensitivityPercent,
             target: SettingTarget::Input(InputProfileId::new(2).unwrap()),
             value: 175,
         },
         ManagementCommand::SetSetting {
+            expected_generation: None,
             id: SettingId::DestinationKeyboardLayout,
             target: SettingTarget::Destination(OutputTarget::Ble(HostId(2))),
             value: 1,
@@ -199,6 +201,8 @@ fn companion_event_and_client_session_round_trip() {
         request_id: 3,
         result: ManagementResult::Ok,
         payload: ManagementResponsePayload::ClientSession(ManagementClientSession {
+            device_id: [1, 2, 3, 4, 5, 6],
+            bond_generation: BondGeneration::new(0x123456),
             host_id: Some(HostId(2)),
         }),
     };
@@ -242,9 +246,13 @@ fn output_target_commands_and_status_round_trip() {
         ManagementCommand::SetMirrorTarget(crate::output_target::MirrorCandidateId(0)),
         ManagementCommand::ClearMirrorTarget,
         ManagementCommand::SetWiredHostLink {
+            expected_generation: None,
             ble_host: Some(HostId(1)),
         },
-        ManagementCommand::SetWiredHostLink { ble_host: None },
+        ManagementCommand::SetWiredHostLink {
+            expected_generation: None,
+            ble_host: None,
+        },
     ] {
         let request = ManagementRequest {
             request_id: 19,
@@ -401,4 +409,67 @@ fn extended_payloads_round_trip_in_default_att_packet() {
         };
         assert_eq!(ManagementResponse::decode(&response.encode()), Ok(response));
     }
+}
+
+#[test]
+fn guarded_computer_commands_and_bond_state_fit_one_att_packet() {
+    let generation = BondGeneration::new(0x123456).unwrap();
+    let host_id = HostId(4);
+    for command in [
+        ManagementCommand::GetBondState,
+        ManagementCommand::SetWiredHostLink {
+            ble_host: Some(host_id),
+            expected_generation: Some(generation),
+        },
+        ManagementCommand::SetBondHostName(crate::ManagementBondHostName::new(
+            generation,
+            ManagementHostName::from_ascii("0123456789ab").unwrap(),
+        )),
+        ManagementCommand::SetSetting {
+            id: SettingId::DestinationPlatform,
+            target: SettingTarget::Destination(OutputTarget::Ble(host_id)),
+            value: 3,
+            expected_generation: Some(generation),
+        },
+    ] {
+        let request = ManagementRequest {
+            request_id: 7,
+            command,
+        };
+        assert_eq!(ManagementRequest::decode(&request.encode()), Ok(request));
+    }
+    let response = ManagementResponse {
+        request_id: 7,
+        result: ManagementResult::Ok,
+        payload: ManagementResponsePayload::BondState(ManagementBondState {
+            generations: [None, None, None, Some(generation)],
+            wired_host: Some(host_id),
+        }),
+    };
+    assert_eq!(ManagementResponse::decode(&response.encode()), Ok(response));
+}
+
+#[test]
+fn guarded_wire_forms_reject_zero_generation_and_bad_name_padding() {
+    let generation = BondGeneration::new(1).unwrap();
+    let command = ManagementCommand::SetBondHostName(ManagementBondHostName::new(
+        generation,
+        ManagementHostName::from_ascii("PC").unwrap(),
+    ));
+    let request = ManagementRequest {
+        request_id: 3,
+        command,
+    };
+    let mut bytes = request.encode();
+    bytes[4] = 0;
+    assert_eq!(
+        ManagementRequest::decode(&bytes),
+        Err(ManagementProtocolError::InvalidArgument)
+    );
+    bytes[4] = 1;
+    bytes[10] = b'X';
+    assert_eq!(
+        ManagementRequest::decode(&bytes),
+        Err(ManagementProtocolError::InvalidArgument)
+    );
 }

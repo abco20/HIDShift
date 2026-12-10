@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use btleplug::api::{
@@ -9,8 +10,9 @@ use btleplug::api::{
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use futures_util::Stream;
 use hidshift::{
-    HostId, MANAGEMENT_EVENT_UUID, MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_UUID,
-    MANAGEMENT_SERVICE_UUID, ManagementCommand, ManagementResponsePayload, ManagementResult,
+    MANAGEMENT_EVENT_UUID, MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_UUID,
+    MANAGEMENT_SERVICE_UUID, ManagementClientSession, ManagementCommand, ManagementResponsePayload,
+    ManagementResult,
 };
 use hidshift_client::ManagementClient;
 use uuid::Uuid;
@@ -141,26 +143,36 @@ impl NativeBluetooth {
         )
     }
 
-    pub async fn probe_local_host(manager: BluetoothManager) -> Result<Option<HostId>, String> {
-        tokio::time::timeout(core::time::Duration::from_secs(3), async {
+    pub async fn probe_local_host(
+        manager: BluetoothManager,
+        expected_device: [u8; 6],
+    ) -> Result<Option<ManagementClientSession>, String> {
+        let connected = with_ble_timeout("connected Bluetooth device discovery", async {
             let adapter = first_adapter(&manager).await?;
-            let connected =
-                find_peripherals(&adapter, parse_uuid(MANAGEMENT_SERVICE_UUID)?, true).await?;
-            let [peripheral] = connected.as_slice() else {
-                return Ok(None);
-            };
-            // Wired management may identify an existing OS BLE link with a readback.
-            // Changing CCCD here can interfere with a subsequent management session.
-            let connection = services(peripheral.clone()).await?;
-            probe_local_host_by_readback(
-                &connection.peripheral,
-                &connection.request,
-                &connection.response,
-            )
-            .await
+            find_peripherals(&adapter, parse_uuid(MANAGEMENT_SERVICE_UUID)?, true).await
         })
-        .await
-        .map_err(|_| "Bluetooth identity request timed out".to_string())?
+        .await?;
+        let mut last_error = None;
+        for peripheral in connected {
+            // Read the existing BLE link without changing its CCCD.
+            let result = with_ble_timeout("Bluetooth identity request", async {
+                let connection = services(peripheral).await?;
+                probe_local_host_by_readback(&connection).await
+            })
+            .await;
+            match result {
+                Ok(session)
+                    if session.device_id == expected_device
+                        && session.host_id.is_some()
+                        && session.bond_generation.is_some() =>
+                {
+                    return Ok(Some(session));
+                }
+                Ok(_) => {}
+                Err(error) => last_error = Some(error),
+            }
+        }
+        last_error.map_or(Ok(None), Err)
     }
 }
 
@@ -241,42 +253,55 @@ async fn services(peripheral: Peripheral) -> Result<NativeBluetooth, String> {
 }
 
 async fn probe_local_host_by_readback(
-    peripheral: &Peripheral,
-    request: &Characteristic,
-    response: &Characteristic,
-) -> Result<Option<HostId>, String> {
-    let mut client = ManagementClient::new(0xa0);
+    connection: &NativeBluetooth,
+) -> Result<ManagementClientSession, String> {
+    static NEXT_PROBE_ID: AtomicU8 = AtomicU8::new(0xa0);
+    let previous = connection
+        .peripheral
+        .read(&connection.response)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut request_id = NEXT_PROBE_ID.fetch_add(1, Ordering::Relaxed);
+    if previous.get(1) == Some(&request_id) {
+        request_id = NEXT_PROBE_ID.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut client = ManagementClient::new(request_id);
     let pending = client
         .begin(ManagementCommand::GetClientSession)
         .map_err(|error| format!("{error:?}"))?;
-    peripheral
-        .write(request, &pending.encode(), WriteType::WithResponse)
+    connection
+        .peripheral
+        .write(
+            &connection.request,
+            &pending.encode(),
+            WriteType::WithResponse,
+        )
         .await
         .map_err(|error| error.to_string())?;
     tokio::time::sleep(core::time::Duration::from_millis(50)).await;
     loop {
-        let bytes = peripheral
-            .read(response)
+        let bytes = connection
+            .peripheral
+            .read(&connection.response)
             .await
             .map_err(|error| error.to_string())?;
-        if let Ok(Some(response)) = client.accept_notification(&bytes) {
-            return if response.result == ManagementResult::Ok {
-                Ok(client_session_host(response.payload))
-            } else {
-                Err(format!(
+        if let Some(response) = client
+            .accept_notification(&bytes)
+            .map_err(|error| format!("{error:?}"))?
+        {
+            return match response.payload {
+                ManagementResponsePayload::ClientSession(session)
+                    if response.result == ManagementResult::Ok =>
+                {
+                    Ok(session)
+                }
+                _ => Err(format!(
                     "Bluetooth identity request failed: {:?}",
                     response.result
-                ))
+                )),
             };
         }
         tokio::time::sleep(core::time::Duration::from_millis(50)).await;
-    }
-}
-
-fn client_session_host(payload: ManagementResponsePayload) -> Option<HostId> {
-    match payload {
-        ManagementResponsePayload::ClientSession(session) => session.host_id,
-        _ => None,
     }
 }
 

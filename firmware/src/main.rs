@@ -60,7 +60,7 @@ static DEVICE_COMMAND_CHANNEL: Channel<
     RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY,
 > = Channel::new();
 static FACTORY_RESET_CHANNEL: Channel<CriticalSectionRawMutex, (), 1> = Channel::new();
-static BLE_RESTORE_CHANNEL: Channel<CriticalSectionRawMutex, Option<StorageState>, 1> =
+static BLE_RESTORE_CHANNEL: Channel<CriticalSectionRawMutex, Option<&'static StorageState>, 1> =
     Channel::new();
 static EXECUTOR: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
 // Thread mode and interrupt execution share the 24 KiB AppCpu stack.
