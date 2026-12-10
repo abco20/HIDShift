@@ -6,6 +6,7 @@ use hidshift::fallback::{FALLBACK_USB_PRODUCT_ID, FALLBACK_USB_VENDOR_ID};
 use hidshift::management::{ManagementCommand, ManagementOutputTarget};
 use hidshift_client::ManagementClient;
 
+mod auto_route_tests;
 mod bluetooth;
 mod cli;
 mod device_update;
@@ -22,7 +23,8 @@ mod wired_performance;
 use bluetooth::pair_linux_ble_peer;
 use cli::Arguments;
 use flash::{
-    EspflashTarget, flash_device_image, flash_firmware, flash_wired_performance, repository_root,
+    EspflashTarget, flash_device_image, flash_firmware, flash_host_only, flash_wired_performance,
+    repository_root,
 };
 use host::{
     output_target_status, send_management_command, wait_for_management_ready,
@@ -75,7 +77,14 @@ fn run() -> Result<(), Box<dyn Error>> {
         .as_deref()
         .ok_or("--host-port is required for E2E")?;
     if !arguments.skip_flash {
-        if arguments.wired_performance_only {
+        if arguments.auto_route_only {
+            flash_host_only(
+                host_port,
+                arguments.linux_controller_address.as_deref().ok_or(
+                    "--linux-controller-address is required when flashing for --ble-address E2E",
+                )?,
+            )?;
+        } else if arguments.wired_performance_only {
             flash_wired_performance(
                 host_port,
                 arguments.device_flash_port.as_deref(),
@@ -157,6 +166,14 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    if arguments.auto_route_only {
+        return auto_route_tests::verify_linked_auto_route(
+            &mut *serial,
+            &mut client,
+            arguments.ble_host_slot,
+            arguments.usb_timeout_seconds,
+        );
+    }
     if arguments.link_loss_only {
         let mut sequence = 2;
         fallback_tests::prepare_wired_fallback(&mut *serial, &mut client, boot_timeout)?;

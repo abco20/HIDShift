@@ -4,7 +4,7 @@ use hidshift::{
     HostId, HostPlatform, MANAGEMENT_EVENT_LEN, MANAGEMENT_EVENT_UUID,
     MANAGEMENT_HID_REQUEST_REPORT_ID, MANAGEMENT_HID_USAGE, MANAGEMENT_HID_USAGE_PAGE,
     MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_LEN, MANAGEMENT_RESPONSE_UUID,
-    MANAGEMENT_SERVICE_UUID, ManagementOutputTargetStatus, ManagementResponse,
+    MANAGEMENT_SERVICE_UUID, ManagementBondState, ManagementOutputTargetStatus, ManagementResponse,
     ManagementResponsePayload, ManagementStatus,
 };
 use hidshift_client::{HidManagementFrame, PendingRequest, decode_hid_input, encode_hid_request};
@@ -25,6 +25,7 @@ pub struct NativeCompanionSnapshot {
     pub management_revision: u64,
     pub connection_revision: u64,
     pub status: Option<ManagementStatus>,
+    pub bond_state: Option<ManagementBondState>,
     pub output_status: Option<ManagementOutputTargetStatus>,
     pub host_names: [Option<String>; 4],
     pub connected: bool,
@@ -287,6 +288,10 @@ fn parse_native_snapshot(value: &JsValue) -> Result<NativeCompanionSnapshot, Str
         connection_revision: number(value, "connection_revision")?,
         status: match payload("status")? {
             Some(ManagementResponsePayload::Status(status)) => Some(status),
+            _ => None,
+        },
+        bond_state: match payload("bond_state")? {
+            Some(ManagementResponsePayload::BondState(state)) => Some(state),
             _ => None,
         },
         output_status: match payload("output_status")? {

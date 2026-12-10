@@ -82,6 +82,9 @@ pub enum BleTaskCommand {
         host_id: HostId,
         paused: bool,
     },
+    SetAutoReconnect {
+        enabled: bool,
+    },
     ActivateInput {
         host_id: HostId,
     },
@@ -165,6 +168,7 @@ impl BleTaskCommand {
                 | Self::RejectPairing { .. }
                 | Self::ClearBond { .. }
                 | Self::SetHostReconnectPaused { .. }
+                | Self::SetAutoReconnect { .. }
         )
     }
 
@@ -185,6 +189,7 @@ impl BleTaskCommand {
             | Self::RejectPairing { .. }
             | Self::ClearBond { .. }
             | Self::SetHostReconnectPaused { .. }
+            | Self::SetAutoReconnect { .. }
             | Self::ActivateInput { .. }
             | Self::ManagementResponse { .. }
             | Self::ManagementEvent { .. } => BleCommandLane::Control,
@@ -205,6 +210,7 @@ impl BleTaskCommand {
             | Self::RejectPairing { .. }
             | Self::ClearBond { .. }
             | Self::SetHostReconnectPaused { .. }
+            | Self::SetAutoReconnect { .. }
             | Self::ActivateInput { .. }
             | Self::ManagementResponse { .. } => CommandClass::Critical,
             Self::ManagementEvent { .. } => CommandClass::BestEffort,

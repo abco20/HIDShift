@@ -1,3 +1,5 @@
+pub(crate) mod routing;
+
 use crate::ids::{HOST_SLOT_COUNT, HostId};
 
 pub const MIRROR_PORT_PATH_MAX_LEN: usize = 8;
@@ -16,53 +18,6 @@ impl OutputTarget {
             Self::Ble(_) => Err(OutputTargetError::InvalidBleHost),
         }
     }
-}
-
-/// Selects the next ready computer after the current logical selection.
-///
-/// A Companion can associate the wired route with the BLE host belonging to
-/// the same computer. The two transports then occupy one position in the
-/// cycle: wired is preferred while available and BLE is its fallback. Both
-/// physical target cycling and disconnect fallback use this ordering.
-pub fn next_ready_computer_target(
-    selected: OutputTarget,
-    wired_ready: bool,
-    ready_ble_mask: u8,
-    wired_ble_host: Option<HostId>,
-) -> Option<OutputTarget> {
-    let selected_index = match selected {
-        OutputTarget::Wired => 0,
-        OutputTarget::Ble(host) if Some(host) == wired_ble_host => 0,
-        OutputTarget::Ble(host) => usize::from(host.0.min(HOST_SLOT_COUNT as u8)),
-    };
-
-    // Index zero is the wired computer and indices 1..=4 are the remaining
-    // BLE computers. Do not scan the current logical index again: cycling a
-    // single ready computer should be a no-op rather than changing transport.
-    for offset in 1..=HOST_SLOT_COUNT {
-        let index = (selected_index + offset) % (HOST_SLOT_COUNT + 1);
-        if index == 0 {
-            if wired_ready {
-                return Some(OutputTarget::Wired);
-            }
-            if let Some(host) = wired_ble_host
-                && ble_host_ready(ready_ble_mask, host)
-            {
-                return Some(OutputTarget::Ble(host));
-            }
-            continue;
-        }
-
-        let host = HostId(index as u8);
-        if Some(host) != wired_ble_host && ble_host_ready(ready_ble_mask, host) {
-            return Some(OutputTarget::Ble(host));
-        }
-    }
-    None
-}
-
-const fn ble_host_ready(ready_ble_mask: u8, host: HostId) -> bool {
-    host.0 >= 1 && host.0 <= HOST_SLOT_COUNT as u8 && ready_ble_mask & (1 << (host.0 - 1)) != 0
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,32 +68,6 @@ impl OutputTargetState {
             availability: OutputTargetAvailability::Unavailable,
             transition_operation_id: 0,
         }
-    }
-
-    pub fn select(&mut self, target: OutputTarget) -> Result<u32, OutputTargetError> {
-        target.validate()?;
-        self.selected = target;
-        self.active = None;
-        self.availability = OutputTargetAvailability::Unavailable;
-        self.transition_operation_id = self.transition_operation_id.wrapping_add(1);
-        Ok(self.transition_operation_id)
-    }
-
-    pub fn set_availability(&mut self, availability: OutputTargetAvailability) {
-        self.availability = availability;
-        self.active = match availability {
-            OutputTargetAvailability::Ready => Some(self.selected),
-            OutputTargetAvailability::ConnectedNotReady | OutputTargetAvailability::Unavailable => {
-                None
-            }
-        };
-    }
-
-    pub fn begin_transition(&mut self) -> u32 {
-        self.active = None;
-        self.availability = OutputTargetAvailability::ConnectedNotReady;
-        self.transition_operation_id = self.transition_operation_id.wrapping_add(1);
-        self.transition_operation_id
     }
 }
 
@@ -269,6 +198,14 @@ pub struct StoredPresentationConfig {
 }
 
 impl StoredPresentationConfig {
+    pub(crate) fn restored_target(self, last_active_host: Option<HostId>) -> OutputTarget {
+        match (self.output_target, self.wired_ble_host, last_active_host) {
+            // Older images represented BLE selection only through last_active_host.
+            (StoredOutputTarget::Wired, None, Some(host)) => OutputTarget::Ble(host),
+            (target, _, _) => target.as_output_target(),
+        }
+    }
+
     pub const DEFAULT: Self = Self {
         output_target: StoredOutputTarget::Wired,
         wired_ble_host: None,
@@ -298,20 +235,6 @@ mod tests {
             OutputTarget::Ble(HostId(5)).validate(),
             Err(OutputTargetError::InvalidBleHost)
         );
-    }
-
-    #[test]
-    fn selection_and_availability_are_updated_explicitly() {
-        let mut state = OutputTargetState::new();
-        state.set_availability(OutputTargetAvailability::Ready);
-        assert_eq!(state.active, Some(OutputTarget::Wired));
-
-        state.select(OutputTarget::Ble(HostId(2))).unwrap();
-        assert_eq!(state.selected, OutputTarget::Ble(HostId(2)));
-        assert_eq!(state.active, None);
-        state.set_availability(OutputTargetAvailability::Unavailable);
-        assert_eq!(state.active, None);
-        assert_eq!(state.selected, OutputTarget::Ble(HostId(2)));
     }
 
     #[test]
@@ -345,61 +268,6 @@ mod tests {
             effective_presentation(OutputTarget::Wired, MirrorConfiguration::Disabled, true),
             UsbPresentation::Fallback
         );
-    }
-
-    #[test]
-    fn physical_cycle_collapses_wired_and_linked_ble_into_one_computer() {
-        let ready_ble_mask = 0b0111;
-
-        assert_eq!(
-            next_ready_computer_target(OutputTarget::Wired, true, ready_ble_mask, Some(HostId(1)),),
-            Some(OutputTarget::Ble(HostId(2)))
-        );
-        assert_eq!(
-            next_ready_computer_target(
-                OutputTarget::Ble(HostId(3)),
-                true,
-                ready_ble_mask,
-                Some(HostId(1)),
-            ),
-            Some(OutputTarget::Wired)
-        );
-    }
-
-    #[test]
-    fn ble_only_cycle_skips_unready_slots_and_wraps() {
-        let ready_ble_mask = 0b0101;
-        assert_eq!(
-            next_ready_computer_target(OutputTarget::Ble(HostId(1)), false, ready_ble_mask, None),
-            Some(OutputTarget::Ble(HostId(3)))
-        );
-        assert_eq!(
-            next_ready_computer_target(OutputTarget::Ble(HostId(3)), false, ready_ble_mask, None),
-            Some(OutputTarget::Ble(HostId(1)))
-        );
-    }
-
-    #[test]
-    fn physical_cycle_uses_linked_ble_as_the_computer_fallback() {
-        assert_eq!(
-            next_ready_computer_target(
-                OutputTarget::Ble(HostId(2)),
-                false,
-                0b0011,
-                Some(HostId(1)),
-            ),
-            Some(OutputTarget::Ble(HostId(1)))
-        );
-    }
-
-    #[test]
-    fn physical_cycle_does_nothing_when_only_the_current_computer_is_ready() {
-        for selected in [OutputTarget::Wired, OutputTarget::Ble(HostId(1))] {
-            assert_eq!(
-                next_ready_computer_target(selected, true, 0b0001, Some(HostId(1))),
-                None
-            );
-        }
     }
 
     #[test]

@@ -54,12 +54,12 @@ pub mod target_control;
 pub mod usb_hid;
 
 pub use ble::connection::{
-    BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD, BLE_PAIRING_BACKOFF_STEPS_MS, BleBondRevocations,
-    BleConnectionEntry, BleConnectionParameters, BleConnectionSlot, BleConnectionSlotError,
-    BleConnectionSlots, BleConnectionTiming, BleConnectionTimingGate, BleInputGate,
-    BleNotifyFailureAction, BleNotifyHealth, BlePairingBackoff, BlePairingBackoffEntry,
-    BlePeerIdentity, bonded_peers_fit_accept_list, connection_timing_update_required,
-    low_latency_ble_connection_timing, resolve_host_id as resolve_ble_host_id,
+    BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD, BLE_PAIRING_BACKOFF_STEPS_MS, BleConnectionEntry,
+    BleConnectionParameters, BleConnectionSlot, BleConnectionSlotError, BleConnectionSlots,
+    BleConnectionTiming, BleConnectionTimingGate, BleInputGate, BleNotifyFailureAction,
+    BleNotifyHealth, BlePairingBackoff, BlePairingBackoffEntry, BlePeerIdentity,
+    connection_timing_update_required, low_latency_ble_connection_timing,
+    resolve_host_id as resolve_ble_host_id,
 };
 pub use ble::notify::{
     BleNotificationDispatchError, BleNotificationSink, BleTypedNotification,
@@ -81,8 +81,8 @@ pub use bridge::{
     keyboard_led_event_from_ble_output,
 };
 pub use ids::{
-    DeviceId, HOST_SLOT_COUNT, HOST_SLOT_MAX, HOST_SLOT_MIN, HostId, HostSlot, InterfaceId,
-    InvalidHostSlot, ReportId, SlotId,
+    BondGeneration, DeviceId, HOST_SLOT_COUNT, HOST_SLOT_MAX, HOST_SLOT_MIN, HostId, HostSlot,
+    InterfaceId, InvalidHostSlot, ReportId, SlotId,
 };
 pub use input::{
     ConsumerUsage, InputEvent, KeyCode, KeyUsage, KeyboardEvent, KeyboardFrame, KeyboardLedState,
@@ -106,20 +106,20 @@ pub use management::frame::{
 };
 pub use management::{
     MANAGEMENT_CAPABILITY_COMPANION_EVENTS, MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS,
-    MANAGEMENT_EVENT_LEN, MANAGEMENT_EVENT_UUID, MANAGEMENT_HID_EVENT_PACKET_LEN,
-    MANAGEMENT_HID_EVENT_REPORT_ID, MANAGEMENT_HID_REQUEST_PACKET_LEN,
-    MANAGEMENT_HID_REQUEST_REPORT_ID, MANAGEMENT_HID_RESPONSE_PACKET_LEN,
-    MANAGEMENT_HID_RESPONSE_REPORT_ID, MANAGEMENT_HID_USAGE, MANAGEMENT_HID_USAGE_PAGE,
-    MANAGEMENT_HOST_NAME_LEN, MANAGEMENT_PROTOCOL_VERSION, MANAGEMENT_REQUEST_LEN,
-    MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_LEN, MANAGEMENT_RESPONSE_UUID,
-    MANAGEMENT_SERIAL_EVENT_PREFIX, MANAGEMENT_SERVICE_UUID, ManagementClientSession,
-    ManagementCommand, ManagementDestination, ManagementDiagnostics, ManagementEvent,
-    ManagementHistoryEvent, ManagementHostInfo, ManagementHostName, ManagementHostStatus,
-    ManagementHostTiming, ManagementMirrorCandidate, ManagementOutputTarget,
-    ManagementOutputTargetStatus, ManagementProtocolError, ManagementRequest, ManagementResponse,
-    ManagementResponsePayload, ManagementResult, ManagementSchema, ManagementSetting,
-    ManagementSettingsBatch, ManagementStatus, ManagementUsbDevice, ManagementUsbPresentationKind,
-    ManagementUsbStatus,
+    MANAGEMENT_CAPABILITY_GUARDED_COMPUTER_SYNC, MANAGEMENT_EVENT_LEN, MANAGEMENT_EVENT_UUID,
+    MANAGEMENT_HID_EVENT_PACKET_LEN, MANAGEMENT_HID_EVENT_REPORT_ID,
+    MANAGEMENT_HID_REQUEST_PACKET_LEN, MANAGEMENT_HID_REQUEST_REPORT_ID,
+    MANAGEMENT_HID_RESPONSE_PACKET_LEN, MANAGEMENT_HID_RESPONSE_REPORT_ID, MANAGEMENT_HID_USAGE,
+    MANAGEMENT_HID_USAGE_PAGE, MANAGEMENT_HOST_NAME_LEN, MANAGEMENT_PROTOCOL_VERSION,
+    MANAGEMENT_REQUEST_LEN, MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_LEN,
+    MANAGEMENT_RESPONSE_UUID, MANAGEMENT_SERIAL_EVENT_PREFIX, MANAGEMENT_SERVICE_UUID,
+    ManagementBondHostName, ManagementBondState, ManagementClientSession, ManagementCommand,
+    ManagementDestination, ManagementDiagnostics, ManagementEvent, ManagementHistoryEvent,
+    ManagementHostInfo, ManagementHostName, ManagementHostStatus, ManagementHostTiming,
+    ManagementMirrorCandidate, ManagementOutputTarget, ManagementOutputTargetStatus,
+    ManagementProtocolError, ManagementRequest, ManagementResponse, ManagementResponsePayload,
+    ManagementResult, ManagementSchema, ManagementSetting, ManagementSettingsBatch,
+    ManagementStatus, ManagementUsbDevice, ManagementUsbPresentationKind, ManagementUsbStatus,
 };
 pub use mirror::{
     CapturedMirrorProfile, MirrorCandidateError, MirrorCandidateMetadata, MirrorCandidateRegistry,

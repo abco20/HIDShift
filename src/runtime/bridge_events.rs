@@ -1,6 +1,7 @@
 use super::mirror::presentation_activation;
 use super::{
-    BleTaskCommand, BridgeRuntime, DeviceTaskCommand, RuntimeCommand, RuntimeError, push_command,
+    BleTaskCommand, BridgeRuntime, ControlDemand, DeviceTaskCommand, RuntimeCommand, RuntimeError,
+    push_command,
 };
 use crate::ble::{BleHostAdapterEvent, bridge_events_from_ble_host_event};
 use crate::bridge::{BridgeAction, BridgeEvent};
@@ -36,19 +37,42 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     ) -> Result<(), RuntimeError> {
         let persist_priority = storage_persist_priority_for_event(&event);
         let mut actions = heapless::Vec::<BridgeAction, ACTIONS>::new();
-        let demand = self.bridge.validate_event(&event, ACTIONS)?;
+        let (demand, target_update) = self.bridge.prepare_control_event(&event, ACTIONS)?;
+        let demand = self.bridge_demand_with_storage(&event, demand);
         self.validate_persistence(demand)?;
         if demand.total() > COMMANDS - commands.len() {
             return Err(RuntimeError::CommandCapacity);
         }
+        if let BridgeEvent::WiredAvailabilityChanged { availability } = event {
+            self.mirror.observe_wired_availability(availability);
+        }
         self.observe_bridge_event(&event);
-        self.bridge.handle_control_event(event, &mut actions)?;
+        self.bridge
+            .handle_control_event(event, target_update, &mut actions)?;
 
+        let can_persist = self.storage_health.allows_persistent_mutation();
         for action in actions {
-            self.dispatch_bridge_action(action, persist_priority, commands)?;
+            if action != BridgeAction::PersistProfiles || can_persist {
+                self.dispatch_bridge_action(action, persist_priority, commands)?;
+            }
         }
 
         Ok(())
+    }
+
+    pub(super) fn bridge_demand_with_storage(
+        &self,
+        event: &BridgeEvent,
+        mut demand: ControlDemand,
+    ) -> ControlDemand {
+        // A lost route must stop receiving input even when its replacement
+        // selection cannot be saved. These events only persist PC selection.
+        if !self.storage_health.allows_persistent_mutation()
+            && storage_persist_priority_for_event(event) == Some(StoragePersistPriority::Lazy)
+        {
+            demand.storage = 0;
+        }
+        demand
     }
 
     fn observe_bridge_event(&mut self, event: &BridgeEvent) {
@@ -139,23 +163,17 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             BridgeAction::ActivateWired { operation_id } => {
                 let target = self.effective_mirror_candidate();
                 let mirror = target.and_then(|candidate| self.mirror_profile_hash(candidate));
-                self.mirror.presentation_transition_pending = true;
-                self.mirror.transition_mirror_target = target;
-                self.bridge.hold_wired_presentation_transition();
+                self.prepare_wired_activation(target, mirror);
                 push_command(
                     commands,
                     RuntimeCommand::DeviceCommand(presentation_activation(operation_id, mirror)),
                 )
             }
             BridgeAction::EnsureFallback { operation_id } => {
-                self.mirror.presentation_transition_pending = true;
-                self.mirror.transition_mirror_target = None;
-                self.mirror.active_mirror_target = None;
+                self.prepare_wired_activation(None, None);
                 push_command(
                     commands,
-                    RuntimeCommand::DeviceCommand(DeviceTaskCommand::ActivateFallback {
-                        operation_id,
-                    }),
+                    RuntimeCommand::DeviceCommand(presentation_activation(operation_id, None)),
                 )
             }
             BridgeAction::UsbSetKeyboardLeds {
@@ -192,9 +210,12 @@ const fn storage_persist_priority_for_event(event: &BridgeEvent) -> Option<Stora
         | BridgeEvent::ClearHost { .. }
         | BridgeEvent::EnterPairingMode { .. }
         | BridgeEvent::SetHostReconnectPaused { .. }
-        | BridgeEvent::SetHostName { .. } => Some(StoragePersistPriority::Critical),
+        | BridgeEvent::SetHostName { .. }
+        | BridgeEvent::SetWiredHostLink { .. } => Some(StoragePersistPriority::Critical),
         BridgeEvent::CccdChanged { .. } => Some(StoragePersistPriority::Normal),
-        BridgeEvent::HostDisconnected { .. } => Some(StoragePersistPriority::Lazy),
+        BridgeEvent::HostDisconnected { .. }
+        | BridgeEvent::WiredAvailabilityChanged { .. }
+        | BridgeEvent::WiredUnconfiguredTimedOut => Some(StoragePersistPriority::Lazy),
         _ => None,
     }
 }

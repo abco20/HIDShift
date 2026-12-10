@@ -237,6 +237,13 @@ enum SupportArgs {
 enum WiredArgs {
     /// 有線出力状態を表示
     Status,
+    /// BLEスロットを有線USBと紐づける。スロット省略時は現在の紐づけを表示
+    Link {
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        slot: Option<u8>,
+    },
+    /// 有線USBとBLEスロットの紐づけを解除
+    Unlink,
     /// Standard HID modeへ戻す
     Standard,
     /// 元のUSB機器候補を一覧
@@ -350,6 +357,17 @@ where
         },
         CommandArgs::Wired { command } => match command {
             WiredArgs::Status => CliCommand::Request(ManagementCommand::GetOutputTargetStatus),
+            WiredArgs::Link { slot: None } => CliCommand::Request(ManagementCommand::GetBondState),
+            WiredArgs::Link { slot: Some(slot) } => {
+                CliCommand::Request(ManagementCommand::SetWiredHostLink {
+                    ble_host: Some(HostId(slot)),
+                    expected_generation: None,
+                })
+            }
+            WiredArgs::Unlink => CliCommand::Request(ManagementCommand::SetWiredHostLink {
+                ble_host: None,
+                expected_generation: None,
+            }),
             WiredArgs::Standard => CliCommand::Request(ManagementCommand::ClearMirrorTarget),
             WiredArgs::OriginalList => CliCommand::MirrorList,
             WiredArgs::Original { id } => {
@@ -506,6 +524,34 @@ mod tests {
                 .command,
             CliCommand::Request(ManagementCommand::ClearMirrorTarget)
         );
+    }
+
+    #[test]
+    fn wired_links_can_be_managed_without_companion() {
+        for (args, command) in [
+            (&["wired", "link"][..], ManagementCommand::GetBondState),
+            (
+                &["wired", "link", "2"][..],
+                ManagementCommand::SetWiredHostLink {
+                    ble_host: Some(HostId(2)),
+                    expected_generation: None,
+                },
+            ),
+            (
+                &["wired", "unlink"][..],
+                ManagementCommand::SetWiredHostLink {
+                    ble_host: None,
+                    expected_generation: None,
+                },
+            ),
+        ] {
+            assert_eq!(
+                parse_arguments(args.iter().map(|arg| (*arg).to_owned()))
+                    .unwrap()
+                    .command,
+                CliCommand::Request(command)
+            );
+        }
     }
 
     #[test]

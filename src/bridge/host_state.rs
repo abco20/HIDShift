@@ -1,4 +1,4 @@
-use crate::ids::HostId;
+use crate::ids::{BondGeneration, HostId};
 use crate::input::KeyboardLedState;
 use crate::key_mapping::DestinationMappingSettings;
 use crate::reports::ReportKind;
@@ -7,6 +7,7 @@ use crate::storage::{FixedName, StorageError, StorageState, StoredBond, StoredHo
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BleHostStateMachine<const HOSTS: usize> {
     active_target: Option<HostId>,
+    last_bond_generation: u32,
     hosts: [Option<HostRuntimeState>; HOSTS],
 }
 
@@ -14,6 +15,7 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
     pub const fn new() -> Self {
         Self {
             active_target: None,
+            last_bond_generation: 0,
             hosts: [None; HOSTS],
         }
     }
@@ -38,18 +40,13 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
     }
 
     pub fn on_connected(&mut self, host_id: HostId) -> Result<(), HostStateError> {
-        let host = self.upsert_host(host_id)?;
-        host.connected = true;
-        host.encrypted = false;
-        host.session_report_ready = ReportReady::default();
+        self.upsert_host(host_id)?.on_connected();
         Ok(())
     }
 
     pub fn on_disconnected(&mut self, host_id: HostId) {
         if let Some(host) = self.host_mut(host_id) {
-            host.connected = false;
-            host.encrypted = false;
-            host.session_report_ready = ReportReady::default();
+            host.on_disconnected();
         }
     }
 
@@ -60,20 +57,21 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
         bonded: bool,
         bond: Option<StoredBond>,
     ) -> Result<bool, HostStateError> {
+        let next = self.last_bond_generation + 1;
         let host = self.upsert_host(host_id)?;
-        let stored_bonded = bonded || host.bond.is_some();
-        let persist = host.bonded != stored_bonded || (bond.is_some() && host.bond != bond);
-        host.encrypted = encrypted;
-        host.bonded = stored_bonded;
-        if let Some(bond) = bond {
-            host.bond = Some(bond);
+        let changed = host.on_security_changed(encrypted, bonded, bond);
+        if changed {
+            let generation = if host.has_bond() {
+                BondGeneration::new(next)
+            } else {
+                None
+            };
+            host.bond_generation = generation;
+            if generation.is_some() {
+                self.last_bond_generation = next;
+            }
         }
-        if host.connected && host.encrypted && host.bonded {
-            host.session_report_ready = host.stored_report_ready;
-        } else if !host.encrypted {
-            host.session_report_ready = ReportReady::default();
-        }
-        Ok(persist)
+        Ok(changed)
     }
 
     pub fn on_cccd_changed(
@@ -82,11 +80,7 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
         report: ReportKind,
         enabled: bool,
     ) -> Result<bool, HostStateError> {
-        let host = self.upsert_host(host_id)?;
-        let persist = host.stored_report_ready.get(report) != enabled;
-        host.stored_report_ready.set(report, enabled);
-        host.session_report_ready.set(report, enabled);
-        Ok(persist)
+        Ok(self.upsert_host(host_id)?.on_cccd_changed(report, enabled))
     }
 
     pub fn on_keyboard_led_changed(
@@ -127,6 +121,7 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
                 .map_err(|_| HostStateError::InvalidHostId)?;
         }
         self.active_target = last_active_host;
+        self.last_bond_generation = storage.last_bond_generation;
         self.hosts = [None; HOSTS];
 
         for stored_host in storage.hosts().iter().copied() {
@@ -146,6 +141,8 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
             host.name = stored_host.name;
             host.discovered_name = FixedName::empty();
             host.bond = stored_host.bond;
+            host.bond_generation = stored_host.bond_generation;
+            host.automatic_name = stored_host.automatic_name;
             host.mapping = stored_host.mapping;
         }
 
@@ -154,6 +151,7 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
 
     pub fn storage_state(&self, generation: u32) -> Result<StorageState, StorageError> {
         let mut state = StorageState::new(generation);
+        state.last_bond_generation = self.last_bond_generation;
 
         for host in self.hosts.iter().flatten().copied() {
             state.push_host(StoredHostProfile {
@@ -166,6 +164,8 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
                 keyboard_output_cccd_enabled: host.stored_report_ready.keyboard_output,
                 name: host.name,
                 bond: host.bond,
+                bond_generation: host.bond_generation,
+                automatic_name: host.automatic_name,
                 mapping: host.mapping,
             })?;
         }
@@ -197,10 +197,16 @@ impl<const HOSTS: usize> BleHostStateMachine<HOSTS> {
             .is_some_and(|host| core::mem::replace(&mut host.reconnect_paused, paused) != paused)
     }
 
-    pub fn set_name(&mut self, host_id: HostId, name: FixedName) -> Result<bool, HostStateError> {
+    pub(super) fn set_host_name(
+        &mut self,
+        host_id: HostId,
+        name: FixedName,
+        automatic: bool,
+    ) -> Result<bool, HostStateError> {
         let host = self.upsert_host(host_id)?;
-        let changed = host.name != name;
+        let changed = host.name != name || host.automatic_name != automatic;
         host.name = name;
+        host.automatic_name = automatic;
         Ok(changed)
     }
 
@@ -290,11 +296,53 @@ pub struct HostRuntimeState {
     pub name: FixedName,
     pub discovered_name: FixedName,
     pub bond: Option<StoredBond>,
+    pub bond_generation: Option<BondGeneration>,
+    pub automatic_name: bool,
     pub mapping: DestinationMappingSettings,
 }
 
 impl HostRuntimeState {
-    pub const fn can_send(self, kind: ReportKind) -> bool {
+    pub(super) fn on_connected(&mut self) {
+        self.connected = true;
+        self.encrypted = false;
+        self.session_report_ready = ReportReady::default();
+    }
+
+    pub(super) fn on_disconnected(&mut self) {
+        self.connected = false;
+        self.encrypted = false;
+        self.session_report_ready = ReportReady::default();
+    }
+
+    pub(super) fn on_security_changed(
+        &mut self,
+        encrypted: bool,
+        bonded: bool,
+        bond: Option<StoredBond>,
+    ) -> bool {
+        let stored_bonded = bonded || self.bond.is_some();
+        let persist = self.bonded != stored_bonded || (bond.is_some() && self.bond != bond);
+        self.encrypted = encrypted;
+        self.bonded = stored_bonded;
+        if bond.is_some() {
+            self.bond = bond;
+        }
+        if self.connected && self.encrypted && self.bonded {
+            self.session_report_ready = self.stored_report_ready;
+        } else if !self.encrypted {
+            self.session_report_ready = ReportReady::default();
+        }
+        persist
+    }
+
+    pub(super) fn on_cccd_changed(&mut self, report: ReportKind, enabled: bool) -> bool {
+        let persist = self.stored_report_ready.get(report) != enabled;
+        self.stored_report_ready.set(report, enabled);
+        self.session_report_ready.set(report, enabled);
+        persist
+    }
+
+    pub const fn can_send(&self, kind: ReportKind) -> bool {
         !self.reconnect_paused
             && self.connected
             && self.encrypted
@@ -320,6 +368,8 @@ impl Default for HostRuntimeState {
             name: FixedName::empty(),
             discovered_name: FixedName::empty(),
             bond: None,
+            bond_generation: None,
+            automatic_name: false,
             mapping: DestinationMappingSettings::DEFAULT,
         }
     }
@@ -420,6 +470,8 @@ mod tests {
                 keyboard_output_cccd_enabled: false,
                 name: FixedName::empty(),
                 bond: None,
+                bond_generation: None,
+                automatic_name: false,
                 mapping: DestinationMappingSettings::DEFAULT,
             })
             .unwrap();
@@ -450,6 +502,8 @@ mod tests {
         let mut storage = StorageState::new(3);
         storage
             .push_host(StoredHostProfile {
+                bond_generation: None,
+                automatic_name: false,
                 host_id: HOST_A,
                 bonded: true,
                 reconnect_paused: false,

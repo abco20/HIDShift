@@ -25,10 +25,13 @@ Device S3 native USB uses GPIO19 D− and GPIO20 D+.
 
 ## Output and presentation
 
-At most one output is active, either Wired USB or BLE host 1–4. If Wired
-becomes unavailable while selected, it stays selected and input pauses until
-it becomes ready or you select a ready BLE host. Target switching releases
-the old target and suppresses inputs already held.
+At most one output is active, either Wired USB or BLE host 1–4. When
+Companion links Wired to a BLE slot on the same PC, selecting either route
+selects that PC. HIDShift prefers Wired and can use the linked BLE slot when
+the UART link drops or USB remains unconfigured for one second. It waits for
+USB during Mirror re-enumeration. If the selected PC loses both routes,
+HIDShift tries the next ready PC. Without a link, selecting Wired keeps that
+selection through USB loss.
 
 A BLE target is Ready for selection and GPIO0 cycling only when its Keyboard
 notification path is ready. Mouse and Consumer reports still use their own
@@ -41,8 +44,9 @@ Mirror selection is stored separately:
 - Wired with an available Mirror presents that device's validated descriptors
   and forwards raw interrupt and HID control reports without Report ID
   rewriting.
-- BLE always uses normalized aggregated input. Device S3 remains neutral
-  Fallback USB and the saved Mirror selection is retained.
+- BLE always uses normalized aggregated input. Selecting a separate BLE PC
+  presents neutral Fallback USB. A linked BLE route keeps the Wired PC's USB
+  presentation.
 
 Fallback is a built-in MirrorImage and uses the same parser, validator,
 endpoint planner, descriptor path, and dynamic USB state machine as mirrored
@@ -120,5 +124,5 @@ detach/re-enumeration.
 Device S3 validates and stores profiles transactionally in two flash slots.
 Invalid images preserve the current presentation. A UART link that is missing
 for 1.5 seconds or uses an incompatible protocol falls back to `HIDShift Wired`.
-Wired remains selected and input stays inactive until the link returns. Profile activation holds USB detached for 100 ms so the PC
-cannot retain stale descriptors across profile changes.
+Profile activation holds USB detached for 100 ms so the PC can detect the
+descriptor change.

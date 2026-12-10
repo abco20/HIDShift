@@ -5,12 +5,14 @@ mod session;
 mod settings_batch;
 mod types;
 
-pub use session::{ManagementClientSession, ManagementDestination, ManagementEvent};
+pub use session::{
+    ManagementBondState, ManagementClientSession, ManagementDestination, ManagementEvent,
+};
 pub use settings_batch::ManagementSettingsBatch;
 pub use types::{
-    MANAGEMENT_USB_NAME_CHUNK_LEN, ManagementCommand, ManagementDiagnostics,
-    ManagementHistoryEvent, ManagementHostInfo, ManagementHostName, ManagementHostStatus,
-    ManagementHostTiming, ManagementMirrorCandidate, ManagementOutputTarget,
+    MANAGEMENT_USB_NAME_CHUNK_LEN, ManagementBondHostName, ManagementCommand,
+    ManagementDiagnostics, ManagementHistoryEvent, ManagementHostInfo, ManagementHostName,
+    ManagementHostStatus, ManagementHostTiming, ManagementMirrorCandidate, ManagementOutputTarget,
     ManagementOutputTargetStatus, ManagementProtocolError, ManagementRequest, ManagementResponse,
     ManagementResponsePayload, ManagementResult, ManagementSchema, ManagementSetting,
     ManagementStatus, ManagementUsbDevice, ManagementUsbPresentationKind, ManagementUsbStatus,
@@ -32,6 +34,7 @@ pub const MANAGEMENT_HID_EVENT_PACKET_LEN: usize = MANAGEMENT_EVENT_LEN + 1;
 pub const MANAGEMENT_HOST_NAME_LEN: usize = 12;
 pub const MANAGEMENT_CAPABILITY_COMPANION_EVENTS: u8 = 1 << 1;
 pub const MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS: u8 = 1 << 2;
+pub const MANAGEMENT_CAPABILITY_GUARDED_COMPUTER_SYNC: u8 = 1 << 3;
 
 pub const MANAGEMENT_SERVICE_UUID: &str = "7f510000-1b15-4f0d-9f4b-5b6d4f3a0001";
 pub const MANAGEMENT_REQUEST_UUID: &str = "7f510001-1b15-4f0d-9f4b-5b6d4f3a0001";

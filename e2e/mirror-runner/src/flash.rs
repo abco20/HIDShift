@@ -128,6 +128,19 @@ pub(super) fn flash_wired_performance(
     flash_e2e_host(root, host_port, false)
 }
 
+/// Updates only Host S3; Device S3 keeps its current image and Wired link.
+pub(super) fn flash_host_only(
+    host_port: &Path,
+    linux_controller_address: &str,
+) -> Result<(), Box<dyn Error>> {
+    if !valid_bluetooth_address(linux_controller_address) {
+        return Err(format!("invalid Linux controller address {linux_controller_address}").into());
+    }
+    let root = repository_root()?;
+    build_e2e_host(root, linux_controller_address)?;
+    flash_e2e_host(root, host_port, false)
+}
+
 pub(super) fn repository_root() -> Result<&'static Path, Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

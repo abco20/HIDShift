@@ -40,6 +40,9 @@ pub(super) async fn usb_interface_reader_task(
     interface_id: InterfaceId,
     decoder: UsbInputDecoder,
 ) {
+    // Borrow the decoder: moving it into the reader future would keep another
+    // full report layout in every pooled task future.
+    let decoder = &decoder;
     decoder
         .reader
         .run(async move {

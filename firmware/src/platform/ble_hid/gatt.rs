@@ -318,7 +318,7 @@ where
             }
         }
         GattConnectionEvent::BondedEncryptionEstablished if pairing_candidate => {
-            // The live security manager can still have a forgotten bond.
+            // A fresh pairing candidate must complete SMP before publishing a bond.
             ConnectionProgress::SecurityFailed
         }
         GattConnectionEvent::BondedEncryptionEstablished => {

@@ -1,5 +1,10 @@
+mod routing;
+
 use super::*;
-use crate::ble::connection::{BleConnectionSlots, BlePeerIdentity, BleReconnectPolicy};
+use crate::ble::connection::{BleConnectionSlots, BlePeerIdentity};
+use crate::ble::reconnect::{
+    BleAdvertisingMode, BleListCapacity, BlePeerAdmission, BleReconnectPolicy,
+};
 use crate::ble::{BleHidAttribute, BleHostAdapterEvent};
 use crate::bridge::NotifyReason;
 use crate::ids::InterfaceId;
@@ -231,10 +236,22 @@ fn manual_disconnect_and_connect_restore_reconnect_policy_and_cycling_after_rebo
     );
     let policy = BleReconnectPolicy::<4>::from_storage(Some(&paused));
     let slots = BleConnectionSlots::<4>::new();
-    assert!(!policy.should_advertise(paused.hosts(), &slots, false));
+    let capacity = BleListCapacity {
+        accept: 4,
+        resolving: 4,
+    };
+    let admission = policy.evaluate(paused.hosts(), &slots, None);
     assert_eq!(
-        policy.admit_bonded_peer(paused.hosts(), peer, Some(hosts[1])),
-        Err(tablet)
+        admission
+            .advertising_plan(paused.hosts(), capacity, None)
+            .mode,
+        BleAdvertisingMode::Off
+    );
+    assert_eq!(
+        policy
+            .evaluate(paused.hosts(), &slots, Some(hosts[1]))
+            .admit(paused.hosts(), peer),
+        BlePeerAdmission::RejectBonded(&paused.hosts()[0])
     );
 
     runtime = BridgeRuntime::new(0);
@@ -303,10 +320,16 @@ fn manual_disconnect_and_connect_restore_reconnect_policy_and_cycling_after_rebo
     let resumed = saved_state(&runtime);
     assert_eq!(resumed.hosts()[0], storage.hosts()[0]);
     let policy = BleReconnectPolicy::<4>::from_storage(Some(&resumed));
-    assert!(policy.should_advertise(resumed.hosts(), &slots, false));
+    let admission = policy.evaluate(resumed.hosts(), &slots, None);
     assert_eq!(
-        policy.admit_bonded_peer(resumed.hosts(), peer, None),
-        Ok(Some(&resumed.hosts()[0]))
+        admission
+            .advertising_plan(resumed.hosts(), capacity, None)
+            .mode,
+        BleAdvertisingMode::Filtered
+    );
+    assert_eq!(
+        admission.admit(resumed.hosts(), peer),
+        BlePeerAdmission::Reconnect(&resumed.hosts()[0])
     );
 
     runtime = BridgeRuntime::new(0);
@@ -448,7 +471,7 @@ fn manual_host_commands_reject_invalid_and_unbonded_slots() {
 }
 
 #[test]
-fn ble_self_disconnect_replies_after_release_and_falls_back_to_linked_wired() {
+fn ble_self_disconnect_replies_after_release_and_waits_for_linked_wired() {
     let host_id = HostId(1);
     let mut owner = crate::DefaultRuntimeOwner::new(0);
     let wired_ready = || {
@@ -486,11 +509,27 @@ fn ble_self_disconnect_replies_after_release_and_falls_back_to_linked_wired() {
     owner
         .process_input(management_request(
             ManagementCommand::SetWiredHostLink {
+                expected_generation: None,
                 ble_host: Some(host_id),
             },
             1,
         ))
         .unwrap();
+    assert_eq!(
+        owner.runtime().management_output_target_status().active,
+        Some(ManagementOutputTarget::Wired)
+    );
+    owner
+        .process_input(RuntimeInput::BridgeEvent(
+            BridgeEvent::WiredAvailabilityChanged {
+                availability: OutputTargetAvailability::Unavailable,
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        owner.runtime().management_output_target_status().active,
+        Some(ManagementOutputTarget::Ble(host_id))
+    );
     owner
         .process_input(RuntimeInput::StorageHealthChanged(
             crate::storage::StorageHealth::Unavailable,
@@ -562,6 +601,7 @@ fn unavailable_storage_rejects_persistent_management_mutations() {
         .handle_input::<12, 12, 2>(
             management_request(
                 ManagementCommand::SetSetting {
+                    expected_generation: None,
                     id: SettingId::MouseSensitivityPercent,
                     target: SettingTarget::Input(profile),
                     value: 175,
@@ -602,6 +642,42 @@ fn unavailable_storage_rejects_persistent_management_mutations() {
 }
 
 #[test]
+fn auto_reconnect_setting_updates_the_live_ble_task() {
+    let mut runtime = BridgeRuntime::<4, 1>::new(0);
+    let mut commands = heapless::Vec::<RuntimeCommand, 12>::new();
+    let mut storage = StorageState::new(1);
+    runtime
+        .restore_storage_state(&storage, &mut commands)
+        .unwrap();
+
+    for enabled in [false, false, true] {
+        let changed = storage.global_settings.auto_reconnect != enabled;
+        runtime
+            .handle_input::<12, 12, 2>(
+                management_request(
+                    ManagementCommand::SetSetting {
+                        expected_generation: None,
+                        id: SettingId::AutoReconnect,
+                        target: SettingTarget::Global,
+                        value: i32::from(enabled),
+                    },
+                    1,
+                ),
+                &mut commands,
+            )
+            .unwrap();
+        assert_eq!(management_response(&commands).result, ManagementResult::Ok);
+        assert_eq!(
+            commands.contains(&RuntimeCommand::BleCommand(
+                BleTaskCommand::SetAutoReconnect { enabled }
+            )),
+            changed
+        );
+        storage.global_settings.auto_reconnect = enabled;
+    }
+}
+
+#[test]
 fn degraded_storage_rejects_new_mutations_until_retry_recovers() {
     let mut runtime = BridgeRuntime::<4, 1>::new(0);
     let mut commands = heapless::Vec::<RuntimeCommand, 12>::new();
@@ -616,6 +692,7 @@ fn degraded_storage_rejects_new_mutations_until_retry_recovers() {
         .handle_input::<12, 12, 2>(
             management_request(
                 ManagementCommand::SetSetting {
+                    expected_generation: None,
                     id: SettingId::AutoReconnect,
                     target: SettingTarget::Global,
                     value: 0,
@@ -734,6 +811,7 @@ fn management_generated_settings_validate_persist_and_restore() {
         .handle_input::<12, 12, 2>(
             management_request(
                 ManagementCommand::SetSetting {
+                    expected_generation: None,
                     id: SettingId::MouseSensitivityPercent,
                     target,
                     value: 175,
@@ -767,6 +845,7 @@ fn management_generated_settings_validate_persist_and_restore() {
         .handle_input::<12, 12, 2>(
             management_request(
                 ManagementCommand::SetSetting {
+                    expected_generation: None,
                     id: SettingId::MouseSensitivityPercent,
                     target,
                     value: 401,
@@ -3202,6 +3281,7 @@ fn button_intent_cycles_linked_wired_and_ble_routes_as_one_computer() {
         .handle_input::<16, 16, 2>(
             management_request(
                 ManagementCommand::SetWiredHostLink {
+                    expected_generation: None,
                     ble_host: Some(HostId(1)),
                 },
                 1,
@@ -3683,6 +3763,7 @@ fn wired_raw_and_normalized_input_share_mapping_and_suppression() {
         .handle_input::<16, 16, 2>(
             management_request(
                 ManagementCommand::SetSetting {
+                    expected_generation: None,
                     id: SettingId::DestinationKeyboardLayout,
                     target: SettingTarget::Destination(OutputTarget::Wired),
                     value: crate::key_mapping::HostKeyboardLayout::Us as i32,
@@ -3845,6 +3926,7 @@ fn destination_setting_is_persisted_and_releases_current_input() {
         .handle_input::<16, 16, 2>(
             management_request(
                 ManagementCommand::SetSetting {
+                    expected_generation: None,
                     id: SettingId::DestinationKeyboardLayout,
                     target: SettingTarget::Destination(OutputTarget::Ble(HostId(1))),
                     value: 1,
@@ -3964,6 +4046,7 @@ fn destination_remap_releases_multiple_keyboards_in_one_report() {
         .handle_input::<3, 8, 2>(
             management_request(
                 ManagementCommand::SetSetting {
+                    expected_generation: None,
                     id: SettingId::DestinationKeyboardLayout,
                     target: SettingTarget::Destination(OutputTarget::Ble(HostId(1))),
                     value: crate::key_mapping::HostKeyboardLayout::Us as i32,
@@ -3997,6 +4080,7 @@ fn unchanged_destination_metadata_does_not_write_flash() {
         .handle_input::<8, 8, 2>(
             management_request(
                 ManagementCommand::SetSetting {
+                    expected_generation: None,
                     id: SettingId::DestinationPlatform,
                     target: SettingTarget::Destination(OutputTarget::Ble(HostId(1))),
                     value: crate::key_mapping::HostPlatform::Generic as i32,
@@ -4055,6 +4139,7 @@ fn destination_platform_metadata_does_not_interrupt_current_input() {
         .handle_input::<16, 16, 2>(
             management_request(
                 ManagementCommand::SetSetting {
+                    expected_generation: None,
                     id: SettingId::DestinationPlatform,
                     target: SettingTarget::Destination(OutputTarget::Ble(HostId(1))),
                     value: crate::key_mapping::HostPlatform::MacOs as i32,
@@ -4157,7 +4242,10 @@ fn exercise_usb_f14_shortcut(
     }
     owner
         .process_input(management_request(
-            ManagementCommand::SetWiredHostLink { ble_host: linked },
+            ManagementCommand::SetWiredHostLink {
+                expected_generation: None,
+                ble_host: linked,
+            },
             1,
         ))
         .unwrap();
@@ -4172,6 +4260,7 @@ fn exercise_usb_f14_shortcut(
     let set_f14 = |profile, request_id| {
         management_request(
             ManagementCommand::SetSetting {
+                expected_generation: None,
                 id: SettingId::TargetSwitchShortcut,
                 target: SettingTarget::Input(profile),
                 value: 0x69,
@@ -4229,6 +4318,7 @@ fn exercise_usb_f14_shortcut(
         owner
             .process_input(management_request(
                 ManagementCommand::SetSetting {
+                    expected_generation: None,
                     id: SettingId::DestinationKeyboardLayout,
                     target: SettingTarget::Destination(OutputTarget::Wired),
                     value: crate::key_mapping::HostKeyboardLayout::Us as i32,
@@ -4273,6 +4363,7 @@ fn exercise_usb_f14_shortcut(
             owner
                 .process_input(management_request(
                     ManagementCommand::SetSetting {
+                        expected_generation: None,
                         id: SettingId::DestinationKeyboardLayout,
                         target: SettingTarget::Destination(OutputTarget::Wired),
                         value: crate::key_mapping::HostKeyboardLayout::Passthrough as i32,
@@ -4427,6 +4518,7 @@ fn input_setting_change_releases_held_state_and_resets_the_device() {
         .handle_input::<16, 16, 2>(
             management_request(
                 ManagementCommand::SetSetting {
+                    expected_generation: None,
                     id: SettingId::PhysicalKeyboardLayout,
                     target: SettingTarget::Input(profile),
                     value: 1,
@@ -4635,6 +4727,8 @@ fn long_press_pairs_first_unregistered_host_without_replacing_active_bond() {
     storage.last_active_host = Some(HostId(1));
     storage
         .push_host(StoredHostProfile {
+            bond_generation: None,
+            automatic_name: false,
             host_id: HostId(1),
             bonded: true,
             reconnect_paused: false,
@@ -5067,4 +5161,219 @@ fn keyboard_input(key: KeyUsage) -> crate::input::StandardInputFrame {
         mouse: None,
         consumer: None,
     }
+}
+
+fn wired_management_reply(
+    owner: &mut crate::DefaultRuntimeOwner,
+    command: ManagementCommand,
+) -> ManagementResponse {
+    owner
+        .process_input(management_request(command, 1))
+        .unwrap()
+        .device
+        .iter()
+        .find_map(|command| {
+            if let DeviceTaskCommand::ManagementResponse(response) = command {
+                Some(*response)
+            } else {
+                None
+            }
+        })
+        .expect("wired management response")
+}
+
+#[test]
+fn automatic_slot_writes_reject_a_replaced_bond_even_after_storage_restore() {
+    let host_id = HostId(2);
+    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let pair = || {
+        RuntimeInput::BridgeEvent(BridgeEvent::HostSecurityChanged {
+            host_id,
+            encrypted: true,
+            bonded: true,
+            bond: None,
+        })
+    };
+    let generation = |owner: &mut crate::DefaultRuntimeOwner| {
+        let response = wired_management_reply(owner, ManagementCommand::GetBondState);
+        let ManagementResponsePayload::BondState(state) = response.payload else {
+            panic!("expected bond state");
+        };
+        state.generation(host_id)
+    };
+
+    owner.process_input(pair()).unwrap();
+    let first = generation(&mut owner).unwrap();
+    owner.process_input(pair()).unwrap();
+    assert_eq!(generation(&mut owner), Some(first));
+
+    let saved = owner.runtime().storage_state().unwrap();
+    let saved = decode_storage_image(&encode_storage_image(&saved).unwrap()).unwrap();
+    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    owner
+        .process_input(RuntimeInput::RestoreStorage(&saved))
+        .unwrap();
+    assert_eq!(generation(&mut owner), Some(first));
+
+    owner
+        .process_input(management_request(
+            ManagementCommand::ForgetHost(host_id),
+            1,
+        ))
+        .unwrap();
+    assert_eq!(generation(&mut owner), None);
+    let saved = owner.runtime().storage_state().unwrap();
+    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    owner
+        .process_input(RuntimeInput::RestoreStorage(&saved))
+        .unwrap();
+    owner.process_input(pair()).unwrap();
+    let second = generation(&mut owner).unwrap();
+    assert_ne!(first, second);
+
+    for command in [
+        ManagementCommand::SetWiredHostLink {
+            ble_host: Some(host_id),
+            expected_generation: Some(first),
+        },
+        ManagementCommand::SetBondHostName(crate::ManagementBondHostName::new(
+            first,
+            ManagementHostName::from_ascii("Stale").unwrap(),
+        )),
+        ManagementCommand::SetSetting {
+            id: SettingId::DestinationPlatform,
+            target: SettingTarget::Destination(OutputTarget::Ble(host_id)),
+            value: 3,
+            expected_generation: Some(first),
+        },
+    ] {
+        let response = wired_management_reply(&mut owner, command);
+        assert_eq!(response.result, ManagementResult::BondChanged);
+        assert_eq!(owner.queues().storage_priority(), None);
+    }
+
+    let response = wired_management_reply(
+        &mut owner,
+        ManagementCommand::SetWiredHostLink {
+            ble_host: Some(host_id),
+            expected_generation: Some(second),
+        },
+    );
+    assert_eq!(response.result, ManagementResult::Ok);
+    let ManagementResponsePayload::BondState(state) =
+        wired_management_reply(&mut owner, ManagementCommand::GetBondState).payload
+    else {
+        panic!("expected bond state");
+    };
+    assert_eq!(state.wired_host, Some(host_id));
+    assert_eq!(state.generation(host_id), Some(second));
+}
+
+#[test]
+fn client_session_identifies_the_same_firmware_over_wired_and_bluetooth() {
+    let device_id = [1, 2, 3, 4, 5, 6];
+    let host = HostId(2);
+    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    owner.set_device_id(device_id);
+    owner
+        .process_input(RuntimeInput::BridgeEvent(
+            BridgeEvent::HostSecurityChanged {
+                host_id: host,
+                encrypted: true,
+                bonded: true,
+                bond: None,
+            },
+        ))
+        .unwrap();
+    let ManagementResponsePayload::ClientSession(wired) =
+        wired_management_reply(&mut owner, ManagementCommand::GetClientSession).payload
+    else {
+        panic!("expected wired session");
+    };
+    let command = ManagementCommand::GetClientSession;
+    let queues = owner
+        .process_input(RuntimeInput::ManagementRequest {
+            destination: ManagementDestination::Ble(host),
+            request: ManagementRequest {
+                command,
+                request_id: 2,
+            },
+            now_ms: 1_000,
+        })
+        .unwrap();
+    let ble = queues
+        .status
+        .iter()
+        .find_map(|entry| match entry.management?.response.payload {
+            ManagementResponsePayload::ClientSession(session) => Some(session),
+            _ => None,
+        })
+        .expect("Bluetooth session");
+    assert_eq!(wired.device_id, device_id);
+    assert_eq!(wired.host_id, None);
+    assert_eq!(wired.bond_generation, None);
+    assert_eq!(ble.device_id, device_id);
+    assert_eq!(ble.host_id, Some(host));
+    assert_eq!(ble.bond_generation, crate::BondGeneration::new(1));
+}
+
+#[test]
+fn automatic_host_names_are_refreshable_and_preserve_a_manual_rename() {
+    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let host_id = HostId(1);
+    owner
+        .process_input(RuntimeInput::BridgeEvent(
+            BridgeEvent::HostSecurityChanged {
+                host_id,
+                encrypted: true,
+                bonded: true,
+                bond: None,
+            },
+        ))
+        .unwrap();
+    let read_name = |owner: &mut crate::DefaultRuntimeOwner| {
+        let ManagementResponsePayload::HostInfo(info) =
+            wired_management_reply(owner, ManagementCommand::GetHostInfo(host_id)).payload
+        else {
+            panic!("expected host info");
+        };
+        info
+    };
+    let automatic = |name| {
+        ManagementCommand::SetBondHostName(crate::ManagementBondHostName::new(
+            crate::BondGeneration::new(1).unwrap(),
+            ManagementHostName::from_ascii(name).unwrap(),
+        ))
+    };
+    assert_eq!(
+        wired_management_reply(&mut owner, automatic("desktop")).result,
+        ManagementResult::Ok
+    );
+    let saved = owner.runtime().storage_state().unwrap();
+    let saved = decode_storage_image(&encode_storage_image(&saved).unwrap()).unwrap();
+    owner
+        .process_input(RuntimeInput::RestoreStorage(&saved))
+        .unwrap();
+    assert_eq!(read_name(&mut owner).name_source, 1);
+    assert_eq!(
+        wired_management_reply(&mut owner, automatic("new hostname")).result,
+        ManagementResult::Ok
+    );
+    assert_eq!(read_name(&mut owner).name.as_bytes(), b"new hostname");
+
+    let command = ManagementCommand::SetHostName {
+        host_id,
+        name: ManagementHostName::from_ascii("Work PC").unwrap(),
+    };
+    assert_eq!(
+        wired_management_reply(&mut owner, command).result,
+        ManagementResult::Ok
+    );
+    assert_eq!(
+        wired_management_reply(&mut owner, automatic("desktop")).result,
+        ManagementResult::Unavailable
+    );
+    let manual = read_name(&mut owner);
+    assert_eq!(manual.name.as_bytes(), b"Work PC");
+    assert_eq!(manual.name_source, 2);
 }

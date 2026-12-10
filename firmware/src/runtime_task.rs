@@ -45,6 +45,12 @@ static OWNER: static_cell::ConstStaticCell<DefaultRuntimeOwner> =
 #[embassy_executor::task]
 pub(crate) async fn run(sink: &'static mut ChannelTaskSink) {
     let owner = OWNER.take();
+    owner.set_device_id(
+        esp_hal::efuse::base_mac_address()
+            .as_bytes()
+            .try_into()
+            .unwrap_or_default(),
+    );
     log::info!("firmware: runtime owner task boot");
 
     loop {

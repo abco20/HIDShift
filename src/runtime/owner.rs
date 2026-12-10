@@ -76,6 +76,10 @@ impl<
         }
     }
 
+    pub fn set_device_id(&mut self, id: [u8; 6]) {
+        self.runtime.device_id = id;
+    }
+
     pub const fn runtime(&self) -> &BridgeRuntime<HOSTS, USB_INTERFACES> {
         &self.runtime
     }

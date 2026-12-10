@@ -2,9 +2,9 @@ use std::collections::VecDeque;
 
 use futures_util::StreamExt;
 use hidshift::{
-    HostId, ManagementCommand, ManagementOutputTarget, ManagementOutputTargetStatus,
-    ManagementResponse, ManagementResponsePayload, ManagementResult, ManagementStatus, SettingId,
-    SettingTarget,
+    HostId, ManagementClientSession, ManagementCommand, ManagementOutputTarget,
+    ManagementOutputTargetStatus, ManagementResponse, ManagementResponsePayload, ManagementResult,
+    ManagementStatus,
 };
 use hidshift_client::{
     ActiveTargetChange, ClientSessionTracker, ManagementCache, ManagementClient, host_index,
@@ -21,10 +21,10 @@ use crate::native_bluetooth::{BluetoothManager, NativeBluetooth, NotificationStr
 use crate::native_hid::{NativeHid, NativeHidEvent};
 use crate::native_notification::DesktopNotifier;
 use crate::native_state::{
-    AutomaticRouteSwitch, CompanionSnapshot, ComputerMetadataRegistration, LocalRoutePolicy,
-    NativeConnectionKind, NativePreferences, WiredHostLinkRegistration, exclude_paused_ble_routes,
-    firmware_host_name, load_preferences, local_computer_metadata, retain_registered_local_host,
-    save_preferences, standard_wired_present, standard_wired_ready,
+    AutomaticRouteSwitch, CompanionSnapshot, ComputerSync, ComputerSyncContext, LocalRoutePolicy,
+    NativeConnectionKind, NativePreferences, exclude_paused_ble_routes, firmware_host_name,
+    load_preferences, local_computer_metadata, save_preferences, standard_wired_present,
+    standard_wired_ready,
 };
 
 mod management;
@@ -73,21 +73,20 @@ type Reply = oneshot::Sender<Result<ManagementResponse, String>>;
 struct QueuedRequest {
     command: ManagementCommand,
     fresh: bool,
-    internal: bool,
-    reply: Reply,
+    computer_sync: bool,
+    reply: Option<Reply>,
     automatic_route: Option<AutomaticRouteSwitch>,
 }
 
 #[derive(Default)]
 struct HostNames {
     values: [Option<String>; 4],
-    manually_named: [bool; 4],
     loaded: [bool; 4],
 }
 
 /// Fails every queued request; callers hold their replies until answered.
 fn reject_requests(queued: &mut VecDeque<QueuedRequest>, error: &str) {
-    for QueuedRequest { reply, .. } in queued.drain(..) {
+    for reply in queued.drain(..).filter_map(|request| request.reply) {
         let _ = reply.send(Err(error.into()));
     }
 }
@@ -106,7 +105,7 @@ pub struct CompanionActor {
     queued: VecDeque<QueuedRequest>,
     cache: ManagementCache,
     host_names: HostNames,
-    computer_target_links: bool,
+    computer_sync: ComputerSync,
     reconnect_deadline: Option<tokio::time::Instant>,
     reconnect_backoff: ReconnectBackoff,
     request_deadline: Option<tokio::time::Instant>,
@@ -116,11 +115,7 @@ pub struct CompanionActor {
     status: Option<ManagementStatus>,
     output_status: Option<ManagementOutputTargetStatus>,
     computer_metadata: LocalComputerMetadata,
-    local_ble_host: Option<HostId>,
     local_wired_present: bool,
-    host_name_write_attempted: Option<HostId>,
-    wired_host_link: WiredHostLinkRegistration,
-    computer_metadata_registration: ComputerMetadataRegistration,
     route_policy: LocalRoutePolicy,
     auto_notification: Option<AutomaticRouteSwitch>,
     preferences: NativePreferences,
@@ -131,7 +126,8 @@ pub struct CompanionActor {
     usb_probe: Option<tokio::task::JoinHandle<Result<NativeHid, String>>>,
     pending_usb: Option<NativeHid>,
     wired_probe: Option<tokio::task::JoinHandle<Result<bool, hidapi::HidError>>>,
-    ble_identity_probe: Option<tokio::task::JoinHandle<Result<Option<HostId>, String>>>,
+    ble_identity_probe:
+        Option<tokio::task::JoinHandle<Result<Option<ManagementClientSession>, String>>>,
     identity_probe_due: tokio::time::Instant,
 }
 
@@ -186,7 +182,7 @@ impl CompanionActor {
             queued: VecDeque::new(),
             cache: ManagementCache::default(),
             host_names: HostNames::default(),
-            computer_target_links: false,
+            computer_sync: ComputerSync::default(),
             reconnect_deadline: None,
             reconnect_backoff: ReconnectBackoff::new(),
             request_deadline: None,
@@ -196,11 +192,7 @@ impl CompanionActor {
             status: None,
             output_status: None,
             computer_metadata: local_computer_metadata(),
-            local_ble_host: None,
             local_wired_present: false,
-            host_name_write_attempted: None,
-            wired_host_link: WiredHostLinkRegistration::default(),
-            computer_metadata_registration: ComputerMetadataRegistration::default(),
             route_policy: LocalRoutePolicy::default(),
             auto_notification: None,
             preferences,
@@ -256,7 +248,7 @@ impl CompanionActor {
                             continue;
                         }
                         self.cancel_queued_automatic_selection(command);
-                        self.queued.push_back(QueuedRequest { command, fresh, internal: false, reply, automatic_route: None });
+                        self.queued.push_back(QueuedRequest { command, fresh, computer_sync: false, reply: Some(reply), automatic_route: None });
                         self.start_next().await;
                     }
                     Some(ActorCommand::Shutdown) | None => break,
@@ -274,10 +266,14 @@ impl CompanionActor {
                     let _ = self.connect().await;
                 },
                 _ = async { tokio::time::sleep_until(self.request_deadline.expect("guarded")).await }, if self.request_deadline.is_some() => {
-                    if let Some(request) = self.current_request.take() {
-                        let _ = request.reply.send(Err("management request timed out".into()));
+                    if self.current_request.as_ref().is_some_and(|request| request.computer_sync) {
+                        self.complete_request(Err("management request timed out".into())).await;
+                    } else {
+                        if let Some(request) = self.current_request.take() {
+                            request.reply(Err("management request timed out".into()));
+                        }
+                        self.disconnect();
                     }
-                    self.disconnect();
                 }
                 result = async { self.request_write.as_mut().expect("guarded").await }, if self.request_write.is_some() => {
                     self.request_write = None;
@@ -300,6 +296,7 @@ impl CompanionActor {
                         self.disconnect();
                     }
                     self.start_maintenance_probes();
+                    self.start_next().await;
                 },
                 result = async { self.usb_probe.as_mut().expect("guarded").await }, if self.usb_probe.is_some() => {
                     self.usb_probe = None;
@@ -311,8 +308,7 @@ impl CompanionActor {
                     self.wired_probe = None;
                     if let Ok(Ok(present)) = result && self.local_wired_present != present {
                         self.local_wired_present = present;
-                        self.maybe_register_wired_host_link();
-                        self.maybe_sync_local_computer_metadata();
+                        self.computer_sync.refresh(tokio::time::Instant::now());
                         self.reconcile_local_route();
                         self.publish_snapshot();
                         self.start_next().await;
@@ -320,12 +316,14 @@ impl CompanionActor {
                 }
                 result = async { self.ble_identity_probe.as_mut().expect("guarded").await }, if self.ble_identity_probe.is_some() => {
                     self.ble_identity_probe = None;
+                    let previous = self.computer_sync.identity();
                     match result {
-                        Ok(Ok(Some(host))) => {
-                            self.set_local_ble_host(host);
+                        Ok(Ok(Some(session))) if self.computer_sync.observe_probe(session, tokio::time::Instant::now()) => {
+                            self.observe_computer_identity_change(previous != self.computer_sync.identity());
                             self.start_next().await;
                         }
-                        _ => self.identity_probe_due = tokio::time::Instant::now() + core::time::Duration::from_secs(30),
+                        Ok(Err(error)) => eprintln!("Bluetooth identity probe: {error}"),
+                        _ => {}
                     }
                 }
             }
@@ -404,17 +402,14 @@ impl CompanionActor {
 
     async fn initialize_connection(&mut self) {
         self.connection_revision = self.connection_revision.wrapping_add(1);
-        self.wired_host_link.reset();
-        self.computer_metadata_registration.reset();
-        self.computer_target_links = false;
+        let candidate = self.computer_sync.identity();
+        self.computer_sync.transport_changed(candidate);
+        self.identity_probe_due = tokio::time::Instant::now();
         self.cache = ManagementCache::default();
         self.status = None;
         self.output_status = None;
         self.auto_notification = None;
         self.host_names = Default::default();
-        self.host_name_write_attempted = None;
-        self.push_internal(ManagementCommand::GetClientSession);
-        self.push_internal(ManagementCommand::GetSchema);
         self.queue_summary().await;
     }
 
@@ -440,6 +435,10 @@ impl CompanionActor {
             status: self
                 .status
                 .map(|value| snapshot_response(ManagementResponsePayload::Status(value))),
+            bond_state: self
+                .cache
+                .bond_state()
+                .map(|state| snapshot_response(ManagementResponsePayload::BondState(state))),
             output_status: self.output_status.map(|value| {
                 snapshot_response(ManagementResponsePayload::OutputTargetStatus(value))
             }),
@@ -477,7 +476,7 @@ impl CompanionActor {
 
     fn local_computer_identity(&self) -> LocalComputerIdentity {
         LocalComputerIdentity {
-            ble_host: self.local_ble_host,
+            ble_host: self.local_ble_host(),
             wired: self.local_wired(),
         }
     }
@@ -500,14 +499,15 @@ impl CompanionActor {
             self.wired_probe = Some(tokio::task::spawn_blocking(standard_wired_present));
         }
         if self.usb_connected()
-            && self.local_ble_host.is_none()
             && self.ble_identity_probe.is_none()
             && tokio::time::Instant::now() >= self.identity_probe_due
+            && let Some(device) = self.computer_sync.probe_device()
         {
             self.identity_probe_due =
-                tokio::time::Instant::now() + core::time::Duration::from_secs(30);
+                tokio::time::Instant::now() + core::time::Duration::from_secs(10);
             self.ble_identity_probe = Some(tokio::spawn(NativeBluetooth::probe_local_host(
                 self.bluetooth.clone(),
+                device,
             )));
         }
     }
@@ -526,29 +526,28 @@ impl CompanionActor {
         self.publish_snapshot();
     }
 
-    fn set_local_ble_host(&mut self, host: HostId) {
-        if self.local_ble_host == Some(host) {
-            return;
-        }
-        self.local_ble_host = Some(host);
-        self.host_name_write_attempted = None;
-        self.maybe_write_local_host_name();
-        self.maybe_register_wired_host_link();
-        self.maybe_sync_local_computer_metadata();
-        self.reconcile_local_route();
-        self.publish_snapshot();
+    fn local_ble_host(&self) -> Option<HostId> {
+        self.computer_sync.identity().map(|bond| bond.host)
     }
 
-    fn observe_local_host_registration(&mut self, status: ManagementStatus) {
-        let previous = self.local_ble_host;
-        self.local_ble_host = retain_registered_local_host(status, self.local_ble_host);
-        if previous.is_none() || self.local_ble_host.is_some() {
-            return;
+    fn computer_sync_context(&self) -> ComputerSyncContext {
+        ComputerSyncContext {
+            usb: self.usb_connected(),
+            wired: self.usb_connected() && self.local_wired_present,
+            name: firmware_host_name(&self.computer_metadata.name),
+            platform: self.computer_metadata.platform as i32,
         }
-        self.host_name_write_attempted = None;
-        self.wired_host_link.reset();
-        self.computer_metadata_registration.reset();
-        self.identity_probe_due = tokio::time::Instant::now();
+    }
+
+    fn observe_computer_identity_change(&mut self, changed: bool) {
+        if changed {
+            self.queued
+                .retain(|request| request.automatic_route.is_none());
+            self.auto_notification = None;
+            self.identity_probe_due = tokio::time::Instant::now();
+            self.reconcile_local_route();
+            self.publish_snapshot();
+        }
     }
 
     fn cancel_queued_automatic_selection(&mut self, command: ManagementCommand) {
@@ -576,7 +575,7 @@ impl CompanionActor {
         let route = if self.local_wired() {
             Some(DestinationRoute::Wired)
         } else {
-            self.local_ble_host.map(DestinationRoute::Ble)
+            self.local_ble_host().map(DestinationRoute::Ble)
         };
         let Some(route) = route else { return };
         self.queue_internal(select_destination_command(route)).await;
@@ -584,54 +583,6 @@ impl CompanionActor {
 
     async fn select_destination(&mut self, route: DestinationRoute) {
         self.queue_internal(select_destination_command(route)).await;
-    }
-
-    fn maybe_write_local_host_name(&mut self) {
-        let Some(host) = self.local_ble_host else {
-            return;
-        };
-        if self.host_name_write_attempted == Some(host) {
-            return;
-        }
-        if let Some(command) = self
-            .host_names
-            .initial_name_command(host, &self.computer_metadata.name)
-        {
-            self.host_name_write_attempted = Some(host);
-            self.push_internal(command);
-        }
-    }
-
-    fn maybe_register_wired_host_link(&mut self) {
-        let Some(host) = self.wired_host_link.next(
-            self.computer_target_links,
-            self.local_wired_present,
-            self.local_ble_host,
-        ) else {
-            return;
-        };
-        self.push_internal(ManagementCommand::SetWiredHostLink {
-            ble_host: Some(host),
-        });
-    }
-
-    fn maybe_sync_local_computer_metadata(&mut self) {
-        if !self.cache.settings_schema_matches() {
-            return;
-        }
-        let computer = self.local_computer();
-        for target in self
-            .computer_metadata_registration
-            .pending_platform_targets(&computer)
-            .into_iter()
-            .flatten()
-        {
-            self.push_internal(ManagementCommand::SetSetting {
-                id: SettingId::DestinationPlatform,
-                target: SettingTarget::Destination(target),
-                value: computer.metadata.platform as i32,
-            });
-        }
     }
 
     fn reconcile_local_route(&mut self) {
@@ -655,7 +606,7 @@ impl CompanionActor {
             .status
             .map_or(output, |status| exclude_paused_ble_routes(output, status));
         let local = LocalComputerIdentity {
-            ble_host: self.local_ble_host,
+            ble_host: self.local_ble_host(),
             wired: self.local_wired_present,
         };
         let Some(switch) = self.route_policy.reconcile(output, local) else {
@@ -704,8 +655,12 @@ impl CompanionActor {
         self.client.cancel();
         self.request_deadline = None;
         self.cancel_exchange_io();
-        if let Some(request) = self.current_request.take() {
-            let _ = request.reply.send(Err("disconnected".into()));
+        if let Some(reply) = self
+            .current_request
+            .take()
+            .and_then(|request| request.reply)
+        {
+            let _ = reply.send(Err("disconnected".into()));
         }
         reject_requests(&mut self.queued, "disconnected");
         if was_connected {
@@ -716,8 +671,10 @@ impl CompanionActor {
         self.output_status = None;
         self.host_names = Default::default();
         self.auto_notification = None;
-        self.wired_host_link.reset();
-        self.computer_metadata_registration.reset();
+        self.computer_sync.transport_changed(None);
+        if let Some(probe) = self.ble_identity_probe.take() {
+            probe.abort();
+        }
         self.publish_snapshot();
     }
 }
@@ -780,8 +737,8 @@ mod tests {
             queued.push_back(QueuedRequest {
                 command,
                 fresh: false,
-                internal: false,
-                reply,
+                computer_sync: false,
+                reply: Some(reply),
                 automatic_route: None,
             });
             receivers.push(receiver);

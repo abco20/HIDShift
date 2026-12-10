@@ -1,15 +1,15 @@
 use super::settings_batch::SETTINGS_BATCH_PAYLOAD_LEN;
 use super::{
     MANAGEMENT_HOST_NAME_LEN, MANAGEMENT_PROTOCOL_VERSION, MANAGEMENT_REQUEST_LEN,
-    MANAGEMENT_RESPONSE_LEN, ManagementClientSession, ManagementCommand, ManagementDiagnostics,
-    ManagementHistoryEvent, ManagementHostInfo, ManagementHostName, ManagementHostStatus,
-    ManagementHostTiming, ManagementMirrorCandidate, ManagementOutputTarget,
-    ManagementOutputTargetStatus, ManagementProtocolError, ManagementRequest, ManagementResponse,
-    ManagementResponsePayload, ManagementResult, ManagementSchema, ManagementSetting,
-    ManagementSettingsBatch, ManagementStatus, ManagementUsbDevice, ManagementUsbPresentationKind,
-    ManagementUsbStatus,
+    MANAGEMENT_RESPONSE_LEN, ManagementBondHostName, ManagementBondState, ManagementClientSession,
+    ManagementCommand, ManagementDiagnostics, ManagementHistoryEvent, ManagementHostInfo,
+    ManagementHostName, ManagementHostStatus, ManagementHostTiming, ManagementMirrorCandidate,
+    ManagementOutputTarget, ManagementOutputTargetStatus, ManagementProtocolError,
+    ManagementRequest, ManagementResponse, ManagementResponsePayload, ManagementResult,
+    ManagementSchema, ManagementSetting, ManagementSettingsBatch, ManagementStatus,
+    ManagementUsbDevice, ManagementUsbPresentationKind, ManagementUsbStatus,
 };
-use crate::ids::HostId;
+use crate::ids::{BondGeneration, HostId};
 use crate::input_profile::InputProfileId;
 use crate::output_target::{OutputTarget, OutputTargetAvailability};
 use crate::settings::{SettingId, SettingTarget};
@@ -39,6 +39,7 @@ const OP_ENTER_DEVICE_UPDATE_MODE: u8 = 0x16;
 const OP_GET_SETTINGS_BATCH: u8 = 0x17;
 const OP_DISCONNECT_HOST: u8 = 0x18;
 const OP_CONNECT_HOST: u8 = 0x19;
+const OP_GET_BOND_STATE: u8 = 0x1a;
 
 const PAYLOAD_NONE: u8 = 0;
 const PAYLOAD_STATUS: u8 = 1;
@@ -61,9 +62,23 @@ const HISTORY_PAYLOAD_LEN: u8 = 15;
 const SCHEMA_PAYLOAD_LEN: u8 = 8;
 const SETTING_PAYLOAD_LEN: u8 = 8;
 const HOST_TIMING_PAYLOAD_LEN: u8 = 10;
-const CLIENT_SESSION_PAYLOAD_LEN: u8 = 1;
+const CLIENT_SESSION_PAYLOAD_LEN: u8 = 10;
+const PAYLOAD_BOND_STATE: u8 = 13;
+const BOND_STATE_PAYLOAD_LEN: u8 = 13;
 const OUTPUT_TARGET_STATUS_PAYLOAD_LEN: u8 = 14;
 const MIRROR_CANDIDATE_PAYLOAD_LEN: u8 = 15;
+
+fn decode_generation_guard(
+    bytes: &[u8],
+) -> Result<Option<BondGeneration>, ManagementProtocolError> {
+    match bytes {
+        [] => Ok(None),
+        [_, _, _] => BondGeneration::decode(bytes)
+            .map(Some)
+            .ok_or(ManagementProtocolError::InvalidArgument),
+        _ => Err(ManagementProtocolError::InvalidArgument),
+    }
+}
 
 impl ManagementRequest {
     pub fn decode(bytes: &[u8]) -> Result<Self, ManagementProtocolError> {
@@ -93,6 +108,7 @@ impl ManagementRequest {
             (OP_GET_DIAGNOSTICS, []) => ManagementCommand::GetDiagnostics,
             (OP_GET_HOST_TIMING, [host]) => ManagementCommand::GetHostTiming(HostId(*host)),
             (OP_GET_CLIENT_SESSION, []) => ManagementCommand::GetClientSession,
+            (OP_GET_BOND_STATE, []) => ManagementCommand::GetBondState,
             (OP_SELECT_OUTPUT_TARGET, [kind, id]) => {
                 ManagementCommand::SelectOutputTarget(ManagementOutputTarget::decode(*kind, *id)?)
             }
@@ -108,13 +124,21 @@ impl ManagementRequest {
                 crate::interchip::DeviceUpdateMode::decode(payload)
                     .map_err(|_| ManagementProtocolError::InvalidArgument)?,
             ),
-            (OP_SET_WIRED_HOST_LINK, [host]) => ManagementCommand::SetWiredHostLink {
-                ble_host: match *host {
+            (OP_SET_WIRED_HOST_LINK, [host, guard @ ..]) => {
+                let ble_host = match *host {
                     0 => None,
                     id @ 1..=4 => Some(HostId(id)),
                     _ => return Err(ManagementProtocolError::InvalidArgument),
-                },
-            },
+                };
+                let expected_generation = decode_generation_guard(guard)?;
+                if expected_generation.is_some() && ble_host.is_none() {
+                    return Err(ManagementProtocolError::InvalidArgument);
+                }
+                ManagementCommand::SetWiredHostLink {
+                    ble_host,
+                    expected_generation,
+                }
+            }
             (OP_GET_HISTORY, [index]) => ManagementCommand::GetHistory { index: *index },
             (OP_GET_SCHEMA, []) => ManagementCommand::GetSchema,
             (OP_GET_SETTING, [id_low, id_high, scope, target]) => ManagementCommand::GetSetting {
@@ -128,12 +152,20 @@ impl ManagementRequest {
                     start_index: *start_index,
                 }
             }
-            (OP_SET_SETTING, [id_low, id_high, scope, target, value @ ..]) if value.len() == 4 => {
+            (OP_SET_SETTING, [id_low, id_high, scope, target, a, b, c, d, guard @ ..]) => {
+                let target = decode_setting_target(*scope, *target)?;
+                let expected_generation = decode_generation_guard(guard)?;
+                if expected_generation.is_some()
+                    && !matches!(target, SettingTarget::Destination(OutputTarget::Ble(_)))
+                {
+                    return Err(ManagementProtocolError::InvalidArgument);
+                }
                 ManagementCommand::SetSetting {
                     id: SettingId::from_u16(u16::from_le_bytes([*id_low, *id_high]))
                         .ok_or(ManagementProtocolError::InvalidArgument)?,
-                    target: decode_setting_target(*scope, *target)?,
-                    value: i32::from_le_bytes([value[0], value[1], value[2], value[3]]),
+                    target,
+                    value: i32::from_le_bytes([*a, *b, *c, *d]),
+                    expected_generation,
                 }
             }
             (OP_SET_HOST_NAME, payload) if payload.len() == 2 + MANAGEMENT_HOST_NAME_LEN => {
@@ -148,6 +180,16 @@ impl ManagementRequest {
                     host_id: HostId(payload[0]),
                     name,
                 }
+            }
+            (OP_SET_HOST_NAME, [g0, g1, g2, text @ ..])
+                if text.len() == MANAGEMENT_HOST_NAME_LEN =>
+            {
+                let mut bytes = [0; MANAGEMENT_HOST_NAME_LEN];
+                bytes.copy_from_slice(text);
+                ManagementCommand::SetBondHostName(ManagementBondHostName::decode(
+                    [*g0, *g1, *g2],
+                    bytes,
+                )?)
             }
             (
                 OP_GET_STATUS
@@ -164,7 +206,8 @@ impl ManagementRequest {
                 | OP_GET_SETTINGS_BATCH
                 | OP_SET_SETTING
                 | OP_GET_HOST_TIMING
-                | OP_GET_CLIENT_SESSION,
+                | OP_GET_CLIENT_SESSION
+                | OP_GET_BOND_STATE,
                 _,
             ) => {
                 return Err(ManagementProtocolError::InvalidArgument);
@@ -221,6 +264,7 @@ impl ManagementRequest {
                 encode_host_command(&mut bytes, OP_GET_HOST_TIMING, host_id)
             }
             ManagementCommand::GetClientSession => bytes[2] = OP_GET_CLIENT_SESSION,
+            ManagementCommand::GetBondState => bytes[2] = OP_GET_BOND_STATE,
             ManagementCommand::SelectOutputTarget(target) => {
                 bytes[2] = OP_SELECT_OUTPUT_TARGET;
                 bytes[3] = 2;
@@ -240,10 +284,17 @@ impl ManagementRequest {
                 bytes[4] = candidate.0;
             }
             ManagementCommand::ClearMirrorTarget => bytes[2] = OP_CLEAR_MIRROR_TARGET,
-            ManagementCommand::SetWiredHostLink { ble_host } => {
+            ManagementCommand::SetWiredHostLink {
+                ble_host,
+                expected_generation,
+            } => {
                 bytes[2] = OP_SET_WIRED_HOST_LINK;
                 bytes[3] = 1;
                 bytes[4] = ble_host.map_or(0, |host| host.0);
+                if expected_generation.is_some() {
+                    bytes[3] += 3;
+                    BondGeneration::encode(expected_generation, &mut bytes[5..8]);
+                }
             }
             ManagementCommand::EnterDeviceUpdateMode(mode) => {
                 bytes[2] = OP_ENTER_DEVICE_UPDATE_MODE;
@@ -271,12 +322,21 @@ impl ManagementRequest {
                 encode_setting_target(&mut bytes[4..6], target);
                 bytes[6] = start_index;
             }
-            ManagementCommand::SetSetting { id, target, value } => {
+            ManagementCommand::SetSetting {
+                id,
+                target,
+                value,
+                expected_generation,
+            } => {
                 bytes[2] = OP_SET_SETTING;
                 bytes[3] = 8;
                 bytes[4..6].copy_from_slice(&(id as u16).to_le_bytes());
                 encode_setting_target(&mut bytes[6..8], target);
                 bytes[8..12].copy_from_slice(&value.to_le_bytes());
+                if expected_generation.is_some() {
+                    bytes[3] += 3;
+                    BondGeneration::encode(expected_generation, &mut bytes[12..15]);
+                }
             }
             ManagementCommand::SetHostName { host_id, name } => {
                 bytes[2] = OP_SET_HOST_NAME;
@@ -284,6 +344,12 @@ impl ManagementRequest {
                 bytes[4] = host_id.0;
                 bytes[5] = name.len;
                 bytes[6..6 + MANAGEMENT_HOST_NAME_LEN].copy_from_slice(&name.bytes);
+            }
+            ManagementCommand::SetBondHostName(update) => {
+                bytes[2] = OP_SET_HOST_NAME;
+                bytes[3] = (3 + MANAGEMENT_HOST_NAME_LEN) as u8;
+                let (generation, name) = bytes[4..19].split_at_mut(3);
+                update.encode(generation, name);
             }
         }
         bytes
@@ -322,7 +388,12 @@ impl ManagementResponse {
                 bytes[3] = PAYLOAD_HOST_INFO;
                 bytes[4] = HOST_INFO_PAYLOAD_LEN;
                 bytes[5] = info.host_id.0;
-                bytes[6] = info.status.bits() | ((info.name_source & 0x03) << 4);
+                let source = match info.name_source {
+                    1 => 0x40,
+                    2 => 0x20,
+                    _ => 0,
+                };
+                bytes[6] = info.status.bits() | source;
                 bytes[7] = info.name.len;
                 bytes[8..20].copy_from_slice(&info.name.bytes);
             }
@@ -404,6 +475,20 @@ impl ManagementResponse {
                 bytes[3] = PAYLOAD_CLIENT_SESSION;
                 bytes[4] = CLIENT_SESSION_PAYLOAD_LEN;
                 bytes[5] = option_host_id(session.host_id);
+                bytes[6..12].copy_from_slice(&session.device_id);
+                BondGeneration::encode(session.bond_generation, &mut bytes[12..15]);
+            }
+            ManagementResponsePayload::BondState(state) => {
+                bytes[3] = PAYLOAD_BOND_STATE;
+                bytes[4] = BOND_STATE_PAYLOAD_LEN;
+                bytes[5] = option_host_id(state.wired_host);
+                for (generation, chunk) in state
+                    .generations
+                    .into_iter()
+                    .zip(bytes[6..18].chunks_exact_mut(3))
+                {
+                    BondGeneration::encode(generation, chunk);
+                }
             }
             ManagementResponsePayload::OutputTargetStatus(status) => {
                 bytes[3] = PAYLOAD_OUTPUT_TARGET_STATUS;
@@ -479,7 +564,11 @@ impl ManagementResponse {
                 ManagementResponsePayload::HostInfo(ManagementHostInfo {
                     host_id: HostId(bytes[5]),
                     status: ManagementHostStatus::from_bits(bytes[6]),
-                    name_source: (bytes[6] >> 4) & 0x03,
+                    name_source: if bytes[6] & 0x20 != 0 {
+                        2
+                    } else {
+                        u8::from(bytes[6] & 0x40 != 0)
+                    },
                     name: ManagementHostName::from_parts(bytes[7], name)?,
                 })
             }
@@ -578,6 +667,25 @@ impl ManagementResponse {
             (PAYLOAD_CLIENT_SESSION, CLIENT_SESSION_PAYLOAD_LEN) => {
                 ManagementResponsePayload::ClientSession(ManagementClientSession {
                     host_id: decode_optional_host(bytes[5]),
+                    device_id: bytes[6..12]
+                        .try_into()
+                        .map_err(|_| ManagementProtocolError::InvalidLength)?,
+                    bond_generation: BondGeneration::decode(&bytes[12..15]),
+                })
+            }
+            (PAYLOAD_CLIENT_SESSION, 1) => {
+                ManagementResponsePayload::ClientSession(ManagementClientSession {
+                    host_id: decode_optional_host(bytes[5]),
+                    device_id: [0; 6],
+                    bond_generation: None,
+                })
+            }
+            (PAYLOAD_BOND_STATE, BOND_STATE_PAYLOAD_LEN) => {
+                ManagementResponsePayload::BondState(ManagementBondState {
+                    wired_host: decode_optional_host(bytes[5]),
+                    generations: core::array::from_fn(|index| {
+                        BondGeneration::decode(&bytes[6 + index * 3..])
+                    }),
                 })
             }
             (PAYLOAD_OUTPUT_TARGET_STATUS, OUTPUT_TARGET_STATUS_PAYLOAD_LEN) => {
@@ -653,6 +761,7 @@ impl ManagementResult {
             6 => Ok(Self::InvalidSetting),
             7 => Ok(Self::NotFound),
             8 => Ok(Self::Unavailable),
+            9 => Ok(Self::BondChanged),
             _ => Err(ManagementProtocolError::InvalidArgument),
         }
     }

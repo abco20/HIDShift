@@ -52,7 +52,7 @@ async fn next_snapshot() -> (StorageState, StoragePersistPriority) {
 pub async fn storage_command_task(
     factory_reset: Receiver<'static, CriticalSectionRawMutex, (), 1>,
     runtime_input: crate::runtime_task::ControlSender,
-    ble_restore: Sender<'static, CriticalSectionRawMutex, Option<StorageState>, 1>,
+    ble_restore: Sender<'static, CriticalSectionRawMutex, Option<&'static StorageState>, 1>,
     flash: FLASH<'static>,
 ) {
     let mut backend = new_storage_backend(flash);
@@ -62,18 +62,22 @@ pub async fn storage_command_task(
 
     let backend_health = backend.health();
     let mut reported_storage_health = backend_health;
-    runtime_input
-        .send(ControlMessage::StorageHealthChanged(backend_health))
-        .await;
     let restored_state = restore_latest_storage_state(&backend);
-    ble_restore.send(restored_state.clone()).await;
+    let have_restored_state = restored_state.is_some();
     let state = restored_state.unwrap_or_else(|| {
         log::info!("firmware: storage empty; restoring default wired target");
         StorageState::new(0)
     });
-    let stored = RESTORED_STORAGE.init(state);
+    // The two executors consume the same immutable boot snapshot.
+    let stored: &'static StorageState = RESTORED_STORAGE.init(state);
+    ble_restore
+        .send(have_restored_state.then_some(stored))
+        .await;
     runtime_input
         .send(ControlMessage::RestoreStorage(stored))
+        .await;
+    runtime_input
+        .send(ControlMessage::StorageHealthChanged(backend_health))
         .await;
     loop {
         let action = StorageTaskPolicy::next_action(&persistence, Instant::now().as_millis());

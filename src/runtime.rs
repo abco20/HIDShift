@@ -54,8 +54,9 @@ pub const RUNTIME_HOSTS_MAX: usize = STORED_HOSTS_MAX;
 pub const RUNTIME_USB_INTERFACES_MAX: usize = crate::bridge::BRIDGE_USB_HID_INTERFACES_MAX;
 pub const RUNTIME_HISTORY_CAPACITY: usize = 16;
 pub const RELEASE_REPORTS_MAX: usize = 3;
-pub const USB_LED_ACTIONS_MAX: usize = RUNTIME_USB_INTERFACES_MAX;
-pub const TARGET_CONTROL_ACTIONS_MAX: usize = 4;
+const USB_LED_ACTIONS_MAX: usize = RUNTIME_USB_INTERFACES_MAX;
+// Switching to Wired can release both endpoints, activate the presentation and persist the PC.
+const TARGET_CONTROL_ACTIONS_MAX: usize = RELEASE_REPORTS_MAX + 2;
 pub const RUNTIME_BRIDGE_ACTION_CAPACITY: usize =
     RELEASE_REPORTS_MAX + USB_LED_ACTIONS_MAX + TARGET_CONTROL_ACTIONS_MAX + 1;
 pub const RUNTIME_COMMAND_CAPACITY: usize = RUNTIME_BRIDGE_ACTION_CAPACITY + 1;
@@ -215,6 +216,7 @@ impl RuntimeInput<'_> {
 pub struct BridgeRuntime<const HOSTS: usize, const USB_INTERFACES: usize> {
     bridge: Bridge<HOSTS, USB_INTERFACES>,
     storage_generation: u32,
+    device_id: [u8; 6],
     global_settings: GlobalSettings,
     input_profiles: InputProfileRegistry,
     wired_mapping: DestinationMappingSettings,
@@ -230,6 +232,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         Self {
             bridge: Bridge::new(),
             storage_generation,
+            device_id: [0; 6],
             global_settings: GlobalSettings::DEFAULT,
             input_profiles: InputProfileRegistry::new(),
             wired_mapping: DestinationMappingSettings::DEFAULT,
@@ -278,10 +281,12 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     }
 
     fn sync_data_plane(&mut self) {
-        let selected = self.bridge.state().output_target.selected;
+        let output = self.bridge.state().output_target;
         let route = if let Some(device) = self.active_physical_mirror_source() {
             Some(ActiveRoute::Mirror(device))
-        } else if (self.mirror.presentation_transition_pending && selected == OutputTarget::Wired)
+        } else if (self.mirror.presentation_transition_pending
+            && output.selected == OutputTarget::Wired
+            && !matches!(output.active, Some(OutputTarget::Ble(_))))
             || self.active_mirror_candidate().is_some()
         {
             Some(ActiveRoute::Transitioning)

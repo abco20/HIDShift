@@ -724,7 +724,10 @@ impl<'stack, C: Controller, P: PacketPool> Stack<'stack, C, P> {
     }
 
     #[cfg(feature = "security")]
-    /// Remove a bonded device
+    /// Remove a bonded device from the live host, including while the runner is active.
+    ///
+    /// Disconnect the peer to end any in-flight encryption or pairing. Returns
+    /// [Error::Busy] on a borrow conflict and [Error::NotFound] if already removed.
     pub fn remove_bond_information(&self, identity: Identity) -> Result<(), Error> {
         self.host.connections.security_manager.remove_bond_information(identity)
     }

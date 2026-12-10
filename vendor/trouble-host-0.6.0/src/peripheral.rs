@@ -309,6 +309,14 @@ impl<'d, C: Controller, P: PacketPool> Peripheral<'d, C, P> {
         Ok(())
     }
 
+    /// Wait for a dropped advertiser's disable command to complete.
+    ///
+    /// Await this before changing controller lists used for advertising.
+    /// Drain any pending connection with [Self::try_accept] before advertising again.
+    pub async fn wait_for_advertising_idle(&mut self) {
+        self.stack.host.advertise_command_state.wait_idle().await;
+    }
+
     /// Accept any pending available connection.
     ///
     /// Accepts the next pending connection if there are any.

@@ -5,6 +5,7 @@ mod host_state;
 mod pairing;
 mod state;
 mod target;
+mod target_projection;
 mod usb;
 
 use crate::dataplane::{ActiveRoute, DataPlane, StandardReportReady};
@@ -63,12 +64,12 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
         event: BridgeEvent,
         out: &mut heapless::Vec<BridgeAction, ACTIONS>,
     ) -> Result<(), BridgeError> {
-        self.validate_event(&event, ACTIONS)?;
+        let (_, target_update) = self.prepare_control_event(&event, ACTIONS)?;
         let mut next_actions = heapless::Vec::new();
         match event {
             BridgeEvent::InputFrame(frame) => self.handle_input_frame(frame, &mut next_actions)?,
             event => {
-                self.handle_control_event(event, &mut next_actions)?;
+                self.handle_control_event(event, target_update, &mut next_actions)?;
                 self.configure_data_route(DestinationMappingSettings::DEFAULT, None);
             }
         }

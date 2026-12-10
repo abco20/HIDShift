@@ -1,10 +1,9 @@
 use std::path::PathBuf;
 
 use hidshift::{
-    HostId, HostPlatform, ManagementOutputTarget, ManagementOutputTargetStatus, ManagementStatus,
-    ManagementUsbPresentationKind, OutputTarget, OutputTargetAvailability,
+    HostPlatform, ManagementOutputTarget, ManagementOutputTargetStatus, ManagementStatus,
+    ManagementUsbPresentationKind, OutputTargetAvailability,
 };
-use hidshift_client::host_index;
 use hidshift_manager_ui::{
     DestinationRoute, LocalComputer, LocalComputerIdentity, LocalComputerMetadata,
 };
@@ -51,6 +50,7 @@ pub struct CompanionSnapshot {
     pub management_revision: u64,
     pub connection_revision: u64,
     pub status: Option<[u8; hidshift::MANAGEMENT_RESPONSE_LEN]>,
+    pub bond_state: Option<[u8; hidshift::MANAGEMENT_RESPONSE_LEN]>,
     pub output_status: Option<[u8; hidshift::MANAGEMENT_RESPONSE_LEN]>,
     pub host_names: [Option<String>; 4],
     pub connection_kind: NativeConnectionKind,
@@ -59,41 +59,6 @@ pub struct CompanionSnapshot {
     pub notifications_enabled: bool,
     pub notification_prompt_seen: bool,
     pub autostart_enabled: bool,
-}
-
-/// Tracks which destination records already received metadata discovered by
-/// the native app. Each metadata kind owns its own slots so future fields can
-/// be added without coupling them to route discovery or snapshot transport.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ComputerMetadataRegistration {
-    platform_targets: [Option<(OutputTarget, HostPlatform)>; 2],
-}
-
-impl ComputerMetadataRegistration {
-    pub fn reset(&mut self) {
-        self.platform_targets = [None; 2];
-    }
-
-    pub fn pending_platform_targets(
-        &mut self,
-        computer: &LocalComputer,
-    ) -> [Option<OutputTarget>; 2] {
-        let mut pending = [None; 2];
-        let mut pending_index = 0;
-        for target in computer.destination_targets().into_iter().flatten() {
-            let registration = (target, computer.metadata.platform);
-            let slot = match target {
-                OutputTarget::Wired => &mut self.platform_targets[0],
-                OutputTarget::Ble(_) => &mut self.platform_targets[1],
-            };
-            if *slot != Some(registration) {
-                *slot = Some(registration);
-                pending[pending_index] = Some(target);
-                pending_index += 1;
-            }
-        }
-        pending
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -106,48 +71,6 @@ pub struct LocalRoutePolicy {
 pub struct AutomaticRouteSwitch {
     pub route: DestinationRoute,
     pub notify_fallback: bool,
-}
-
-/// Tracks synchronization of the native wired/BLE identity into firmware.
-/// Firmware makes the association durable; the Companion resends it once per
-/// connection so a restored or replaced device also converges.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct WiredHostLinkRegistration {
-    attempted: Option<HostId>,
-}
-
-impl WiredHostLinkRegistration {
-    pub fn reset(&mut self) {
-        self.attempted = None;
-    }
-
-    pub fn next(
-        &mut self,
-        supported: bool,
-        wired_present: bool,
-        local_ble_host: Option<HostId>,
-    ) -> Option<HostId> {
-        let host = supported
-            .then_some(local_ble_host)
-            .flatten()
-            .filter(|_| wired_present)?;
-        if self.attempted == Some(host) {
-            return None;
-        }
-        self.attempted = Some(host);
-        Some(host)
-    }
-}
-
-pub fn retain_registered_local_host(
-    status: ManagementStatus,
-    local_host: Option<HostId>,
-) -> Option<HostId> {
-    local_host.filter(|host| {
-        host_index(*host)
-            .filter(|&index| index < usize::from(status.host_count))
-            .is_some_and(|index| status.hosts[index].known)
-    })
 }
 
 pub fn exclude_paused_ble_routes(
@@ -312,6 +235,7 @@ fn preference_path(app: &tauri::AppHandle) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hidshift::HostId;
 
     fn output_status(
         selected: ManagementOutputTarget,
@@ -535,29 +459,6 @@ mod tests {
     }
 
     #[test]
-    fn wired_host_link_is_registered_once_per_identity_and_connection() {
-        let mut registration = WiredHostLinkRegistration::default();
-
-        assert_eq!(
-            registration.next(true, true, Some(HostId(2))),
-            Some(HostId(2))
-        );
-        assert_eq!(registration.next(true, true, Some(HostId(2))), None);
-        assert_eq!(registration.next(true, false, Some(HostId(3))), None);
-        assert_eq!(registration.next(false, true, Some(HostId(3))), None);
-        assert_eq!(
-            registration.next(true, true, Some(HostId(3))),
-            Some(HostId(3))
-        );
-
-        registration.reset();
-        assert_eq!(
-            registration.next(true, true, Some(HostId(3))),
-            Some(HostId(3))
-        );
-    }
-
-    #[test]
     fn target_os_is_normalized_to_firmware_platform() {
         assert_eq!(host_platform_for_target_os("macos"), HostPlatform::MacOs);
         assert_eq!(
@@ -572,86 +473,6 @@ mod tests {
     }
 
     #[test]
-    fn computer_metadata_is_registered_once_for_each_physical_destination() {
-        let mut registration = ComputerMetadataRegistration::default();
-        let mut computer = LocalComputer {
-            metadata: LocalComputerMetadata {
-                name: "workstation".into(),
-                platform: HostPlatform::MacOs,
-            },
-            identity: LocalComputerIdentity {
-                ble_host: Some(HostId(2)),
-                wired: false,
-            },
-        };
-
-        assert_eq!(
-            registration.pending_platform_targets(&computer),
-            [Some(OutputTarget::Ble(HostId(2))), None]
-        );
-        assert_eq!(
-            registration.pending_platform_targets(&computer),
-            [None, None]
-        );
-
-        computer.identity.wired = true;
-        assert_eq!(
-            registration.pending_platform_targets(&computer),
-            [Some(OutputTarget::Wired), None]
-        );
-        registration.reset();
-        assert_eq!(
-            registration.pending_platform_targets(&computer),
-            [
-                Some(OutputTarget::Wired),
-                Some(OutputTarget::Ble(HostId(2)))
-            ]
-        );
-    }
-
-    #[test]
-    fn metadata_registration_tracks_a_replacement_ble_slot() {
-        let mut registration = ComputerMetadataRegistration::default();
-        let mut computer = LocalComputer {
-            metadata: LocalComputerMetadata {
-                name: "workstation".into(),
-                platform: HostPlatform::Linux,
-            },
-            identity: LocalComputerIdentity {
-                ble_host: Some(HostId(1)),
-                wired: true,
-            },
-        };
-        assert_eq!(
-            registration
-                .pending_platform_targets(&computer)
-                .into_iter()
-                .flatten()
-                .count(),
-            2
-        );
-        computer.identity.ble_host = Some(HostId(2));
-        let pending = registration.pending_platform_targets(&computer);
-        assert_eq!(pending, [Some(OutputTarget::Ble(HostId(2))), None]);
-        assert_eq!(
-            registration.pending_platform_targets(&computer),
-            [None, None]
-        );
-    }
-
-    #[test]
-    fn forgotten_local_host_invalidates_the_companion_identity() {
-        let host = HostId(1);
-        let mut status = ManagementStatus::empty(4);
-        status.hosts[0].known = true;
-        assert_eq!(retain_registered_local_host(status, Some(host)), Some(host));
-
-        status.hosts[0].known = false;
-        assert_eq!(retain_registered_local_host(status, Some(host)), None);
-        assert_eq!(retain_registered_local_host(status, None), None);
-    }
-
-    #[test]
     fn firmware_name_is_bounded_ascii_without_erasing_manual_intent() {
         assert_eq!(
             firmware_host_name("desktop-long-name").unwrap().as_bytes(),
@@ -661,3 +482,6 @@ mod tests {
         assert!(firmware_host_name("日本").is_none());
     }
 }
+
+mod computer_sync;
+pub use computer_sync::{ComputerSync, ComputerSyncContext};
