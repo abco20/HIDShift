@@ -54,7 +54,9 @@ run = """
 set -euo pipefail
 
 mkdir -p "$MISE_PROJECT_ROOT/.mise/esp"
+# Keep in sync with ESP_TOOLCHAIN_VERSION in .github/workflows.
 espup install \
+  --toolchain-version 1.97.0.0 \
   --targets esp32s3 \
   --export-file "$MISE_PROJECT_ROOT/.mise/esp/export-esp.sh"
 """
