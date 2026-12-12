@@ -13,8 +13,8 @@ pub fn decode_standard_input_frame<const FIELDS: usize, const EVENTS: usize>(
     report: &[u8],
 ) -> Result<StandardInputFrame, UsbInputFrameError> {
     let mut events = HidReportEvents::<EVENTS>::new();
-    let report_id = crate::usb_hid::report::decode_report_with_id(descriptor, report, &mut events)?;
-    let domains = descriptor.report_domains(report_id);
+    let domains =
+        crate::usb_hid::report::decode_report_with_domains(descriptor, report, &mut events)?;
     let mut frame = events_to_standard_input_frame(device_id, interface_id, &events)
         .map_err(UsbInputFrameError::Input)?;
 

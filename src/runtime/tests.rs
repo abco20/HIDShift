@@ -1,3 +1,4 @@
+mod diagnostics;
 mod routing;
 
 use super::*;
@@ -74,6 +75,20 @@ fn management_status_reports_all_slots_and_live_state() {
             &mut commands,
         )
         .unwrap();
+    runtime
+        .handle_event::<12, 12>(
+            BridgeEvent::CccdChanged {
+                host_id: HostId(2),
+                report: ReportKind::Keyboard,
+                enabled: true,
+            },
+            &mut commands,
+        )
+        .unwrap();
+    assert_eq!(
+        runtime.management_output_target_status().ready_ble_mask,
+        0b0010
+    );
     runtime
         .handle_input::<12, 12, 2>(
             management_request(ManagementCommand::GetStatus, 7),
@@ -715,87 +730,6 @@ fn degraded_storage_rejects_new_mutations_until_retry_recovers() {
         runtime.setting_value(SettingId::AutoReconnect, SettingTarget::Global),
         Some(1)
     );
-}
-
-#[test]
-fn restoring_storage_does_not_invent_flash_write_count() {
-    let mut runtime = BridgeRuntime::<4, 1>::new(0);
-    let mut commands = heapless::Vec::<RuntimeCommand, 4>::new();
-    runtime
-        .restore_storage_state(&StorageState::new(77), &mut commands)
-        .unwrap();
-
-    assert_eq!(runtime.diagnostics_state.diagnostics.flash_write_count, 0);
-}
-
-#[test]
-fn transport_metrics_keep_ble_lanes_and_actual_channels_distinct() {
-    let mut runtime = BridgeRuntime::<4, 1>::new(0);
-    runtime.observe_transport_metrics(RuntimeTransportMetrics {
-        runtime_input_depth: 1,
-        ble_control_depth: 2,
-        ble_notify_depth: 3,
-        usb_depth: 4,
-        storage_depth: 5,
-        status_depth: 6,
-        mouse: crate::ble::notify_queue::MouseAccumulatorStats {
-            reports_coalesced: 7,
-            movement_saturated: 8,
-        },
-        status_updates_dropped: 9,
-    });
-
-    assert_eq!(
-        runtime
-            .diagnostics_state
-            .counters
-            .runtime_input_queue_high_watermark,
-        1
-    );
-    assert_eq!(
-        runtime
-            .diagnostics_state
-            .counters
-            .ble_control_queue_high_watermark,
-        2
-    );
-    assert_eq!(
-        runtime
-            .diagnostics_state
-            .counters
-            .ble_notify_queue_high_watermark,
-        3
-    );
-    assert_eq!(
-        runtime
-            .diagnostics_state
-            .counters
-            .usb_command_queue_high_watermark,
-        4
-    );
-    assert_eq!(
-        runtime
-            .diagnostics_state
-            .counters
-            .storage_queue_high_watermark,
-        5
-    );
-    assert_eq!(
-        runtime
-            .diagnostics_state
-            .counters
-            .status_queue_high_watermark,
-        6
-    );
-    assert_eq!(
-        runtime.diagnostics_state.counters.mouse_reports_coalesced,
-        7
-    );
-    assert_eq!(
-        runtime.diagnostics_state.counters.mouse_movement_saturated,
-        8
-    );
-    assert_eq!(runtime.diagnostics_state.counters.status_updates_dropped, 9);
 }
 
 #[test]
@@ -4550,38 +4484,6 @@ fn input_setting_change_releases_held_state_and_resets_the_device() {
 }
 
 #[test]
-fn notify_timeout_is_counted_once_in_each_applicable_counter() {
-    let mut runtime = BridgeRuntime::<1, 0>::new(0);
-    runtime.apply_diagnostics_event(RuntimeDiagnosticsEvent::BleNotifyTimedOut {
-        critical_release: true,
-    });
-
-    assert_eq!(
-        runtime
-            .diagnostics_state
-            .diagnostics
-            .ble_notify_failure_count,
-        1
-    );
-    assert_eq!(runtime.diagnostics_state.counters.ble_notify_timeouts, 1);
-    assert_eq!(
-        runtime.diagnostics_state.counters.critical_release_failures,
-        1
-    );
-    assert_eq!(runtime.diagnostics_state.counters.ble_notify_dropped, 0);
-
-    runtime.apply_diagnostics_event(RuntimeDiagnosticsEvent::BleNotifyFailed);
-    assert_eq!(
-        runtime
-            .diagnostics_state
-            .diagnostics
-            .ble_notify_failure_count,
-        2
-    );
-    assert_eq!(runtime.diagnostics_state.counters.ble_notify_dropped, 1);
-}
-
-#[test]
 fn tick_pending_coalesces_duplicates_and_rearms_after_processing() {
     let pending = RuntimeTickPending::new();
     assert!(pending.try_mark_pending());
@@ -4939,42 +4841,6 @@ fn default_runtime_capacities_cover_worst_case_target_switch_commands() {
     assert_eq!(queues.usb_host.len(), RUNTIME_USB_INTERFACES_MAX);
     assert_eq!(queues.storage.len(), 1);
     assert_eq!(queues.status.len(), 1);
-}
-
-#[test]
-fn status_snapshots_are_monotonic_latest_state_values() {
-    let mut runtime = BridgeRuntime::<2, 2>::new(0);
-    let mut commands = heapless::Vec::<RuntimeCommand, 8>::new();
-    runtime
-        .handle_input::<8, 8, 2>(
-            RuntimeInput::BridgeEvent(BridgeEvent::HostConnected { host_id: HostId(1) }),
-            &mut commands,
-        )
-        .unwrap();
-    let connected = commands
-        .iter()
-        .find_map(|command| match command {
-            RuntimeCommand::StatusChanged(snapshot) => Some(*snapshot),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(connected.connected_hosts, 1);
-
-    runtime
-        .handle_input::<8, 8, 2>(
-            RuntimeInput::BridgeEvent(BridgeEvent::HostDisconnected { host_id: HostId(1) }),
-            &mut commands,
-        )
-        .unwrap();
-    let disconnected = commands
-        .iter()
-        .find_map(|command| match command {
-            RuntimeCommand::StatusChanged(snapshot) => Some(*snapshot),
-            _ => None,
-        })
-        .unwrap();
-    assert!(disconnected.sequence > connected.sequence);
-    assert_eq!(disconnected.connected_hosts, 0);
 }
 
 #[test]
@@ -5427,56 +5293,4 @@ fn automatic_host_names_are_refreshable_and_preserve_a_manual_rename() {
     let manual = read_name(&mut owner);
     assert_eq!(manual.name.as_bytes(), b"Work PC");
     assert_eq!(manual.name_source, 2);
-}
-
-#[test]
-fn disconnect_history_retains_controller_reason_and_tx_after_reconnect() {
-    use crate::ble::connection::{BleDisconnectSource, BleDisconnectTx};
-    let mut runtime = BridgeRuntime::<4, 0>::new(0);
-    let mut commands = heapless::Vec::<RuntimeCommand, 16>::new();
-    let host_id = HostId(3);
-    let tx = BleDisconnectTx {
-        source: BleDisconnectSource::DuringNotify,
-        free: 0,
-        pending: 10,
-        other_pending: 2,
-    };
-    runtime
-        .handle_event::<16, 16>(BridgeEvent::HostConnected { host_id }, &mut commands)
-        .unwrap();
-    let message = crate::ble::runtime::disconnected_message(host_id, 0x08, tx);
-    runtime
-        .handle_input::<16, 16, 2>(message.as_runtime_input(), &mut commands)
-        .unwrap();
-    runtime
-        .handle_event::<16, 16>(BridgeEvent::HostConnected { host_id }, &mut commands)
-        .unwrap();
-    assert_eq!(runtime.diagnostics_state.history.len(), 3);
-    assert_eq!(
-        runtime.diagnostics_state.host_last_disconnect_reason[2],
-        0x08
-    );
-    assert_eq!(
-        runtime.diagnostics_state.diagnostics.ble_disconnect_count,
-        1
-    );
-    commands.clear();
-    runtime
-        .handle_input::<16, 16, 2>(
-            management_request(ManagementCommand::GetHistory { index: 1 }, 42),
-            &mut commands,
-        )
-        .unwrap();
-    let response = ManagementResponse::decode(&management_response(&commands).encode()).unwrap();
-    let ManagementResponsePayload::History(mut event) = response.payload else {
-        panic!()
-    };
-    assert_eq!((event.kind, event.subject, event.detail), (2, 3, 0x08));
-    assert_eq!(event.ble_disconnect_tx(), Some(tx));
-    event.kind = 3;
-    assert_eq!(event.ble_disconnect_tx(), None);
-    event.kind = 2;
-    event.vendor_id = 0;
-    event.product_id = 0;
-    assert_eq!(event.ble_disconnect_tx(), None);
 }

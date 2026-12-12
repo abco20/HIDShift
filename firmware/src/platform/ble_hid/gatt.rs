@@ -2,6 +2,7 @@ use super::{BLE_ATTRIBUTE_TABLE_SIZE, BLE_CONNECTIONS_MAX, BLE_DEVICE_NAME};
 use crate::telemetry;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_time::Instant;
+use hidshift::ble::control::BleControlState;
 use hidshift::ble::runtime::{
     BleHidAttributeHandles, BleHidReadback, BleManagementReadback, BleManagementRequests,
     gatt_write_message, security_changed_message,
@@ -165,6 +166,24 @@ pub(super) fn restore_hid_subscriptions(
     server.set_cccd_table(conn.raw(), table);
 }
 
+/// Per-link attributes and security progress are reset together on disconnect.
+#[derive(Default)]
+pub(super) struct GattState {
+    encryption_reported: bool,
+    pub(super) pairing_candidate: bool,
+    pub(super) management_response: BleManagementReadback,
+    pub(super) hid_readback: BleHidReadback,
+}
+
+impl GattState {
+    pub(super) fn new(pairing_candidate: bool) -> Self {
+        Self {
+            pairing_candidate,
+            ..Self::default()
+        }
+    }
+}
+
 pub(super) async fn process_gatt_event<P>(
     event: GattConnectionEvent<'_, '_, P>,
     slot: usize,
@@ -172,12 +191,9 @@ pub(super) async fn process_gatt_event<P>(
     conn: &GattConnection<'_, '_, P>,
     server: &Server<'_>,
     publications: &mut GattPublications,
-    encryption_reported: &mut bool,
-    management_response: &mut BleManagementReadback,
-    hid_readback: &BleHidReadback,
+    state: &mut GattState,
     management_requests: &mut BleManagementRequests,
-    profile: Option<&mut StoredHostProfile>,
-    pairing_candidate: bool,
+    control: &mut BleControlState,
 ) -> ConnectionProgress
 where
     P: PacketPool,
@@ -194,9 +210,9 @@ where
                 GattEvent::Read(event) => {
                     let handle = event.handle();
                     let value = if handle == server.management.response.handle {
-                        management_response.value(0)
+                        state.management_response.value(0)
                     } else if let Some(characteristic) = hid_input_characteristic(server, handle) {
-                        Some(hid_readback.value(characteristic))
+                        Some(state.hid_readback.value(characteristic))
                     } else {
                         None
                     };
@@ -239,7 +255,7 @@ where
                             match ManagementRequest::decode(event.data()) {
                                 Ok(request) => match management_requests.begin(host_id, request) {
                                     Some(request) => {
-                                        management_response.clear();
+                                        state.management_response.clear();
                                         (
                                             Some(ControlMessage::ManagementRequest {
                                                 destination: ManagementDestination::Ble(host_id),
@@ -270,13 +286,11 @@ where
                                 event.data(),
                             )
                             .ok();
-                            if let Some(profile) = profile {
-                                update_subscriptions(
-                                    profile,
-                                    handles.resolve(event.handle()),
-                                    event.data(),
-                                );
-                            }
+                            control.update_subscription(
+                                host_id,
+                                handles.resolve(event.handle()),
+                                event.data(),
+                            );
                             (message, None)
                         };
                         let reply = match rejection {
@@ -301,18 +315,30 @@ where
             if let Some(message) = runtime_message {
                 let _ = publications.push_back(message);
             }
-            if report_encryption_if_ready(slot, conn, publications, host_id, encryption_reported) {
+            if report_encryption_if_ready(
+                slot,
+                conn,
+                publications,
+                host_id,
+                &mut state.encryption_reported,
+            ) {
                 ConnectionProgress::SecurityEstablished { bond: None }
             } else {
                 ConnectionProgress::Stay
             }
         }
-        GattConnectionEvent::BondedEncryptionEstablished if pairing_candidate => {
+        GattConnectionEvent::BondedEncryptionEstablished if state.pairing_candidate => {
             // A fresh pairing candidate must complete SMP before publishing a bond.
             ConnectionProgress::SecurityFailed
         }
         GattConnectionEvent::BondedEncryptionEstablished => {
-            if report_encryption_if_ready(slot, conn, publications, host_id, encryption_reported) {
+            if report_encryption_if_ready(
+                slot,
+                conn,
+                publications,
+                host_id,
+                &mut state.encryption_reported,
+            ) {
                 ConnectionProgress::SecurityEstablished { bond: None }
             } else {
                 ConnectionProgress::Stay
@@ -324,7 +350,7 @@ where
         } => {
             let bonded = bond.is_some();
             if security_level.encrypted() {
-                *encryption_reported = true;
+                state.encryption_reported = true;
             }
             if let Some(bond) = bond.as_ref() {
                 log::debug!(
@@ -422,23 +448,6 @@ where
                 err
             );
             false
-        }
-    }
-}
-
-fn update_subscriptions(
-    profile: &mut StoredHostProfile,
-    attribute: hidshift::ble::BleHidAttribute,
-    data: &[u8],
-) {
-    use hidshift::ble::BleHidAttribute::*;
-    if let Ok(enabled) = hidshift::ble::cccd_notify_enabled(data) {
-        match attribute {
-            KeyboardInputCccd => profile.keyboard_cccd_enabled = enabled,
-            MouseInputCccd => profile.mouse_cccd_enabled = enabled,
-            ConsumerInputCccd => profile.consumer_cccd_enabled = enabled,
-            KeyboardOutputCccd => profile.keyboard_output_cccd_enabled = enabled,
-            _ => {}
         }
     }
 }

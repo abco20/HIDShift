@@ -233,11 +233,9 @@ pub const fn select_destination_command(route: DestinationRoute) -> ManagementCo
 }
 
 fn ble_ready(status: ManagementStatus, output: ManagementOutputTargetStatus, host: HostId) -> bool {
-    let Some(index) = host.0.checked_sub(1).map(usize::from) else {
-        return false;
-    };
-    index < status.host_count.min(hidshift::ids::HOST_SLOT_MAX) as usize
-        && output.ready_ble_mask & (1 << index) != 0
+    host.slot_index().is_some_and(|index| {
+        index < usize::from(status.host_count) && output.ready_ble_mask & (1 << index) != 0
+    })
 }
 
 pub fn shortcut_from_code(

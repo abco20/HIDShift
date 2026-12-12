@@ -307,9 +307,8 @@ pub(crate) fn host_name(
     names: &[String; hidshift::ids::HOST_SLOT_COUNT],
     locale: Locale,
 ) -> String {
-    let index = host.0.saturating_sub(1) as usize;
-    names
-        .get(index)
+    host.slot_index()
+        .map(|index| &names[index])
         .filter(|name| !name.is_empty())
         .cloned()
         .unwrap_or_else(|| format!("{} {}", text(locale, "接続先", "Destination"), host.0))
@@ -355,6 +354,21 @@ pub(crate) fn SupportIcon() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_host_ids_fall_back_to_a_numeric_label() {
+        let mut names = [const { String::new() }; hidshift::ids::HOST_SLOT_COUNT];
+        names[0] = "Office".into();
+        names[7] = "Laptop".into();
+        for (id, expected) in [
+            (0, "Destination 0"),
+            (1, "Office"),
+            (8, "Laptop"),
+            (9, "Destination 9"),
+        ] {
+            assert_eq!(host_name(HostId(id), &names, Locale::En), expected);
+        }
+    }
 
     #[test]
     fn navigation_and_core_labels_are_available_in_both_languages() {

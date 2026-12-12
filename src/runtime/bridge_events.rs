@@ -27,7 +27,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             self.apply_bridge_event::<COMMANDS, ACTIONS>(bridge_event, commands)?;
         }
         if let BleHostAdapterEvent::Disconnected { reason, tx } = event {
-            self.record_ble_disconnect(host_id, reason, tx);
+            self.diagnostics_state
+                .record_ble_disconnect(host_id, reason, tx);
         }
 
         Ok(())
@@ -49,7 +50,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         if let BridgeEvent::WiredAvailabilityChanged { availability } = event {
             self.mirror.observe_wired_availability(availability);
         }
-        self.observe_bridge_event(&event);
+        self.diagnostics_state.observe_bridge_event(&event);
         self.bridge
             .handle_control_event(event, target_update, &mut actions)?;
 
@@ -76,35 +77,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             demand.storage = 0;
         }
         demand
-    }
-
-    fn observe_bridge_event(&mut self, event: &BridgeEvent) {
-        match event {
-            BridgeEvent::HostConnected { host_id } => {
-                if let Some(value) = host_id.0.checked_sub(1).and_then(|index| {
-                    self.diagnostics_state
-                        .host_last_connected_seconds
-                        .get_mut(index as usize)
-                }) {
-                    *value = self.now_ms.saturating_div(1000).min(u32::MAX as u64) as u32;
-                }
-                self.record_history(1, host_id.0, 0, 0, 0)
-            }
-            BridgeEvent::HostDisconnected { host_id } => {
-                if let Some(value) = host_id.0.checked_sub(1).and_then(|index| {
-                    self.diagnostics_state
-                        .host_last_disconnected_seconds
-                        .get_mut(index as usize)
-                }) {
-                    *value = self.now_ms.saturating_div(1000).min(u32::MAX as u64) as u32;
-                }
-                self.record_history(2, host_id.0, 0, 0, 0);
-            }
-            BridgeEvent::EnterPairingMode { session } => {
-                self.record_history(6, session.host_id.0, 0, 0, 0)
-            }
-            _ => {}
-        }
     }
 
     pub(super) fn dispatch_bridge_action<const COMMANDS: usize>(

@@ -2,7 +2,6 @@ use hidshift::{
     ids::{HOST_SLOT_MIN, HostId},
     management::{ManagementCommand, ManagementOutputTargetStatus, ManagementStatus},
 };
-use hidshift_client::host_index;
 use hidshift_manager_ui::{DestinationId, DestinationRoute, LocalComputer, ready_destinations};
 use tauri::menu::{Menu, MenuItem, Submenu};
 
@@ -75,7 +74,8 @@ pub(crate) fn ready_destination_items(
             let (id, label) = match destination.id {
                 DestinationId::ThisComputer => {
                     let name = match route {
-                        DestinationRoute::Ble(host) => host_index(host)
+                        DestinationRoute::Ble(host) => host
+                            .slot_index()
                             .map(|index| names[index].as_str())
                             .filter(|name| !name.is_empty())
                             .unwrap_or(&destination.name),

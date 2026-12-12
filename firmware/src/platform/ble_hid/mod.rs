@@ -3,11 +3,11 @@ mod connection;
 mod controller_lists;
 mod gatt;
 mod notify;
+mod session;
 
 use crate::telemetry;
 use connection::accept_ble_connections;
 use controller_lists::PrivacyController;
-use core::sync::atomic::AtomicUsize;
 use embassy_futures::join::join;
 use embassy_time::Timer;
 use esp_hal::rng::{Trng, TrngSource};
@@ -40,8 +40,6 @@ pub fn ble_controller_config() -> BleControllerConfig {
         .with_scan(false)
         .with_dtm(false)
 }
-
-static BLE_ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) struct BleTaskResources {
     pub bt: esp_hal::peripherals::BT<'static>,

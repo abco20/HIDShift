@@ -1,3 +1,5 @@
+use crate::checksum::Crc32;
+
 pub const HSMI_MAGIC: [u8; 4] = *b"HSMI";
 pub const HSMI_VERSION: u16 = 1;
 pub const HSMI_HEADER_LEN: usize = 32;
@@ -317,16 +319,11 @@ pub fn serialize_mirror_image(
 }
 
 pub(crate) fn mirror_image_crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for (index, byte) in bytes.iter().copied().enumerate() {
-        let byte = if (12..16).contains(&index) { 0 } else { byte };
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
+    let mut crc = Crc32::new();
+    crc.update(&bytes[..12]);
+    crc.update(&[0; 4]);
+    crc.update(&bytes[16..]);
+    crc.finalize()
 }
 
 fn read_u16(bytes: &[u8]) -> u16 {
@@ -343,4 +340,15 @@ fn write_u16(out: &mut [u8], value: u16) {
 
 fn write_u32(out: &mut [u8], value: u32) {
     out.copy_from_slice(&value.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_crc_counts_the_checksum_field_as_four_zero_bytes() {
+        let bytes: [u8; 40] = core::array::from_fn(|i| i as u8);
+        assert_eq!(mirror_image_crc32(&bytes), 0x433d_0b3c);
+    }
 }

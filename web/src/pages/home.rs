@@ -1,5 +1,4 @@
 use hidshift::{ids::HostId, management::ManagementOutputTarget};
-use hidshift_client::host_index;
 use hidshift_manager_ui::{
     DestinationRoute, ready_destinations, select_destination_command as select_route_command,
 };
@@ -98,7 +97,7 @@ fn home_destination_rows(state: AppState, send: CommandSender, locale: Locale) -
             let busy = state.busy;
             let send = send.clone();
             let connection = destination.ble_host.and_then(|host| {
-                host_index(host).map(|index| connection_button(host, status.hosts[index], busy, send.clone(), locale))
+                host.slot_index().map(|index| connection_button(host, status.hosts[index], busy, send.clone(), locale))
             });
             Some(view! {
                 <div class="row has-actions">

@@ -5,7 +5,6 @@ use hidshift::{
         ManagementOutputTargetStatus, ManagementStatus,
     },
 };
-use hidshift_client::host_index;
 use leptos::prelude::*;
 
 use crate::app::{CommandSender, text};
@@ -68,7 +67,9 @@ pub(super) fn ready_output(
         }
     }
     if let Some(ManagementOutputTarget::Ble(host)) = output.active
-        && host_index(host).is_some_and(|index| output.ready_ble_mask & (1 << index) == 0)
+        && host
+            .slot_index()
+            .is_some_and(|index| output.ready_ble_mask & (1 << index) == 0)
     {
         output.active = None;
     }

@@ -176,12 +176,10 @@ impl StorageState {
         let mut seen = [false; STORED_HOSTS_MAX];
 
         for (record, host) in self.hosts.iter().copied().enumerate() {
-            let Some(index) = host.host_id.0.checked_sub(1).map(|index| index as usize) else {
-                return Err(StorageError::InvalidHostId);
-            };
-            if index >= STORED_HOSTS_MAX {
-                return Err(StorageError::InvalidHostId);
-            }
+            let index = host
+                .host_id
+                .slot_index()
+                .ok_or(StorageError::InvalidHostId)?;
             if seen[index] {
                 return Err(StorageError::DuplicateHostId);
             }

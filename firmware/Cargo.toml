@@ -13,6 +13,8 @@ path = "src/main.rs"
 [features]
 default = []
 hardware-e2e = ["hidshift/hardware-e2e"]
+# The USB completion sample buffer and synthetic Mirror image cannot coexist in DRAM.
+wired-performance = ["hardware-e2e"]
 
 [dependencies]
 bt-hci = "0.8.1"

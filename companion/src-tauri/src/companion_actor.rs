@@ -10,7 +10,7 @@ use hidshift::{
     },
 };
 use hidshift_client::{
-    ActiveTargetChange, ClientSessionTracker, ManagementCache, ManagementClient, host_index,
+    ActiveTargetChange, ClientSessionTracker, ManagementCache, ManagementClient,
 };
 use hidshift_manager_ui::{
     DestinationRoute, LocalComputer, LocalComputerIdentity, LocalComputerMetadata,
@@ -649,7 +649,7 @@ impl CompanionActor {
     }
 
     fn host_label(&self, host: HostId) -> String {
-        host_index(host)
+        host.slot_index()
             .and_then(|index| self.host_names.values[index].clone())
             .unwrap_or_else(|| format!("スロット {}", host.0))
     }

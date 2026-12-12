@@ -3,7 +3,7 @@ use hidshift::{
     output_target::{MirrorCandidateId, OutputTarget},
 };
 use hidshift_client::{
-    UsbNamePageError, changed_host_slots, host_index, mirror_inventory_changed, usb_name_page_end,
+    UsbNamePageError, changed_host_slots, mirror_inventory_changed, usb_name_page_end,
 };
 
 use super::*;
@@ -284,7 +284,7 @@ impl AppState {
     }
 
     pub(super) fn update_host_info(&self, info: ManagementHostInfo) {
-        if let Some(index) = host_index(info.host_id) {
+        if let Some(index) = info.host_id.slot_index() {
             let name = String::from_utf8_lossy(info.name.as_bytes());
             if self.names.with_untracked(|names| names[index] != name) {
                 self.names.update(|names| names[index] = name.into_owned());

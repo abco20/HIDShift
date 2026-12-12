@@ -381,27 +381,34 @@ mod tests {
         assert_eq!(owner.pending_storage_snapshot().unwrap(), None);
     }
 
-    #[test]
-    fn in_place_input_frame_dispatches_directly_to_typed_ble_queue() {
-        let mut expected = ready_owner();
-        let mut actual = expected.clone();
+    fn key_press_message() -> RuntimeInputMessage {
         let mut keyboard = crate::input::KeyboardFrame::new(crate::input::ModifierState::empty());
         keyboard.push_key(crate::input::KeyUsage(4)).unwrap();
-        let message = RuntimeInputMessage::Realtime(
-            crate::runtime::message::RealtimeInput::Standard(crate::input::StandardInputFrame {
-                device_id: DeviceId(7),
-                interface_id: InterfaceId(1),
-                keyboard: Some(keyboard),
-                mouse: None,
-                consumer: None,
-            }),
-        );
+        RuntimeInputMessage::Realtime(RealtimeInput::Standard(crate::input::StandardInputFrame {
+            device_id: DeviceId(7),
+            interface_id: InterfaceId(1),
+            keyboard: Some(keyboard),
+            mouse: None,
+            consumer: None,
+        }))
+    }
 
-        expected.process_message(&message).unwrap();
-        actual.process_message(&message).unwrap();
-
-        assert_eq!(actual.runtime(), expected.runtime());
-        assert_eq!(actual.queues(), expected.queues());
+    #[test]
+    fn in_place_input_frame_dispatches_directly_to_typed_ble_queue() {
+        let mut owner = ready_owner();
+        let queues = owner.process_message(&key_press_message()).unwrap();
+        let [
+            crate::runtime::BleTaskCommand::Notify {
+                host_id: HostId(1),
+                report: crate::reports::BleHidReport::Keyboard(report),
+                reason: crate::bridge::NotifyReason::Input,
+            },
+        ] = queues.ble.as_slice()
+        else {
+            panic!("expected one keyboard notification for host 1");
+        };
+        assert_eq!(report.as_bytes(), &[0, 0, 4, 0, 0, 0, 0, 0]);
+        assert!(queues.device.is_empty());
     }
 
     #[test]
@@ -472,20 +479,8 @@ mod tests {
         let setup = ready_owner();
         let mut owner = RuntimeOwner::<2, 1, 8, 8, 2, 0, 8, 2, 8>::from_runtime(setup.into_inner());
         let before = owner.runtime().clone();
-        let mut keyboard = crate::input::KeyboardFrame::new(crate::input::ModifierState::empty());
-        keyboard.push_key(crate::input::KeyUsage(4)).unwrap();
-        let message = RuntimeInputMessage::Realtime(
-            crate::runtime::message::RealtimeInput::Standard(crate::input::StandardInputFrame {
-                device_id: DeviceId(7),
-                interface_id: InterfaceId(1),
-                keyboard: Some(keyboard),
-                mouse: None,
-                consumer: None,
-            }),
-        );
-
         assert_eq!(
-            owner.process_message(&message).map(|_| ()),
+            owner.process_message(&key_press_message()).map(|_| ()),
             Err(RuntimeOwnerError::Dispatch(
                 RuntimeDispatchError::BleQueueCapacity
             ))

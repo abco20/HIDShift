@@ -7,7 +7,6 @@ use hidshift::{
     output_target::{OutputTarget, OutputTargetAvailability},
     settings::SettingTarget,
 };
-use hidshift_client::host_index;
 use hidshift_manager_ui::{
     DestinationRoute, ready_routes, select_destination_command as select_route_command,
 };
@@ -35,7 +34,7 @@ pub(crate) fn destinations_page(state: AppState, send: CommandSender) -> impl In
         let status = status.get();
         let slot = rename
             .draft
-            .with_untracked(|draft| draft.as_ref().and_then(|draft| host_index(draft.host)));
+            .with_untracked(|draft| draft.as_ref().and_then(|draft| draft.host.slot_index()));
         if let Some(index) = slot
             && !status.is_some_and(|status| status.hosts[index].known)
         {
@@ -106,7 +105,7 @@ fn destination_route_rows(
             let route = route_view.route;
             let command = select_route_command(route);
             let ble_slot = match route {
-                DestinationRoute::Ble(host) => host_index(host).map(|index| (host, index)),
+                DestinationRoute::Ble(host) => host.slot_index().map(|index| (host, index)),
                 DestinationRoute::Wired => None,
             };
             let title = if route_view.this_computer {
@@ -314,7 +313,7 @@ impl HostRename {
                 aria-controls=input_id
                 disabled=move || self.busy.get() || self.is_editing(host)
                 on:click=move |_| {
-                    let Some(index) = host_index(host) else { return; };
+                    let Some(index) = host.slot_index() else { return; };
                     let value = self.names.with_untracked(|names| names[index].clone());
                     self.draft.set(Some(RenameDraft { host, value, invalid: false }));
                 }>{text(self.locale, "名前", "Rename")}</button>

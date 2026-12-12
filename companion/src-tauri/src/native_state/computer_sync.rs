@@ -139,7 +139,10 @@ impl ComputerSync {
 
     pub fn observe_registration(&mut self, status: ManagementStatus, now: Instant) {
         if let Some(bond) = self.candidate
-            && !status.hosts[usize::from(bond.host.0 - 1)].bonded
+            && !bond
+                .host
+                .slot_index()
+                .is_some_and(|i| status.hosts[i].bonded)
         {
             self.invalidate_bond();
             self.refresh(now);

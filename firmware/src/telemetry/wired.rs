@@ -114,14 +114,19 @@ pub async fn injection_task() {
     }
 }
 
-type SampleBuffer = [WiredLatencySample; WIRED_LATENCY_REPORTS_MAX as usize];
-const SAMPLE_WORDS: usize = (WIRED_LATENCY_REPORTS_MAX as usize).div_ceil(32);
+// Only the performance runner reads batches of USB completion timestamps.
+const SAMPLE_CAPACITY: usize = if cfg!(feature = "wired-performance") {
+    WIRED_LATENCY_REPORTS_MAX as usize
+} else {
+    0
+};
+const SAMPLE_WORDS: usize = SAMPLE_CAPACITY.div_ceil(32);
 
 struct Completed {
     sequence: u32,
     count: u16,
     received: u16,
-    samples: SampleBuffer,
+    samples: [WiredLatencySample; SAMPLE_CAPACITY],
     valid: [u32; SAMPLE_WORDS],
 }
 
@@ -129,14 +134,14 @@ static COMPLETED: Mutex<RefCell<Completed>> = Mutex::new(RefCell::new(Completed 
     sequence: 0,
     count: 0,
     received: 0,
-    samples: [EMPTY_SAMPLE; WIRED_LATENCY_REPORTS_MAX as usize],
+    samples: [EMPTY_SAMPLE; SAMPLE_CAPACITY],
     valid: [0; SAMPLE_WORDS],
 }));
 
 fn begin(sequence: u32, count: u16) {
     critical_section::with(|cs| {
         let mut batch = COMPLETED.borrow_ref_mut(cs);
-        if count <= WIRED_LATENCY_REPORTS_MAX {
+        if usize::from(count) <= SAMPLE_CAPACITY {
             batch.valid.fill(0);
             batch.sequence = sequence;
             batch.count = count;

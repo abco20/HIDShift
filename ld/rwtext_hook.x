@@ -21,6 +21,11 @@
 *(.text.*hidshift9dataplane*commit_input* .literal.*hidshift9dataplane*commit_input*)
 
 *(.text.*usb_hid5frame*decode_standard_input_frame* .literal.*usb_hid5frame*decode_standard_input_frame*)
+*(.text.*usb_hid6report6decode* .literal.*usb_hid6report6decode*)
+*(.text.*usb_hid6report5field* .literal.*usb_hid6report5field*)
+*(.text.*usb_hid6report6motion* .literal.*usb_hid6report6motion*)
+*(.text.*usb_hid6report*report_id_for* .literal.*usb_hid6report*report_id_for*)
+*(.text.*usb_hid6report*input_report_bits* .literal.*usb_hid6report*input_report_bits*)
 *(.text.*usb_hid5frame*events_to_standard_input_frame* .literal.*usb_hid5frame*events_to_standard_input_frame*)
 *(.text.*prepare_data_plane* .literal.*prepare_data_plane*)
 *(.text.*commit_data_plane* .literal.*commit_data_plane*)

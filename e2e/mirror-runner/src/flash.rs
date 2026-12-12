@@ -60,7 +60,7 @@ pub(super) fn flash_firmware(
     }
     let root = repository_root()?;
     let controller = linux_controller_address.unwrap_or("");
-    build_e2e_host(root, controller)?;
+    build_e2e_host(root, controller, HostImage::Mirror)?;
     build_e2e_device(root)?;
     let mut erase_device = device_target.command("erase-region");
     erase_device.args(["0x324000", "0x10000"]).current_dir(root);
@@ -108,7 +108,7 @@ pub(super) fn flash_wired_performance(
     boot_timeout: Duration,
 ) -> Result<(), Box<dyn Error>> {
     let root = repository_root()?;
-    build_e2e_host(root, "")?;
+    build_e2e_host(root, "", HostImage::WiredPerformance)?;
     build_e2e_device(root)?;
     if device_uart {
         flash_e2e_device(
@@ -137,7 +137,7 @@ pub(super) fn flash_host_only(
         return Err(format!("invalid Linux controller address {linux_controller_address}").into());
     }
     let root = repository_root()?;
-    build_e2e_host(root, linux_controller_address)?;
+    build_e2e_host(root, linux_controller_address, HostImage::Mirror)?;
     flash_e2e_host(root, host_port, false)
 }
 
@@ -152,13 +152,26 @@ pub(super) fn repository_root() -> Result<&'static Path, Box<dyn Error>> {
     Ok(root)
 }
 
-fn build_e2e_host(root: &Path, linux_controller_address: &str) -> Result<(), Box<dyn Error>> {
+enum HostImage {
+    Mirror,
+    WiredPerformance,
+}
+
+fn build_e2e_host(
+    root: &Path,
+    linux_controller_address: &str,
+    image: HostImage,
+) -> Result<(), Box<dyn Error>> {
+    let feature = match image {
+        HostImage::Mirror => "hardware-e2e",
+        HostImage::WiredPerformance => "wired-performance",
+    };
     let build_script = format!(
         "source '{}' && \
          export HIDSHIFT_E2E_WIRED=1 HIDSHIFT_E2E_LINUX_ADDRESS='{}' && \
          cargo +esp build --locked -Zbuild-std=core,alloc --release \
            --manifest-path firmware/Cargo.toml --bin firmware \
-           --features hardware-e2e \
+           --features {feature} \
            --target xtensa-esp32s3-none-elf",
         root.join(".mise/esp/export-esp.sh").display(),
         linux_controller_address

@@ -11,7 +11,7 @@ impl HostNames {
     }
 
     fn observe(&mut self, info: ManagementHostInfo) -> bool {
-        let Some(index) = host_index(info.host_id) else {
+        let Some(index) = info.host_id.slot_index() else {
             return false;
         };
         let name = core::str::from_utf8(info.name.as_bytes())

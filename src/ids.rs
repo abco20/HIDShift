@@ -46,11 +46,7 @@ impl TryFrom<u8> for HostSlot {
     type Error = InvalidHostSlot;
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        if (HOST_SLOT_MIN..=HOST_SLOT_MAX).contains(&value) {
-            Ok(Self(value))
-        } else {
-            Err(InvalidHostSlot(value))
-        }
+        HostId(value).validated()
     }
 }
 
@@ -64,13 +60,31 @@ impl TryFrom<HostId> for HostSlot {
     type Error = InvalidHostSlot;
 
     fn try_from(host_id: HostId) -> Result<Self, Self::Error> {
-        Self::try_from(host_id.0)
+        host_id.validated()
     }
 }
 
 impl HostId {
-    pub fn validated(self) -> Result<HostSlot, InvalidHostSlot> {
-        self.try_into()
+    pub const fn validated(self) -> Result<HostSlot, InvalidHostSlot> {
+        if self.0 >= HOST_SLOT_MIN && self.0 <= HOST_SLOT_MAX {
+            Ok(HostSlot(self.0))
+        } else {
+            Err(InvalidHostSlot(self.0))
+        }
+    }
+
+    /// Zero-based index in an array ordered by pairing slot, independent of live BLE links.
+    pub fn slot_index(self) -> Option<usize> {
+        let slot = self.validated().ok()?;
+        Some(usize::from(slot.get() - HOST_SLOT_MIN))
+    }
+
+    pub(crate) fn slot_index_in(self, capacity: usize) -> Option<usize> {
+        self.slot_index().filter(|&index| index < capacity)
+    }
+
+    pub(crate) fn slot_mask(self) -> u8 {
+        self.slot_index().map_or(0, |index| 1 << index)
     }
 }
 
@@ -89,6 +103,16 @@ pub struct ReportId(pub u8);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_valid_host_ids_index_the_slot_table() {
+        for id in 0..=u8::MAX {
+            let expected = (HOST_SLOT_MIN..=HOST_SLOT_MAX).position(|slot| slot == id);
+            assert_eq!(HostId(id).slot_index(), expected);
+            assert_eq!(HostId(id).slot_index_in(4), expected.filter(|&i| i < 4));
+            assert_eq!(HostId(id).slot_mask(), expected.map_or(0, |i| 1 << i));
+        }
+    }
 
     #[test]
     fn host_slot_rejects_zero_and_out_of_range_values() {

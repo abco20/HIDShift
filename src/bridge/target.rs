@@ -347,9 +347,9 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
 
     pub(crate) fn ready_ble_mask(&self) -> u8 {
         let mut mask = 0;
-        for index in 0..crate::ids::HOST_SLOT_COUNT {
-            if ble_availability(self.state.hosts.host(HostId((index + 1) as u8))) == Ready {
-                mask |= 1 << index;
+        for host in self.state.hosts.hosts().iter().flatten() {
+            if ble_availability(Some(host)) == Ready {
+                mask |= host.host_id.slot_mask();
             }
         }
         mask

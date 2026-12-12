@@ -4,6 +4,7 @@ use super::schema::{
     STORED_HOSTS_MAX, STORED_INPUT_PROFILE_LEN, StorageError, StorageState, StoredAddressKind,
     StoredBond, StoredHostProfile, StoredSecurityLevel,
 };
+use crate::checksum::Crc32;
 use crate::ids::{BondGeneration, HostId, HostSlot};
 use crate::input_profile::{INPUT_PROFILE_CAPACITY, InputIdentity, InputProfile, InputProfileId};
 use crate::key_mapping::{
@@ -561,18 +562,10 @@ const fn body_len_is_valid(body_len: usize) -> bool {
 }
 
 pub(super) fn crc32_without_header_crc(image: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for (index, byte) in image.iter().copied().enumerate() {
-        if (12..16).contains(&index) {
-            continue;
-        }
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
+    let mut crc = Crc32::new();
+    crc.update(&image[..12]);
+    crc.update(&image[16..]);
+    crc.finalize()
 }
 
 const fn bool_byte(value: bool) -> u8 {
@@ -608,6 +601,12 @@ fn read_u64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_crc_skips_the_checksum_field() {
+        let bytes: [u8; 40] = core::array::from_fn(|i| i as u8);
+        assert_eq!(crc32_without_header_crc(&bytes), 0xfbbb_d9c1);
+    }
 
     #[test]
     fn unsupported_version_is_rejected_even_with_a_matching_crc() {

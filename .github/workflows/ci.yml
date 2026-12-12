@@ -79,11 +79,19 @@ jobs:
         with:
           key: esp32s3-hardware-e2e
           workspaces: firmware
-      - name: Check hardware E2E firmware
+      - name: Link hardware E2E firmware and check the main stack budget
         run: >-
-          cargo +esp check --locked -Zbuild-std=core,alloc
+          cargo +esp build --locked --release -Zbuild-std=core,alloc
           --manifest-path firmware/Cargo.toml --bin firmware
           --features hardware-e2e
+          --target xtensa-esp32s3-none-elf
+      - name: Link the Wired latency image with its full sample buffer
+        env:
+          HIDSHIFT_E2E_WIRED: "1"
+        run: >-
+          cargo +esp build --locked --release -Zbuild-std=core,alloc
+          --manifest-path firmware/Cargo.toml --bin firmware
+          --features wired-performance
           --target xtensa-esp32s3-none-elf
 
   device-firmware:

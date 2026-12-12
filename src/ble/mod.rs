@@ -1,8 +1,11 @@
 pub mod connection;
+pub mod control;
 pub mod notify;
 pub mod notify_queue;
 pub mod reconnect;
 pub mod runtime;
+#[cfg(test)]
+mod test_fixtures;
 
 use crate::bridge::{BridgeEvent, keyboard_led_event_from_ble_output};
 use crate::ids::HostId;
