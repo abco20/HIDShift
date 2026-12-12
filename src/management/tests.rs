@@ -261,22 +261,26 @@ fn output_target_commands_and_status_round_trip() {
         assert_eq!(ManagementRequest::decode(&request.encode()), Ok(request));
     }
 
-    let status = ManagementOutputTargetStatus {
-        selected: ManagementOutputTarget::Wired,
-        active: Some(ManagementOutputTarget::Wired),
-        availability: OutputTargetAvailability::Ready,
-        wired_ready: true,
-        ready_ble_mask: 0b0101,
-        effective_presentation: ManagementUsbPresentationKind::Fallback,
-        mirror_configured: false,
-        operation_id: 0x1234_5678,
-    };
-    let response = ManagementResponse {
-        request_id: 19,
-        result: ManagementResult::Ok,
-        payload: ManagementResponsePayload::OutputTargetStatus(status),
-    };
-    assert_eq!(ManagementResponse::decode(&response.encode()), Ok(response));
+    for ready_ble_mask in 0..=u8::MAX {
+        let status = ManagementOutputTargetStatus {
+            selected: ManagementOutputTarget::Wired,
+            active: Some(ManagementOutputTarget::Wired),
+            availability: OutputTargetAvailability::Ready,
+            wired_ready: true,
+            ready_ble_mask,
+            effective_presentation: ManagementUsbPresentationKind::Fallback,
+            mirror_configured: false,
+            operation_id: 0x1234_5678,
+        };
+        let response = ManagementResponse {
+            request_id: 19,
+            result: ManagementResult::Ok,
+            payload: ManagementResponsePayload::OutputTargetStatus(status),
+        };
+        let bytes = response.encode();
+        assert_eq!(bytes[11], ready_ble_mask);
+        assert_eq!(ManagementResponse::decode(&bytes), Ok(response));
+    }
 
     let candidate = ManagementMirrorCandidate {
         candidate: crate::output_target::MirrorCandidateId(3),
