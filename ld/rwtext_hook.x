@@ -40,7 +40,6 @@
 *(.text.*HostLink*report_to_runtime* .literal.*HostLink*report_to_runtime*)
 
 *(.text.*hidshift_device*3run* .literal.*hidshift_device*3run*)
-*(.text.*hidshift_device*service_usb* .literal.*hidshift_device*service_usb*)
 *(.text.*DynamicUsb*endpoint_in_complete* .literal.*DynamicUsb*endpoint_in_complete*)
 *(.text.*usb_device6device*4poll* .literal.*usb_device6device*4poll*)
 *(.text.*DeviceLink*handle_frame* .literal.*DeviceLink*handle_frame*)
