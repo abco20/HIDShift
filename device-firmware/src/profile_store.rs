@@ -3,9 +3,7 @@ use esp_bootloader_esp_idf::partitions::{
     DataPartitionSubType, PARTITION_TABLE_MAX_LEN, PartitionType, read_partition_table,
 };
 use esp_storage::FlashStorage;
-use hidshift::mirror::{
-    MIRROR_PROFILE_PARTITION_LEN, ProfileStore, ProfileStoreBackend, ProfileStoreError,
-};
+use hidshift::mirror::{MIRROR_PROFILE_PARTITION_LEN, ProfileStore, ProfileStoreBackend};
 
 const PROFILE_PARTITION_LABEL: &str = "mirror";
 
@@ -116,31 +114,10 @@ pub enum ProfileStoreInitError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u16)]
 pub enum ProfileFlashError {
-    Bounds,
-    Read,
-    Erase,
-    Write,
-}
-
-pub fn storage_error_result(
-    error: ProfileStoreError<ProfileFlashError>,
-    transfer_id: u32,
-    profile_hash: u32,
-) -> hidshift::interchip::ProfileResult {
-    let detail = match error {
-        ProfileStoreError::Backend(ProfileFlashError::Bounds) => 1,
-        ProfileStoreError::Backend(ProfileFlashError::Read) => 2,
-        ProfileStoreError::Backend(ProfileFlashError::Erase) => 3,
-        ProfileStoreError::Backend(ProfileFlashError::Write) => 4,
-        ProfileStoreError::ImageTooLarge => 5,
-        ProfileStoreError::ReadBackMismatch => 6,
-    };
-    hidshift::interchip::ProfileResult {
-        transfer_id,
-        profile_hash,
-        status: hidshift::interchip::ProfileResultStatus::StorageError,
-        reject_reason: hidshift::mirror::MirrorRejectReason::StorageFailure as u8,
-        detail,
-    }
+    Bounds = 1,
+    Read = 2,
+    Erase = 3,
+    Write = 4,
 }

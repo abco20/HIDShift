@@ -1,4 +1,5 @@
 mod control;
+pub mod dispatch;
 mod input;
 mod link;
 mod management;
