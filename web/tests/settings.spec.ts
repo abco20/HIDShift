@@ -51,7 +51,7 @@ test("settings load in batches for visible targets and paired edits can be undon
             response.set(new TextEncoder().encode(id === 1 ? "Desk" : "Work"), 8);
             break;
           case 0x08: // USB device with a one-chunk name and a distinct profile.
-            response.set([3, 15, id, id + 1, 2, 1, 0, 1, 0, 4, 0, 4, id + 1], 3);
+            response.set([3, 15, id, id + 1, id === 0 ? 2 : 6, 1, 0, 1, 0, 4, 0, 4, id + 1], 3);
             response.set(new TextEncoder().encode(id === 0 ? "Keys" : "Pad2"), 16);
             break;
           case 0x0b: // Settings schema v2, 42 settings, hash 0x2e4a41f3.
@@ -115,6 +115,8 @@ test("settings load in batches for visible targets and paired edits can be undon
   const callFirmware = (operation: "deferWrite" | "resolveWrite" | "rejectWrite", id?: number) =>
     page.evaluate(([name, value]) => (window as any).firmware[name](value), [operation, id] as const);
   const requests = () => page.evaluate(() => (window as any).firmware.requests as number[][]);
+  const lastWrite = async () =>
+    (await requests()).filter((request) => request[2] === 0x0d).at(-1)?.slice(4, 9);
   const settingReads = async () => (await requests()).filter((request) => request[2] === 0x17);
   const navigate = (name: string) =>
     page.locator(".nav-button:visible").getByText(name, { exact: true }).click();
@@ -125,10 +127,22 @@ test("settings load in batches for visible targets and paired edits can be undon
   const keys = page.locator(".input-device-card").filter({ hasText: "Keys" });
   const second = page.locator(".input-device-card").filter({ hasText: "Pad2" });
   await expect(second).toBeVisible();
+  await page.getByText("Test input on this computer").click();
+  const pad = page.getByRole("button", { name: "Input test area" });
+  await pad.click();
+  await pad.press("h");
+  await expect(pad).toContainText("KeyH");
+  await pad.press("Escape");
+  await expect(pad).not.toContainText("KeyH");
   expect(await settingReads()).toHaveLength(0);
 
-  await keys.getByRole("button", { name: "Device settings" }).click();
-  const group = keys.locator(".setting-group").filter({ has: page.getByRole("heading", { name: "Key remaps" }) });
+  await expect(page.locator(".settings-panel")).toHaveCount(0);
+  await keys.getByRole("button", { name: "Customize" }).click();
+  const input = page.getByRole("combobox", { name: "Input device" });
+  const scope = page.getByRole("combobox", { name: "Apply to" });
+  await expect(input).toHaveValue("1");
+  await expect(scope).toHaveValue("all");
+  const group = page.locator(".setting-group").filter({ has: page.getByRole("heading", { name: "Key remaps" }) });
   const source = group.getByRole("combobox", { name: "Source key" });
   const target = group.getByRole("combobox", { name: "Target key" });
   await expect(source).toHaveValue("4");
@@ -141,7 +155,8 @@ test("settings load in batches for visible targets and paired edits can be undon
   await callFirmware("deferWrite");
   await source.selectOption("6");
   await expect(source).toHaveValue("6");
-  await expect(keys.getByRole("combobox", { name: "Physical layout" })).toBeEnabled();
+  await expect(page.getByRole("status").filter({ hasText: "Saving" })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Physical layout" })).toBeEnabled();
   await callFirmware("resolveWrite");
   await expect(page.getByRole("status").filter({ hasText: "InvalidSetting" })).toBeVisible();
   await expect(source).toHaveValue("4");
@@ -159,8 +174,11 @@ test("settings load in batches for visible targets and paired edits can be undon
   await expect(target).toHaveValue("5");
 
   await group.getByRole("button", { name: "+ Add rule" }).click();
-  await source.nth(1).selectOption("6");
+  await source.nth(1).selectOption("4");
   await target.nth(1).selectOption("7");
+  await expect(group.getByRole("alert")).toContainText("already assigned");
+  await expect(group.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+  await source.nth(1).selectOption("6");
   await group.getByRole("button", { name: "Save", exact: true }).click();
   await expect(group.getByRole("button", { name: "Delete" })).toHaveCount(2);
   await expect(source.nth(1)).toHaveValue("6");
@@ -168,6 +186,7 @@ test("settings load in batches for visible targets and paired edits can be undon
 
   await navigate("Home");
   await page.getByRole("button", { name: "Details" }).click();
+  await keys.getByRole("button", { name: "Customize" }).click();
   await expect(target.nth(1)).toHaveValue("7");
   expect(await settingReads()).toEqual(firstReads);
   const opcodes = (await requests()).map((request) => request[2]);
@@ -178,30 +197,64 @@ test("settings load in batches for visible targets and paired edits can be undon
   expect(opcodes.filter((opcode) => opcode === 0x10)).toHaveLength(1);
 
   await navigate("Destinations");
-  const destinations = page.locator("section").filter({
-    has: page.getByRole("heading", { name: "Per-destination settings" }),
-  });
-  const desk = destinations.getByRole("button", { name: "Desk" });
-  await expect(desk).toBeVisible();
+  await expect(page.locator(".settings-panel")).toHaveCount(0);
   expect(await settingReads()).toEqual(firstReads);
-  await desk.click();
-  await expect(destinations.getByRole("combobox", { name: "Operating system" })).toBeVisible();
-  await expect(destinations.getByRole("button", { name: "Delete" })).toHaveCount(0);
+  const desk = page.locator(".row").filter({ has: page.getByText("Desk", {exact:true}) });
+  await desk.getByRole("button", { name: "More actions for Desk" }).click();
+  await desk.getByRole("button", { name: "Open in Customize" }).click();
+  await expect(scope).toHaveValue("1");
+  await expect(page.getByRole("combobox", { name: "Operating system" })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Physical layout" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Delete" })).toHaveCount(0);
   const destinationReads = (await settingReads()).slice(firstReads.length);
   expect(destinationReads.map((request) => request.slice(4, 7))).toEqual([[2, 1, 0], [2, 1, 10]]);
 
   await navigate("Home");
   await navigate("Destinations");
-  await expect(destinations.getByRole("combobox", { name: "Operating system" })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Operating system" })).toHaveCount(0);
   expect(await settingReads()).toEqual([...firstReads, ...destinationReads]);
+  await navigate("Customize");
+  await expect(page.getByRole("combobox", { name: "Operating system" })).toBeVisible();
+  await expect(scope).toHaveValue("1");
+  await expect(page.getByRole("combobox", { name: "Preview input" })).toHaveValue("1");
+  await page.getByRole("combobox", { name: "Operating system" }).selectOption("2");
+  await expect.poll(lastWrite).toEqual([17, 0, 2, 1, 2]);
+  await page.getByText("Preview key mapping").click();
+  const preview = page.locator(".key-preview");
+  await preview.getByRole("button", { name: "A", exact: true }).click();
+  await expect(preview.locator("output")).toHaveText("A → B → B");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await scope.selectOption("all");
+  await expect(source.first()).toHaveValue("4");
+  await page.getByText("Preview key mapping").click();
+  await page.getByRole("button", {name: "Record source key"}).first().click();
+  await page.keyboard.press("z");
+  await expect(source.first()).toHaveValue("29");
+  await expect.poll(lastWrite).toEqual([9, 0, 1, 1, 29]);
+  await expect(preview.locator("output")).toHaveText("A → A");
+  await expect(page.getByRole("button", {name: "Undo"})).toBeEnabled();
 
+  await page.getByRole("button", {name: "Device button", exact:true}).click();
+  await page.getByRole("combobox", { name: "Short press", exact: true }).selectOption("1");
+  await expect.poll(lastWrite).toEqual([5, 0, 0, 0, 1]);
+  await expect(page.getByRole("combobox", {name: "Startup destination"})).toHaveCount(0);
   await navigate("Settings");
+  await expect(page.getByRole("combobox", {name: "Short press", exact:true})).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
   await expect(page.getByRole("combobox", { name: "Startup destination" })).toBeEnabled();
   await expect(page.getByRole("combobox", { name: "Startup destination" }).locator('option[value="8"]')).toHaveText("Slot 8");
   const globalReads = (await settingReads()).slice(firstReads.length + destinationReads.length);
   expect(globalReads.map((request) => request.slice(4, 7))).toEqual([[0, 0, 0]]);
   expect((await requests()).filter((request) => request[2] === 0x0c)).toHaveLength(0);
+  await navigate("Inputs");
+  await second.getByRole("button", { name: "Customize" }).click();
+  await expect(input).toHaveValue("2");
+  await expect(page.getByRole("slider", { name: "Pointer speed" })).toBeVisible();
+  await expect(scope).toHaveCount(0);
+  await page.getByRole("button", { name: "Keyboard", exact: true }).click();
+  await expect(input).toHaveValue("2");
+  await expect(page.getByRole("combobox", { name: "Physical layout" })).toBeVisible();
+  await expect(page.getByRole("slider", { name: "Pointer speed" })).toHaveCount(0);
 });
 
 test("an older settings schema leaves destination status available", async ({ page }) => {
@@ -243,7 +296,7 @@ test("an older settings schema leaves destination status available", async ({ pa
   await page.goto("/");
   await page.getByRole("button", { name: "Connect with USB HID" }).click();
   await expect.poll(() => requests).toContain(0x10);
-  await expect(page.locator(".hero-route")).toContainText("Waiting");
+  await expect(page.locator(".connection-state")).toContainText("Waiting");
   await page.locator(".nav-button:visible").getByText("Settings", { exact: true }).click();
   await expect(page.getByText("The device and app use different settings schemas.", { exact: false })).toBeVisible();
   expect(requests).not.toContain(0x17);

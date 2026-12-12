@@ -24,20 +24,15 @@ pub fn App() -> impl IntoView {
     let send: CommandSender = SendWrapper::new(Rc::new(move |command| {
         command_state.send(command);
     }));
-    let connect_ble_state = state.clone();
-    let connect_ble: SendWrapper<Rc<dyn Fn()>> =
-        SendWrapper::new(Rc::new(move || connect_ble_state.connect(true)));
-    let connect_hid_state = state.clone();
-    let connect_hid: SendWrapper<Rc<dyn Fn()>> =
-        SendWrapper::new(Rc::new(move || connect_hid_state.connect(false)));
+    let saving = Memo::new({
+        let state = state.clone();
+        move |_| state.saving()
+    });
     let notice_message = state.message;
     let notice_error = state.is_error;
     let notice_undo = state.clone();
     let notice_locale = state.locale;
     let undo_state = state.clone();
-    let connect_connected = state.connected;
-    let connect_busy = state.busy;
-    let connect_locale = state.locale;
     let page_state = state.clone();
     let page_send = send.clone();
     let onboarding_native = state.native;
@@ -49,35 +44,16 @@ pub fn App() -> impl IntoView {
 
     view! {
         <div class="app-shell">
-            {move || onboarding_native.get().is_some_and(|snapshot| !snapshot.notification_prompt_seen).then(|| view! {
-                <div class="notice" role="dialog" aria-label="Companion setup">
-                    <span>"入力先の切替をOS通知で受け取りますか？"</span>
-                    <span>
-                        <button class="quiet compact" on:click={
-                            let state = onboarding_decline.clone();
-                            move |_| state.set_native_notifications(false)
-                        }>"後で"</button>
-                        <button class="compact" on:click={
-                            let state = onboarding_enable.clone();
-                            move |_| state.set_native_notifications(true)
-                        }>"有効にする"</button>
-                    </span>
-                </div>
-            })}
             <aside class="sidebar">
                 <div class="brand">
-                    <span class="brand-mark" aria-hidden="true">"H"</span>
-                    <span><strong>"HIDShift"</strong><small>{move || text(state.locale.get(), "デバイス設定", "Device settings")}</small></span>
+                    <svg width="36" height="36" viewBox="0 0 512 512" aria-hidden="true">
+                        <rect width="512" height="512" rx="112" fill="#172554"/>
+                        <path d="M112 152h72v72h144v-72h72v208h-72v-72H184v72h-72z" fill="#f8fafc"/>
+                        <circle cx="256" cy="256" r="28" fill="#38bdf8"/>
+                    </svg>
+                    <strong>"HIDShift"</strong>
                 </div>
-                <nav class="nav-list" aria-label="Primary">
-                    <NavButton state=state.clone() page=Page::Home label_ja="ホーム" label_en="Home" icon="home"/>
-                    <NavButton state=state.clone() page=Page::Destinations label_ja="接続先" label_en="Destinations" icon="screen"/>
-                    <NavButton state=state.clone() page=Page::Inputs label_ja="入力機器" label_en="Inputs" icon="keyboard"/>
-                    <NavButton state=state.clone() page=Page::Settings label_ja="設定" label_en="Settings" icon="settings"/>
-                </nav>
-                <nav class="nav-support">
-                    <NavButton state=state.clone() page=Page::Support label_ja="サポート" label_en="Support" icon="support"/>
-                </nav>
+                <Navigation state=state.clone() mobile=false/>
             </aside>
 
             <div class="workspace">
@@ -93,7 +69,7 @@ pub fn App() -> impl IntoView {
                             } else {
                                 text(state.locale.get(), "未接続", "Not connected").into()
                             }}</strong>
-                            <small>{move || current_target(state.output_status.get(), &state.names.get(), state.native.get().as_ref(), state.locale.get())}</small>
+                            <small>{move || state.connected.get().then(|| current_target(state.output_status.get(), &state.names.get(), state.native.get().as_ref(), state.locale.get()))}</small>
                         </span>
                     </div>
                     <div class="top-actions">
@@ -101,7 +77,7 @@ pub fn App() -> impl IntoView {
                             let state = state.clone();
                             move |_| state.navigate(Page::Support)
                         }>{move || text(state.locale.get(), "ヘルプ", "Help")}</button>
-                        <button class="secondary icon-button" aria-label="Refresh" disabled=move || !state.connected.get() on:click={
+                        <button class="secondary icon-button" aria-label=move || text(state.locale.get(),"更新","Refresh") hidden=move || !state.connected.get() on:click={
                             let state = state.clone();
                             move |_| state.refresh()
                         }><RefreshIcon/></button>
@@ -112,6 +88,9 @@ pub fn App() -> impl IntoView {
                     {move || {
                         let undo_state = undo_state.clone();
                         let notice_undo = notice_undo.clone();
+                        if saving.get() {
+                            return Some(view! {<div class="notice" role="status">{move || text(notice_locale.get(),"保存中…","Saving…")}</div>}.into_any());
+                        }
                         (!notice_message.get().is_empty()).then(|| view! {
                         <div class:error=move || notice_error.get() class="notice" role="status">
                             <span>{move || notice_message.get()}</span>
@@ -122,32 +101,32 @@ pub fn App() -> impl IntoView {
                                         move |_| state.undo()
                                     }>{move || text(notice_locale.get(), "元に戻す", "Undo")}</button>
                                 })}
-                                <button class="quiet compact" aria-label="Dismiss" on:click={
+                                <button class="quiet compact" aria-label=move || text(notice_locale.get(),"閉じる","Dismiss") on:click={
                                     move |_| notice_message.set(String::new())
                                 }>"×"</button>
                             </span>
                         </div>
-                        })
+                        }.into_any())
                     }}
 
-                    {move || (!connect_connected.get() && !crate::transport::is_tauri()).then(|| view! {
-                        <section class="connect-panel">
-                            <h2>{move || text(connect_locale.get(), "HIDShiftへ接続", "Connect to HIDShift")}</h2>
-                            <p>{move || text(connect_locale.get(), "BluetoothまたはUSB HIDで接続できます。接続後は必要なページのデータだけを取得します。", "Connect over Bluetooth or USB HID. Only the current page is loaded after connecting.")}</p>
-                            <div class="connect-actions">
-                                <button disabled=move || connect_busy.get() on:click={
-                                    let action = connect_ble.clone();
-                                    move |_| action()
-                                }>{move || text(connect_locale.get(), "Bluetoothで接続", "Connect with Bluetooth")}</button>
-                                <button class="secondary" disabled=move || connect_busy.get() on:click={
-                                    let action = connect_hid.clone();
-                                    move |_| action()
-                                }>{move || text(connect_locale.get(), "USB HIDで接続", "Connect with USB HID")}</button>
-                            </div>
-                        </section>
+                    {move || (onboarding_native.get().is_some_and(|snapshot| snapshot.connected && !snapshot.notification_prompt_seen)).then(|| view! {
+                        <div class="notice">
+                            <span>{move || text(state.locale.get(), "切り替え時に送信先を通知しますか？","Show notifications when the destination changes?")}</span>
+                            <span>
+                                <button class="quiet compact" on:click={
+                                    let state = onboarding_decline.clone();
+                                    move |_| state.set_native_notifications(false)
+                                }>{move || text(state.locale.get(),"オフ","Off")}</button>
+                                <button class="compact" on:click={
+                                    let state = onboarding_enable.clone();
+                                    move |_| state.set_native_notifications(true)
+                                }>{move || text(state.locale.get(),"有効にする","Enable")}</button>
+                            </span>
+                        </div>
                     })}
-
                     {move || match page_state.page.get() {
+                        page if !page_state.connected.get() && !matches!(page, Page::Settings | Page::Support) => crate::pages::setup::setup_page(page_state.clone(),page).into_any(),
+                        Page::Customize => crate::pages::customize::customize_page(page_state.clone()).into_any(),
                         Page::Home => home_page(page_state.clone(), page_send.clone()).into_any(),
                         Page::Destinations => destinations_page(page_state.clone(), page_send.clone()).into_any(),
                         Page::Inputs => inputs_page(page_state.clone(), page_send.clone()).into_any(),
@@ -157,36 +136,48 @@ pub fn App() -> impl IntoView {
                 </main>
             </div>
 
-            <nav class="mobile-nav" aria-label="Primary">
-                <NavButton state=state.clone() page=Page::Home label_ja="ホーム" label_en="Home" icon="home"/>
-                <NavButton state=state.clone() page=Page::Destinations label_ja="接続先" label_en="Destinations" icon="screen"/>
-                <NavButton state=state.clone() page=Page::Inputs label_ja="入力" label_en="Inputs" icon="keyboard"/>
-                <NavButton state=state.clone() page=Page::Settings label_ja="設定" label_en="Settings" icon="settings"/>
-            </nav>
+            <Navigation state=state.clone() mobile=true/>
         </div>
     }
 }
 
+impl Page {
+    pub(crate) fn title(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Home => text(locale, "ホーム", "Home"),
+            Self::Destinations => text(locale, "接続先", "Destinations"),
+            Self::Inputs => text(locale, "入力機器", "Inputs"),
+            Self::Customize => text(locale, "カスタマイズ", "Customize"),
+            Self::Settings => text(locale, "設定", "Settings"),
+            Self::Support => text(locale, "サポート", "Support"),
+        }
+    }
+}
+
 #[component]
-fn NavButton(
-    state: AppState,
-    page: Page,
-    label_ja: &'static str,
-    label_en: &'static str,
-    icon: &'static str,
-) -> impl IntoView {
-    let nav_state = state.clone();
+fn Navigation(state: AppState, mobile: bool) -> impl IntoView {
     view! {
-        <button class:active=move || state.page.get() == page class="nav-button" on:click=move |_| nav_state.navigate(page)>
-            <NavIcon name=icon/>
-            <span>{move || text(state.locale.get(), label_ja, label_en)}</span>
-        </button>
+        <nav class=if mobile {"mobile-nav"} else {"nav-list"} aria-label="Primary">
+            {[(Page::Home,"home"),(Page::Destinations,"screen"),(Page::Inputs,"keyboard"),(Page::Customize,"sliders"),(Page::Settings,"settings")].into_iter().map(|(page,icon)| {
+                let nav = state.clone();
+                let active = move || state.page.get() == page || (page == Page::Settings && state.page.get() == Page::Support);
+                view! {
+                    <button class="nav-button" class:active=active aria-current=move || active().then_some("page") on:click=move |_| nav.navigate(page)>
+                        <NavIcon name=icon/>
+                        <span>{move || page.title(state.locale.get())}</span>
+                    </button>
+                }
+            }).collect_view()}
+        </nav>
     }
 }
 
 #[component]
 fn NavIcon(name: &'static str) -> impl IntoView {
     let path = match name {
+        "sliders" => {
+            "M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10M7 4h4v4H7zM13 10h4v4h-4zM7 16h4v4H7z"
+        }
         "home" => "M3 10.5 12 3l9 7.5M5 9.5V21h14V9.5M9 21v-7h6v7",
         "screen" => "M4 5h16v11H4zM8 20h8M12 16v4",
         "keyboard" => "M3 6h18v12H3zM6 10h.01M9 10h.01M12 10h.01M15 10h.01M18 10h.01M7 14h10",
@@ -262,43 +253,26 @@ pub(crate) fn current_target(
     native: Option<&crate::transport::NativeCompanionSnapshot>,
     locale: Locale,
 ) -> String {
-    match output.and_then(|output| output.active) {
-        Some(ManagementOutputTarget::Wired)
-            if native.is_some_and(|value| value.computer.identity.wired) =>
-        {
-            this_computer_name(native.expect("guarded"), locale)
-        }
-        Some(ManagementOutputTarget::Wired) => text(locale, "有線USB", "Wired USB").into(),
-        Some(ManagementOutputTarget::Ble(host))
-            if native.and_then(|value| value.computer.identity.ble_host) == Some(host) =>
-        {
-            this_computer_name(native.expect("guarded"), locale)
-        }
-        Some(ManagementOutputTarget::Ble(host)) => host_name(host, names, locale),
-        None if output.is_some() => text(locale, "準備待ち", "Waiting").into(),
-        None => text(locale, "送信先なし", "No destination").into(),
+    let Some(output) = output else {
+        return text(locale, "確認中", "Checking").into();
+    };
+    let Some(active) = output.active else {
+        return text(locale, "準備待ち", "Waiting").into();
+    };
+    if let Some(native) = native
+        && hidshift_manager_ui::target_belongs_to_local_computer(
+            active,
+            Some(native.computer.identity),
+        )
+        && (active != ManagementOutputTarget::Wired
+            || output.effective_presentation
+                == hidshift::management::ManagementUsbPresentationKind::Fallback)
+    {
+        return this_computer_title(&native.computer.metadata.name, locale);
     }
-}
-
-pub(crate) fn this_computer_name(
-    native: &crate::transport::NativeCompanionSnapshot,
-    locale: Locale,
-) -> String {
-    format!(
-        "{} · {}",
-        text(locale, "このPC", "This computer"),
-        native.computer.metadata.name
-    )
-}
-
-pub(crate) fn route_state(
-    output: Option<ManagementOutputTargetStatus>,
-    locale: Locale,
-) -> &'static str {
-    if output.is_some_and(|output| output.active.is_some()) {
-        text(locale, "送信可能", "Ready")
-    } else {
-        text(locale, "接続待ち", "Waiting")
+    match active {
+        ManagementOutputTarget::Wired => text(locale, "有線USB", "Wired USB").into(),
+        ManagementOutputTarget::Ble(host) => host_name(host, names, locale),
     }
 }
 
@@ -338,7 +312,7 @@ pub(crate) fn UsbRouteIcon() -> impl IntoView {
 
 #[component]
 pub(crate) fn BluetoothRouteIcon() -> impl IntoView {
-    view! { <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 7 8 10V7L8 17l8-10-4-4v18l4-4" stroke-linecap="round" stroke-linejoin="round"/></svg> }
+    view! { <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 11-6 5V2l6 5L6 18" stroke-linecap="round" stroke-linejoin="round"/></svg> }
 }
 
 #[component]
@@ -376,6 +350,7 @@ mod tests {
             ("ホーム", "Home"),
             ("接続先", "Destinations"),
             ("入力機器", "Inputs"),
+            ("カスタマイズ", "Customize"),
             ("設定", "Settings"),
             ("サポート", "Support"),
         ] {

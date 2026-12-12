@@ -727,7 +727,7 @@ impl ManagementResponse {
                     active,
                     availability: availability_from_byte(bytes[9])?,
                     wired_ready: decode_bool(bytes[10])?,
-                    ready_ble_mask: bytes[11] & 0x0f,
+                    ready_ble_mask: bytes[11],
                     effective_presentation: ManagementUsbPresentationKind::from_byte(bytes[12])?,
                     mirror_configured: decode_bool(bytes[13])?,
                     operation_id: u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]),

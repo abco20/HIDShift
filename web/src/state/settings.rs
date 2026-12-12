@@ -65,44 +65,23 @@ impl AppState {
                 .with_untracked(ManagementCache::settings_schema_matches)
     }
 
-    pub fn target_expanded(&self, target: SettingTarget) -> bool {
-        self.expanded.with(|targets| targets.contains(&target))
-    }
-
-    pub fn toggle_target(&self, target: SettingTarget) {
-        self.expanded.update(|targets| {
-            if targets.contains(&target) {
-                targets.retain(|item| *item != target);
-            } else {
-                targets.push(target);
-            }
-        });
-        self.load_visible_settings(false);
-    }
-
     fn visible_target(&self, target: SettingTarget) -> bool {
-        let expanded = || {
-            self.expanded
-                .with_untracked(|targets| targets.contains(&target))
-        };
-        match (self.page.get_untracked(), target) {
-            (Page::Settings, SettingTarget::Global) => true,
-            (Page::Inputs, SettingTarget::Input(profile)) => {
-                expanded()
-                    && self.usb_devices.with_untracked(|devices| {
-                        devices
-                            .iter()
-                            .any(|device| device.identity.profile == profile)
-                    })
-            }
-            (Page::Destinations, SettingTarget::Destination(_)) => expanded(),
-            _ => false,
-        }
+        self.visible_settings().contains(&Some(target))
     }
 
     pub(super) fn clear_target(&self, target: SettingTarget) {
-        self.expanded
-            .update(|targets| targets.retain(|item| *item != target));
+        let mut selection = self.customization.get_untracked();
+        match target {
+            SettingTarget::Destination(output) if selection.destination == Some(output) => {
+                selection.destination = None;
+                self.customization.set(selection);
+            }
+            SettingTarget::Input(profile) if selection.profile == Some(profile) => {
+                selection.profile = None;
+                self.customization.set(selection);
+            }
+            _ => {}
+        }
         self.cache
             .update(|settings| settings.invalidate_setting_target(target));
         self.setting_edits
@@ -136,14 +115,7 @@ impl AppState {
         if !self.settings_available() {
             return;
         }
-        if self.page.get_untracked() == Page::Settings {
-            self.load_setting_target(SettingTarget::Global, fresh);
-            return;
-        }
-        for target in self.expanded.get_untracked() {
-            if !self.visible_target(target) {
-                continue;
-            }
+        for target in self.visible_settings().into_iter().flatten() {
             self.load_setting_target(target, fresh);
         }
     }
@@ -237,6 +209,10 @@ impl AppState {
 
     pub fn edit_settings(&self, edits: &[SettingEdit]) {
         self.apply_setting_edits(edits, false);
+    }
+
+    pub fn saving(&self) -> bool {
+        self.setting_edits.with(|edits| !edits.is_empty())
     }
 
     pub fn can_undo(&self) -> bool {
