@@ -16,6 +16,8 @@ Redistributed under the MIT option in [LICENSE-MIT](LICENSE-MIT).
   unused reservations. Each connection tracks submitted fragments until HCI
   completion or disconnect, which releases credits to senders on all links.
   Controller reset invalidates old grants and flushes link state.
+  `Connection::acl_tx_state` preserves the counts before disconnect returns
+  credits. A full event queue yields to the terminal disconnect event.
   `Connection::wait_for_transmitted_packets` waits for that link's outstanding
   fragments before HIDShift ends a manually paused link.
 - `host.rs` and `channel_manager.rs` count ACL fragments from encoded L2CAP

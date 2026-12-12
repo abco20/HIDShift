@@ -80,8 +80,8 @@ struct QueuedRequest {
 
 #[derive(Default)]
 struct HostNames {
-    values: [Option<String>; 4],
-    loaded: [bool; 4],
+    values: [Option<String>; hidshift::HOST_SLOT_COUNT],
+    loaded: [bool; hidshift::HOST_SLOT_COUNT],
 }
 
 /// Fails every queued request; callers hold their replies until answered.
@@ -435,6 +435,11 @@ impl CompanionActor {
             status: self
                 .status
                 .map(|value| snapshot_response(ManagementResponsePayload::Status(value))),
+            upper_bonds: self.cache.bond_state().map(|state| {
+                snapshot_response(ManagementResponsePayload::UpperBondState(
+                    state.upper_page(),
+                ))
+            }),
             bond_state: self
                 .cache
                 .bond_state()

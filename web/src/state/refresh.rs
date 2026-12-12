@@ -171,9 +171,22 @@ impl AppState {
             let payload = self
                 .read(connection, ManagementCommand::GetBondState, true)
                 .await?;
-            let ManagementResponsePayload::BondState(state) = payload else {
+            let ManagementResponsePayload::BondState(mut state) = payload else {
                 return Err(missing_payload("bond state"));
             };
+            if self.cache.with_untracked(|cache| {
+                cache
+                    .schema()
+                    .is_some_and(|schema| schema.has_upper_bond_page())
+            }) {
+                let ManagementResponsePayload::UpperBondState(page) = self
+                    .read(connection, ManagementCommand::GetUpperBondState, true)
+                    .await?
+                else {
+                    return Err(missing_payload("upper bond state"));
+                };
+                state.set_upper_page(page);
+            }
             self.update_bond_state(state);
         }
         if let Some(status) = self.status.get_untracked() {

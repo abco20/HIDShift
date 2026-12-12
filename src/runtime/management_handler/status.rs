@@ -80,7 +80,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 firmware_major: crate::FIRMWARE_VERSION_MAJOR,
                 firmware_minor: crate::FIRMWARE_VERSION_MINOR,
                 firmware_patch: crate::FIRMWARE_VERSION_PATCH,
-                capabilities: crate::management::MANAGEMENT_CAPABILITY_COMPANION_EVENTS
+                capabilities: crate::management::MANAGEMENT_CAPABILITY_EIGHT_HOSTS
+                    | crate::management::MANAGEMENT_CAPABILITY_COMPANION_EVENTS
                     | crate::management::MANAGEMENT_CAPABILITY_COMPUTER_TARGET_LINKS
                     | crate::management::MANAGEMENT_CAPABILITY_GUARDED_COMPUTER_SYNC,
             }),
@@ -97,10 +98,19 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     },
                 )
             }
+            ManagementCommand::GetUpperBondState => {
+                ManagementResponsePayload::UpperBondState(core::array::from_fn(|i| {
+                    self.bond_generation(HostId(i as u8 + 5))
+                }))
+            }
             ManagementCommand::GetBondState => {
                 ManagementResponsePayload::BondState(ManagementBondState {
                     generations: core::array::from_fn(|index| {
-                        self.bond_generation(HostId(index as u8 + 1))
+                        if index < 4 {
+                            self.bond_generation(HostId(index as u8 + 1))
+                        } else {
+                            None
+                        }
                     }),
                     wired_host: self.bridge.state().wired_ble_host,
                 })
@@ -138,12 +148,15 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     }
 
     pub fn management_status(&self) -> ManagementStatus {
-        let mut status = ManagementStatus::empty(u8::try_from(HOSTS.min(4)).unwrap_or(4));
+        let mut status = ManagementStatus::empty(
+            u8::try_from(HOSTS.min(crate::ids::HOST_SLOT_COUNT))
+                .unwrap_or(crate::ids::HOST_SLOT_MAX),
+        );
         status.active_host = self.bridge.state().hosts.active_target();
         status.pairing_host = self.bridge.state().pairable_host();
         status.usb = self.management_usb_status();
         status.storage_health = self.storage_health;
-        for index in 0..HOSTS.min(4) {
+        for index in 0..HOSTS.min(crate::ids::HOST_SLOT_COUNT) {
             let host_id = HostId((index + 1) as u8);
             if let Some(host) = self.bridge.state().hosts.host(host_id) {
                 status.hosts[index] = host_status(host);

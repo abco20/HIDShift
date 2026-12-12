@@ -104,7 +104,7 @@ impl DestinationView {
 pub fn ready_destinations(
     status: ManagementStatus,
     output: ManagementOutputTargetStatus,
-    names: &[String; 4],
+    names: &[String; hidshift::HOST_SLOT_COUNT],
     local: Option<&LocalComputer>,
 ) -> Vec<DestinationView> {
     let active = output.active;
@@ -156,7 +156,7 @@ pub fn ready_destinations(
     for (index, name) in names
         .iter()
         .enumerate()
-        .take(status.host_count.min(4) as usize)
+        .take(status.host_count.min(hidshift::HOST_SLOT_MAX) as usize)
     {
         let host = HostId((index + 1) as u8);
         if Some(host) == local_ble || !ble_ready(status, output, host) {
@@ -182,7 +182,7 @@ pub fn ready_destinations(
 pub fn ready_routes(
     status: ManagementStatus,
     output: ManagementOutputTargetStatus,
-    names: &[String; 4],
+    names: &[String; hidshift::HOST_SLOT_COUNT],
     local: Option<&LocalComputer>,
 ) -> Vec<ReadyRouteView> {
     let selected_ble = selected_ble_host(output);
@@ -230,7 +230,8 @@ fn ble_ready(status: ManagementStatus, output: ManagementOutputTargetStatus, hos
     let Some(index) = host.0.checked_sub(1).map(usize::from) else {
         return false;
     };
-    index < status.host_count.min(4) as usize && output.ready_ble_mask & (1 << index) != 0
+    index < status.host_count.min(hidshift::HOST_SLOT_MAX) as usize
+        && output.ready_ble_mask & (1 << index) != 0
 }
 
 pub fn shortcut_from_code(
@@ -461,6 +462,17 @@ mod tests {
         }
     }
 
+    fn test_names() -> [String; hidshift::HOST_SLOT_COUNT] {
+        core::array::from_fn(|i| {
+            match i {
+                0 => "Desk",
+                1 => "Laptop",
+                _ => "",
+            }
+            .into()
+        })
+    }
+
     fn connected_status() -> ManagementStatus {
         let mut status = ManagementStatus::empty(4);
         status.hosts[0] = ManagementHostStatus {
@@ -547,7 +559,7 @@ mod tests {
         let destinations = ready_destinations(
             connected_status(),
             ready_output(),
-            &["Desk".into(), "Laptop".into(), "".into(), "".into()],
+            &test_names(),
             Some(&local),
         );
 
@@ -569,7 +581,7 @@ mod tests {
         output.active = Some(ManagementOutputTarget::Ble(HostId(1)));
         output.wired_ready = false;
         let local = local_computer(Some(HostId(1)), false);
-        let names = ["Desk".into(), "Laptop".into(), "".into(), "".into()];
+        let names = test_names();
 
         for local in [Some(&local), None] {
             let destinations = ready_destinations(connected_status(), output, &names, local);
@@ -590,12 +602,7 @@ mod tests {
         output.selected = ManagementOutputTarget::Wired;
         output.active = Some(ManagementOutputTarget::Wired);
         let local = local_computer(Some(HostId(1)), true);
-        let routes = ready_routes(
-            connected_status(),
-            output,
-            &["Desk".into(), "Laptop".into(), "".into(), "".into()],
-            Some(&local),
-        );
+        let routes = ready_routes(connected_status(), output, &test_names(), Some(&local));
 
         assert_eq!(routes.len(), 3);
         assert_eq!(routes[0].route, DestinationRoute::Wired);
@@ -612,12 +619,8 @@ mod tests {
 
     #[test]
     fn browser_and_unidentified_wired_output_remain_separate() {
-        let destinations = ready_destinations(
-            connected_status(),
-            ready_output(),
-            &["Desk".into(), "Laptop".into(), "".into(), "".into()],
-            None,
-        );
+        let destinations =
+            ready_destinations(connected_status(), ready_output(), &test_names(), None);
 
         assert_eq!(destinations[0].id, DestinationId::Wired);
         assert_eq!(destinations[1].id, DestinationId::Ble(HostId(1)));
@@ -629,12 +632,8 @@ mod tests {
         let mut output = ready_output();
         output.wired_ready = false;
         let local = local_computer(Some(HostId(1)), true);
-        let destinations = ready_destinations(
-            connected_status(),
-            output,
-            &["Desk".into(), "Laptop".into(), "".into(), "".into()],
-            Some(&local),
-        );
+        let destinations =
+            ready_destinations(connected_status(), output, &test_names(), Some(&local));
 
         assert_eq!(destinations[0].id, DestinationId::ThisComputer);
         assert!(!destinations[0].wired);
@@ -649,12 +648,8 @@ mod tests {
         let mut output = ready_output();
         output.effective_presentation = ManagementUsbPresentationKind::Mirror;
         let local = local_computer(Some(HostId(1)), true);
-        let destinations = ready_destinations(
-            connected_status(),
-            output,
-            &["Desk".into(), "Laptop".into(), "".into(), "".into()],
-            Some(&local),
-        );
+        let destinations =
+            ready_destinations(connected_status(), output, &test_names(), Some(&local));
 
         assert_eq!(destinations[0].id, DestinationId::ThisComputer);
         assert!(!destinations[0].wired);
@@ -681,12 +676,7 @@ mod tests {
         output.availability = OutputTargetAvailability::ConnectedNotReady;
         output.wired_ready = false;
         output.ready_ble_mask = 0b0010;
-        let destinations = ready_destinations(
-            connected_status(),
-            output,
-            &["Desk".into(), "Laptop".into(), "".into(), "".into()],
-            None,
-        );
+        let destinations = ready_destinations(connected_status(), output, &test_names(), None);
 
         assert_eq!(destinations.len(), 1);
         assert_eq!(destinations[0].id, DestinationId::Ble(HostId(2)));

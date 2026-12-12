@@ -41,7 +41,7 @@ pub(super) async fn print_destinations(
         display_host(status.active_host.map(|host| host.0))
     );
     println!("destinations:");
-    for index in 0..status.host_count.min(4) as usize {
+    for index in 0..status.host_count.min(hidshift::HOST_SLOT_MAX) as usize {
         let flags = status.hosts[index];
         if !flags.known {
             continue;
@@ -116,6 +116,12 @@ pub(super) fn print_response(response: ManagementResponse) {
             value.flash_write_count,
             value.flash_failure_count
         ),
+        ManagementResponsePayload::History(event) if let Some(tx) = event.ble_disconnect_tx() => {
+            println!(
+                "#{:04} +{}s BLE disconnected host={} reason=0x{:02x} {}",
+                event.sequence, event.timestamp_seconds, event.subject, event.detail, tx
+            )
+        }
         ManagementResponsePayload::History(event) => println!(
             "#{:04} +{}s {} subject={} detail=0x{:02x} {:04x}:{:04x}",
             event.sequence,
@@ -224,6 +230,13 @@ pub(super) fn print_response(response: ManagementResponse) {
             for (index, generation) in state.generations.iter().enumerate() {
                 if let Some(generation) = generation {
                     println!("Slot {} bond generation: {}", index + 1, generation.get());
+                }
+            }
+        }
+        ManagementResponsePayload::UpperBondState(page) => {
+            for (i, generation) in page.iter().enumerate() {
+                if let Some(g) = generation {
+                    println!("Slot {} bond generation: {}", i + 5, g.get());
                 }
             }
         }

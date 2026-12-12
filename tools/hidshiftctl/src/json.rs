@@ -95,7 +95,7 @@ async fn destinations_json(
         return Err("status payload missing".into());
     };
     let mut destinations = Vec::new();
-    for index in 0..status.host_count.min(4) as usize {
+    for index in 0..status.host_count.min(hidshift::HOST_SLOT_MAX) as usize {
         if !status.hosts[index].known {
             continue;
         }
@@ -191,7 +191,7 @@ fn response_json(response: ManagementResponse) -> serde_json::Value {
                 "keyboards": status.usb.keyboard_count,
             },
             "storage": format!("{:?}", status.storage_health),
-            "destinations": status.hosts[..status.host_count.min(4) as usize]
+            "destinations": status.hosts[..status.host_count.min(hidshift::HOST_SLOT_MAX) as usize]
                 .iter()
                 .enumerate()
                 .map(|(index, host)| serde_json::json!({
@@ -235,15 +235,27 @@ fn response_json(response: ManagementResponse) -> serde_json::Value {
             "flash_writes_this_boot": value.flash_write_count,
             "flash_failures_this_boot": value.flash_failure_count,
         }),
-        ManagementResponsePayload::History(event) => serde_json::json!({
-            "sequence": event.sequence,
-            "timestamp_seconds": event.timestamp_seconds,
-            "kind": event.kind,
-            "subject": event.subject,
-            "detail": event.detail,
-            "vendor_id": event.vendor_id,
-            "product_id": event.product_id,
-        }),
+        ManagementResponsePayload::History(event) => {
+            let tx = event.ble_disconnect_tx();
+            let mut data = serde_json::json!({
+                "sequence": event.sequence,
+                "timestamp_seconds": event.timestamp_seconds,
+                "kind": event.kind,
+                "subject": event.subject,
+                "detail": event.detail,
+                "vendor_id": if tx.is_some() {0} else {event.vendor_id},
+                "product_id": if tx.is_some() {0} else {event.product_id},
+            });
+            if let Some(tx) = tx {
+                data["ble_tx"] = serde_json::json!({
+                    "source": tx.source.as_str(),
+                    "acl_free": tx.free,
+                    "acl_pending": tx.pending,
+                    "acl_other_pending": tx.other_pending,
+                });
+            }
+            data
+        }
         ManagementResponsePayload::Schema(schema) => serde_json::json!({
             "firmware": [schema.firmware_major, schema.firmware_minor, schema.firmware_patch],
             "protocol_version": hidshift::MANAGEMENT_PROTOCOL_VERSION,
@@ -266,6 +278,9 @@ fn response_json(response: ManagementResponse) -> serde_json::Value {
             "device_id": value.device_id,
             "bond_generation": value.bond_generation.map(hidshift::BondGeneration::get),
         }),
+        ManagementResponsePayload::UpperBondState(page) => {
+            serde_json::json!({"upper_bonds":page.map(|g|g.map(hidshift::BondGeneration::get))})
+        }
         ManagementResponsePayload::BondState(value) => serde_json::json!({
             "wired_host_id": value.wired_host.map(|host| host.0),
             "slot_bond_generations": value.generations.map(|generation| generation.map(hidshift::BondGeneration::get)),
@@ -321,6 +336,37 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn disconnect_reports_acl_pressure_separately_from_usb_ids() {
+        let mut event = hidshift::ManagementHistoryEvent {
+            kind: 2,
+            sequence: 4,
+            timestamp_seconds: 22,
+            subject: 3,
+            detail: 8,
+            vendor_id: u16::from_le_bytes([2, 1]),
+            product_id: u16::from_le_bytes([9, 2]),
+        };
+        let history = |event| {
+            response_json(ManagementResponse {
+                request_id: 0,
+                result: ManagementResult::Ok,
+                payload: ManagementResponsePayload::History(event),
+            })
+        };
+        let data = history(event);
+        assert_eq!(data["detail"], 8);
+        assert_eq!(data["ble_tx"]["source"], "during_notify");
+        assert_eq!(data["ble_tx"]["acl_free"], 1);
+        assert_eq!(data["ble_tx"]["acl_pending"], 9);
+        assert_eq!(data["ble_tx"]["acl_other_pending"], 2);
+        assert_eq!(data["vendor_id"], 0);
+        event.kind = 3;
+        let usb = history(event);
+        assert_eq!(usb["vendor_id"], event.vendor_id);
+        assert!(usb.get("ble_tx").is_none());
+    }
 
     #[test]
     fn status_and_host_info_include_reconnect_paused_as_a_boolean() {

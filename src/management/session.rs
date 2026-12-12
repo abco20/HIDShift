@@ -22,6 +22,14 @@ pub struct ManagementBondState {
 }
 
 impl ManagementBondState {
+    pub fn upper_page(&self) -> [Option<BondGeneration>; 4] {
+        core::array::from_fn(|i| self.generations[i + 4])
+    }
+
+    pub fn set_upper_page(&mut self, page: [Option<BondGeneration>; 4]) {
+        self.generations[4..].copy_from_slice(&page);
+    }
+
     pub fn generation(self, host_id: HostId) -> Option<BondGeneration> {
         let slot = host_id.validated().ok()?;
         self.generations[usize::from(slot.get() - 1)]

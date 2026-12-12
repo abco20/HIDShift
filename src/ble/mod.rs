@@ -23,7 +23,10 @@ pub enum BleHidAttribute {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BleHostAdapterEvent<'a> {
     Connected,
-    Disconnected,
+    Disconnected {
+        reason: u8,
+        tx: connection::BleDisconnectTx,
+    },
     SecurityChanged {
         encrypted: bool,
         bonded: bool,
@@ -60,7 +63,7 @@ pub fn bridge_events_from_ble_host_event<const N: usize>(
 
     match event {
         BleHostAdapterEvent::Connected => push_event(out, BridgeEvent::HostConnected { host_id }),
-        BleHostAdapterEvent::Disconnected => {
+        BleHostAdapterEvent::Disconnected { .. } => {
             push_event(out, BridgeEvent::HostDisconnected { host_id })
         }
         BleHostAdapterEvent::SecurityChanged {

@@ -1,4 +1,3 @@
-use super::connection::publish_ble_disconnected;
 use super::{BLE_ATTRIBUTE_TABLE_SIZE, BLE_CONNECTIONS_MAX, BLE_DEVICE_NAME};
 use crate::telemetry;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -127,10 +126,9 @@ pub(super) enum ConnectionProgress {
     Disconnected { reason: u8 },
 }
 
-// One GATT event can publish two messages. While draining them, a control
-// command can close each remaining slot and add its disconnect and diagnostic.
-pub(super) type GattPublications =
-    heapless::Deque<ControlMessage, { 2 * (BLE_CONNECTIONS_MAX + 1) }>;
+// One GATT event or admission publishes at most two messages. They drain
+// before processing the next event. Commands only request disconnection.
+pub(super) type GattPublications = heapless::Deque<ControlMessage, 2>;
 
 pub(super) fn restore_hid_subscriptions(
     server: &Server<'_>,
@@ -185,17 +183,9 @@ where
     P: PacketPool,
 {
     match event {
-        GattConnectionEvent::Disconnected { reason } => {
-            let reason = u8::from(reason);
-            let active = publish_ble_disconnected(host_id, reason, publications);
-            log::info!(
-                "firmware: ble slot {} disconnected reason=0x{:02x} active_ble={}",
-                slot,
-                reason,
-                active
-            );
-            ConnectionProgress::Disconnected { reason }
-        }
+        GattConnectionEvent::Disconnected { reason } => ConnectionProgress::Disconnected {
+            reason: reason.into(),
+        },
         GattConnectionEvent::Gatt { event } => {
             // ATT has a short response deadline. Never wait for the shared runtime
             // queue before acknowledging a GATT request: USB input can legitimately

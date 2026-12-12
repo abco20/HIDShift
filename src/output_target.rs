@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn usb_is_a_distinct_target_and_ble_slots_validate() {
         assert_eq!(OutputTarget::Wired.validate(), Ok(OutputTarget::Wired));
-        for id in 1..=4 {
+        for id in 1..=8 {
             assert_eq!(
                 OutputTarget::Ble(HostId(id)).validate(),
                 Ok(OutputTarget::Ble(HostId(id)))
@@ -232,7 +232,7 @@ mod tests {
             Err(OutputTargetError::InvalidBleHost)
         );
         assert_eq!(
-            OutputTarget::Ble(HostId(5)).validate(),
+            OutputTarget::Ble(HostId(9)).validate(),
             Err(OutputTargetError::InvalidBleHost)
         );
     }

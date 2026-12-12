@@ -103,7 +103,7 @@ enum CommandArgs {
     #[command(hide = true)]
     /// 入力の送信先を切り替え
     Select {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     #[command(hide = true)]
@@ -121,7 +121,7 @@ enum CommandArgs {
     #[command(hide = true)]
     /// 新しいPCやスマートフォンのペアリングを開始
     Pair {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     #[command(hide = true)]
@@ -130,37 +130,37 @@ enum CommandArgs {
     #[command(hide = true)]
     /// スロットに登録された機器を削除
     Forget {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     #[command(hide = true)]
     /// 接続を切断し、再接続を一時停止
     Disconnect {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     #[command(hide = true)]
     /// 再接続の一時停止を解除して接続を開始
     Connect {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     #[command(hide = true)]
     /// スロットの機器名と状態を表示
     Info {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     #[command(hide = true)]
     /// スロットの最終接続情報を表示
     Timing {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     #[command(hide = true)]
     /// スロットの表示名を変更（空文字列で自動名に戻す）
     Name {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         slot: u8,
         name: String,
     },
@@ -178,34 +178,34 @@ enum DestinationArgs {
     List,
     /// 入力の送信先を選択
     Select {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         id: u8,
     },
     /// 新しい接続先のペアリングを開始
     Add {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         id: u8,
     },
     /// ペアリングを中止
     Cancel,
     /// 登録を解除
     Forget {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         id: u8,
     },
     /// 接続を切断し、再接続を一時停止
     Disconnect {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         id: u8,
     },
     /// 再接続の一時停止を解除して接続を開始
     Connect {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         id: u8,
     },
     /// 表示名を変更
     Rename {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         id: u8,
         name: String,
     },
@@ -239,7 +239,7 @@ enum WiredArgs {
     Status,
     /// BLEスロットを有線USBと紐づける。スロット省略時は現在の紐づけを表示
     Link {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         slot: Option<u8>,
     },
     /// 有線USBとBLEスロットの紐づけを解除
@@ -258,7 +258,7 @@ enum TargetArgs {
     Usb,
     /// BLE Host slotを選択
     Ble {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=4))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     /// 選択中・稼働中の出力先とReady状態を表示
@@ -289,7 +289,7 @@ enum SettingsArgs {
         /// `input list` の profile 番号
         #[arg(long, value_name = "PROFILE_ID", value_parser = clap::value_parser!(u8).range(1..=8))]
         input: Option<u8>,
-        #[arg(long, conflicts_with = "input", value_name = "wired|1..4")]
+        #[arg(long, conflicts_with = "input", value_name = "wired|1..8")]
         destination: Option<String>,
     },
     /// 設定値を変更（例: on, slot-2, jis, 125%）
@@ -299,7 +299,7 @@ enum SettingsArgs {
         /// `input list` の profile 番号
         #[arg(long, value_name = "PROFILE_ID", value_parser = clap::value_parser!(u8).range(1..=8))]
         input: Option<u8>,
-        #[arg(long, conflicts_with = "input", value_name = "wired|1..4")]
+        #[arg(long, conflicts_with = "input", value_name = "wired|1..8")]
         destination: Option<String>,
     },
 }
@@ -597,7 +597,7 @@ mod tests {
     #[test]
     fn rejects_invalid_cli_slots_and_extra_arguments() {
         assert!(parse_arguments(["--hid", "select", "0"].map(str::to_owned)).is_err());
-        assert!(parse_arguments(["--ble", "pair", "5"].map(str::to_owned)).is_err());
+        assert!(parse_arguments(["--ble", "pair", "9"].map(str::to_owned)).is_err());
         assert!(parse_arguments(["--ble", "status", "extra"].map(str::to_owned)).is_err());
     }
 
@@ -625,7 +625,7 @@ mod tests {
                     .command,
                 CliCommand::Request(command)
             );
-            for invalid_slot in ["0", "5"] {
+            for invalid_slot in ["0", "9"] {
                 assert!(
                     parse_arguments(["destination", name, invalid_slot].map(str::to_owned))
                         .is_err()

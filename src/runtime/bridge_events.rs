@@ -23,8 +23,11 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         let mut events = heapless::Vec::<BridgeEvent, EVENTS>::new();
         bridge_events_from_ble_host_event(host_id, event, &mut events)?;
 
-        for event in events {
-            self.apply_bridge_event::<COMMANDS, ACTIONS>(event, commands)?;
+        for bridge_event in events {
+            self.apply_bridge_event::<COMMANDS, ACTIONS>(bridge_event, commands)?;
+        }
+        if let BleHostAdapterEvent::Disconnected { reason, tx } = event {
+            self.record_ble_disconnect(host_id, reason, tx);
         }
 
         Ok(())

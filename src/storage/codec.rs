@@ -73,7 +73,7 @@ pub fn encode_storage_image(state: &StorageState) -> Result<[u8; STORAGE_IMAGE_L
 }
 
 pub fn decode_storage_image(image: &[u8]) -> Result<StorageState, StorageError> {
-    if image.len() < STORAGE_IMAGE_LEN {
+    if image.len() < super::schema::LEGACY_IMAGE_LEN {
         return Err(StorageError::ImageTooShort);
     }
     if image[0..4] != STORAGE_MAGIC {
@@ -81,12 +81,20 @@ pub fn decode_storage_image(image: &[u8]) -> Result<StorageState, StorageError> 
     }
 
     let version = read_u16(&image[4..6]);
-    if version != 1 && version != STORAGE_SCHEMA_VERSION {
+    if !(1..=STORAGE_SCHEMA_VERSION).contains(&version) {
         return Err(StorageError::UnsupportedVersion);
     }
 
     let body_len = read_u16(&image[6..8]) as usize;
-    if !body_len_is_valid(body_len) {
+    let image_len = if version < 3 {
+        super::schema::LEGACY_IMAGE_LEN
+    } else {
+        STORAGE_IMAGE_LEN
+    };
+    if image.len() < image_len {
+        return Err(StorageError::ImageTooShort);
+    }
+    if !body_len_is_valid(body_len) || STORAGE_HEADER_LEN + body_len > image_len {
         return Err(StorageError::InvalidLength);
     }
 
@@ -99,10 +107,7 @@ pub fn decode_storage_image(image: &[u8]) -> Result<StorageState, StorageError> 
 
     // All writers program the entire fixed-size record, including its zero padding.
     // Without this check a torn write of only the CRC-covered prefix can look committed.
-    if image[total_len..STORAGE_IMAGE_LEN]
-        .iter()
-        .any(|&byte| byte != 0)
-    {
+    if image[total_len..image_len].iter().any(|&byte| byte != 0) {
         return Err(StorageError::InvalidLength);
     }
 
@@ -172,7 +177,7 @@ fn encode_output_target(target: StoredOutputTarget, out: &mut [u8]) {
 fn decode_output_target(bytes: &[u8]) -> Result<StoredOutputTarget, StorageError> {
     Ok(match bytes[0] {
         0 => StoredOutputTarget::Wired,
-        slot @ 1..=4 => StoredOutputTarget::Ble(
+        slot @ 1..=crate::ids::HOST_SLOT_MAX => StoredOutputTarget::Ble(
             HostSlot::try_from(slot).map_err(|_| StorageError::InvalidOutputTarget)?,
         ),
         _ => return Err(StorageError::InvalidOutputTarget),
@@ -186,7 +191,7 @@ fn encode_wired_ble_host(host: Option<HostSlot>, out: &mut [u8]) {
 fn decode_wired_ble_host(bytes: &[u8]) -> Result<Option<HostSlot>, StorageError> {
     match bytes[0] {
         0 => Ok(None),
-        slot @ 1..=4 => HostSlot::try_from(slot)
+        slot @ 1..=crate::ids::HOST_SLOT_MAX => HostSlot::try_from(slot)
             .map(Some)
             .map_err(|_| StorageError::InvalidOutputTarget),
         _ => Err(StorageError::InvalidOutputTarget),
@@ -342,7 +347,7 @@ fn decode_global_settings(bytes: &[u8]) -> Result<GlobalSettings, StorageError> 
 }
 
 fn validate_global_settings(settings: GlobalSettings) -> Result<(), StorageError> {
-    if settings.boot_target > 4
+    if settings.boot_target > crate::ids::HOST_SLOT_MAX
         || settings.switch_release_delay_ms > 1000
         || settings.button_short_action > 3
         || settings.button_long_action > 3
@@ -555,7 +560,7 @@ const fn body_len_is_valid(body_len: usize) -> bool {
         && STORAGE_HEADER_LEN + body_len <= STORAGE_IMAGE_LEN
 }
 
-fn crc32_without_header_crc(image: &[u8]) -> u32 {
+pub(super) fn crc32_without_header_crc(image: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for (index, byte) in image.iter().copied().enumerate() {
         if (12..16).contains(&index) {

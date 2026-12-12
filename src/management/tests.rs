@@ -112,7 +112,7 @@ fn settings_batch_wire_layout_and_invalid_arguments() {
     };
     let mut request_bytes = request.encode();
     assert_eq!(request_bytes[..7], [1, 42, 0x17, 3, 2, 4, 0]);
-    request_bytes[5] = 5;
+    request_bytes[5] = 9;
     assert_eq!(
         ManagementRequest::decode(&request_bytes),
         Err(ManagementProtocolError::InvalidArgument)
@@ -148,7 +148,7 @@ fn settings_batch_wire_layout_and_invalid_arguments() {
         Err(ManagementProtocolError::InvalidArgument)
     );
     bytes[6] = 0;
-    bytes[5] = 0x25;
+    bytes[5] = 0x29;
     assert_eq!(
         ManagementResponse::decode(&bytes),
         Err(ManagementProtocolError::InvalidArgument)
@@ -188,7 +188,7 @@ fn settings_batch_preserves_all_value_bits_without_growing_messages() {
         assert_eq!(settings, expected);
     }
     assert!(core::mem::size_of::<ManagementCommand>() <= 16);
-    assert!(core::mem::size_of::<ManagementResponse>() <= 36);
+    assert!(core::mem::size_of::<ManagementResponse>() <= 56);
 }
 
 #[test]
@@ -212,14 +212,14 @@ fn companion_event_and_client_session_round_trip() {
 
 #[test]
 fn status_response_round_trips_usb_and_host_state() {
-    let mut status = ManagementStatus::empty(4);
-    status.active_host = Some(HostId(2));
+    let mut status = ManagementStatus::empty(8);
+    status.active_host = Some(HostId(8));
     status.usb = ManagementUsbStatus {
         device_count: 2,
         interface_count: 3,
         keyboard_count: 1,
     };
-    status.hosts[1] = ManagementHostStatus {
+    status.hosts[7] = ManagementHostStatus {
         known: true,
         connected: true,
         encrypted: true,
@@ -232,7 +232,7 @@ fn status_response_round_trips_usb_and_host_state() {
         payload: ManagementResponsePayload::Status(status),
     };
     let bytes = response.encode();
-    assert_eq!(bytes[12], 0x1f);
+    assert_eq!(bytes[18], 0x1f);
     assert_eq!(ManagementResponse::decode(&bytes), Ok(response));
 }
 
@@ -414,9 +414,11 @@ fn extended_payloads_round_trip_in_default_att_packet() {
 #[test]
 fn guarded_computer_commands_and_bond_state_fit_one_att_packet() {
     let generation = BondGeneration::new(0x123456).unwrap();
-    let host_id = HostId(4);
+    let host_id = HostId(8);
     for command in [
         ManagementCommand::GetBondState,
+        ManagementCommand::GetUpperBondState,
+        ManagementCommand::StartPairing(HostId(8)),
         ManagementCommand::SetWiredHostLink {
             ble_host: Some(host_id),
             expected_generation: Some(generation),
@@ -442,7 +444,7 @@ fn guarded_computer_commands_and_bond_state_fit_one_att_packet() {
         request_id: 7,
         result: ManagementResult::Ok,
         payload: ManagementResponsePayload::BondState(ManagementBondState {
-            generations: [None, None, None, Some(generation)],
+            generations: [None, None, None, Some(generation), None, None, None, None],
             wired_host: Some(host_id),
         }),
     };

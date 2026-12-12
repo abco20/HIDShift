@@ -11,16 +11,25 @@ enum ReconnectMode {
     Resumed,
 }
 
-/// Session policy for retained bonds, independent of the selected input route.
+/// Retained bonds outnumber live links. A requested handoff never changes persisted pause flags.
 pub struct BleReconnectPolicy<const HOSTS: usize> {
     modes: [ReconnectMode; HOSTS],
     auto_reconnect: bool,
+    recent: [HostId; HOSTS],
+    active: Option<HostId>,
+    requested: Option<HostId>,
 }
 
 impl<const HOSTS: usize> BleReconnectPolicy<HOSTS> {
     pub fn from_storage(storage: Option<&StorageState>) -> Self {
         let mut policy = Self {
             modes: [ReconnectMode::Automatic; HOSTS],
+            recent: core::array::from_fn(|i| HostId(i as u8 + 1)),
+            active: storage.and_then(|s| match s.boot_target() {
+                crate::OutputTarget::Ble(id) => Some(id),
+                crate::OutputTarget::Wired => s.presentation.wired_ble_host.map(Into::into),
+            }),
+            requested: None,
             auto_reconnect: storage.is_none_or(|state| state.global_settings.auto_reconnect),
         };
         if let Some(storage) = storage {
@@ -31,8 +40,54 @@ impl<const HOSTS: usize> BleReconnectPolicy<HOSTS> {
         policy
     }
 
+    fn touch(&mut self, host: HostId) {
+        if let Some(i) = self.recent.iter().position(|h| *h == host) {
+            self.recent[i..].rotate_left(1);
+        }
+    }
+
+    pub fn connected(&mut self, host: HostId) {
+        self.touch(host);
+        if self.requested == Some(host) {
+            self.cancel_request();
+        }
+    }
+
+    pub fn activate(&mut self, host: HostId) {
+        self.active = Some(host);
+        self.touch(host);
+    }
+
+    pub fn cancel_request(&mut self) {
+        self.requested = None;
+    }
+
+    pub fn has_request(&self) -> bool {
+        self.requested.is_some()
+    }
+
+    /// Return the least recently used idle link to close. The caller waits
+    /// for its disconnect event before admitting the replacement.
+    pub fn request_link<const SLOTS: usize>(
+        &mut self,
+        slots: &BleConnectionSlots<SLOTS>,
+        host: HostId,
+    ) -> Option<usize> {
+        self.requested = slots.dispatch_slot_for_host(host).is_none().then_some(host);
+        if self.requested.is_none() || slots.has_free_slot() {
+            return None;
+        }
+        self.recent
+            .iter()
+            .filter(|id| Some(**id) != self.active)
+            .find_map(|id| slots.dispatch_slot_for_host(*id).map(|slot| slot.index()))
+    }
+
     pub fn set_paused(&mut self, host_id: HostId, paused: bool) {
         if let Some(index) = host_index::<HOSTS>(host_id) {
+            if paused && self.requested == Some(host_id) {
+                self.cancel_request();
+            }
             self.modes[index] = if paused {
                 ReconnectMode::Paused
             } else {
@@ -43,6 +98,9 @@ impl<const HOSTS: usize> BleReconnectPolicy<HOSTS> {
 
     pub fn reset_host(&mut self, host_id: HostId) {
         if let Some(index) = host_index::<HOSTS>(host_id) {
+            if self.requested == Some(host_id) {
+                self.cancel_request();
+            }
             self.modes[index] = ReconnectMode::Automatic;
         }
     }
@@ -74,9 +132,16 @@ impl<const HOSTS: usize> BleReconnectPolicy<HOSTS> {
         }
         let pairing_host =
             pairing_host.filter(|host| slots.dispatch_slot_for_host(*host).is_none());
+        let reserved = pairing_host
+            .or(self.requested)
+            .filter(|_| slots.connected_count() + 1 == SLOTS);
         for host in profiles {
             if let Some(bond) = host.bond
-                && self.allows_reconnect(host.host_id, pairing_host == Some(host.host_id))
+                && reserved.is_none_or(|id| id == host.host_id)
+                && self.allows_reconnect(
+                    host.host_id,
+                    pairing_host == Some(host.host_id) || self.requested == Some(host.host_id),
+                )
                 && slots.dispatch_slot_for_host(host.host_id).is_none()
                 && !slots.contains_peer(BlePeerIdentity::from_bond(bond))
             {
@@ -209,6 +274,50 @@ mod tests {
     use super::*;
     use crate::ble::connection::BlePairingBackoff;
     use crate::ble::connection::tests::{address_peer, peer, stored_host};
+
+    #[test]
+    fn explicit_switch_reserves_the_last_link_without_pausing_the_evicted_host() {
+        let profiles: [_; 8] =
+            core::array::from_fn(|i| stored_host(i as u8 + 1, peer(i as u8 + 1)));
+        let mut policy = BleReconnectPolicy::<8>::from_storage(None);
+        let mut slots = BleConnectionSlots::<4>::new();
+        for id in [1, 2, 3, 4] {
+            slots.connect_first_free(HostId(id), peer(id)).unwrap();
+            policy.connected(HostId(id));
+        }
+        policy.activate(HostId(1));
+        assert_eq!(policy.request_link(&slots, HostId(1)), None);
+        assert_eq!(policy.request_link(&slots, HostId(8)), Some(1));
+        slots.set_disconnected(1).unwrap();
+        let reserved = policy.evaluate(&profiles, &slots, None);
+        assert!(matches!(
+            reserved.admit(&profiles, peer(8)),
+            BlePeerAdmission::Reconnect(_)
+        ));
+        assert!(matches!(
+            reserved.admit(&profiles, peer(2)),
+            BlePeerAdmission::RejectBonded(_)
+        ));
+        policy.cancel_request();
+        assert!(matches!(
+            policy
+                .evaluate(&profiles, &slots, None)
+                .admit(&profiles, peer(2)),
+            BlePeerAdmission::Reconnect(_)
+        ));
+        let pairing = policy.evaluate(&profiles[..7], &slots, Some(HostId(8)));
+        assert_eq!(
+            pairing.admit(&profiles[..7], peer(8)),
+            BlePeerAdmission::Pair(HostId(8))
+        );
+        assert!(matches!(
+            pairing.admit(&profiles[..7], peer(2)),
+            BlePeerAdmission::RejectBonded(_)
+        ));
+        slots.connect_first_free(HostId(8), peer(8)).unwrap();
+        policy.connected(HostId(8));
+        assert_eq!(policy.request_link(&slots, HostId(5)), Some(2));
+    }
 
     #[test]
     fn reconnect_plan_fits_mixed_identities_and_rebuilds_only_when_membership_changes() {

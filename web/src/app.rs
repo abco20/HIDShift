@@ -255,7 +255,7 @@ pub(crate) fn this_computer_title(name: &str, locale: Locale) -> String {
 
 pub(crate) fn current_target(
     output: Option<ManagementOutputTargetStatus>,
-    names: &[String; 4],
+    names: &[String; hidshift::HOST_SLOT_COUNT],
     native: Option<&crate::transport::NativeCompanionSnapshot>,
     locale: Locale,
 ) -> String {
@@ -299,7 +299,11 @@ pub(crate) fn route_state(
     }
 }
 
-pub(crate) fn host_name(host: HostId, names: &[String; 4], locale: Locale) -> String {
+pub(crate) fn host_name(
+    host: HostId,
+    names: &[String; hidshift::HOST_SLOT_COUNT],
+    locale: Locale,
+) -> String {
     let index = host.0.saturating_sub(1) as usize;
     names
         .get(index)

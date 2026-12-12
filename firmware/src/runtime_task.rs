@@ -82,7 +82,7 @@ fn apply_next_control(owner: &mut DefaultRuntimeOwner, sink: &mut ChannelTaskSin
         ControlMessage::Tick { .. } => crate::RUNTIME_TICK_PENDING.mark_processed(),
         ControlMessage::BleHostEvent {
             host_id,
-            event: RuntimeBleHostEvent::Disconnected,
+            event: RuntimeBleHostEvent::Disconnected { .. },
         } => {
             crate::notification_queue::invalidate(*host_id);
         }

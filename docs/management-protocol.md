@@ -41,6 +41,11 @@ USB device payloads include the input profile ID used as the target for
 input-scoped settings. Only connected USB devices are enumerated; profiles are
 retained independently for reconnection.
 
+For a BLE disconnect (history kind 2), `detail` is the controller reason.
+Bytes 14–17 contain the disconnect context (0 if unavailable), free ACL
+credits, pending packets on this link and pending packets on other links.
+Read `hidshiftctl --hid support events` before rebooting to retain this evidence.
+
 Capability bit 1 (`companion_events`) exposes the Event characteristic and
 `GET_CLIENT_SESSION`. A status event contains a wrapping 16-bit sequence and
 only invalidates the client's snapshot; clients fetch status again before
@@ -61,7 +66,10 @@ Capability bit 3 enables guarded Companion synchronization. `GET_CLIENT_SESSION`
 MAC, and the slot's three-byte bond generation. USB and BLE report the same
 device ID. USB and UART return slot zero and generation zero. `GET_BOND_STATE`
 (`0x1a`, tag `0x0d`) returns the current Wired-linked slot, followed by four
-three-byte generations in slot order. A slot byte of zero means no link, and
+three-byte generations for slots 1–4. With capability bit 4, send the same
+opcode with payload `01` for slots 5–8 (tag `0x0e`, four generations only).
+Status now has 15 payload bytes, with eight host flags followed by storage
+health. Clients also accept legacy 11-byte status. A slot byte of zero means no link, and
 generation zero means no current generation. Generation values are little-endian.
 
 The manual `SET_WIRED_HOST_LINK` (`0x15`) takes a slot byte or zero to clear it.

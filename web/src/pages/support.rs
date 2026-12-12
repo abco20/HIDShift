@@ -87,6 +87,12 @@ fn format_duration(seconds: u32) -> String {
 }
 
 fn format_history(event: &ManagementHistoryEvent) -> String {
+    if let Some(tx) = event.ble_disconnect_tx() {
+        return format!(
+            "#{:04} +{}s BLE disconnected host={} reason=0x{:02x} {}",
+            event.sequence, event.timestamp_seconds, event.subject, event.detail, tx
+        );
+    }
     format!(
         "#{:04} +{}s kind={} subject={} detail=0x{:02x} {:04x}:{:04x}",
         event.sequence,

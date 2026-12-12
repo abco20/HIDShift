@@ -50,6 +50,52 @@ impl<const HOSTS: usize> Default for BleInputGate<HOSTS> {
     }
 }
 
+/// What the peripheral was doing when the link ended. The HCI reason is
+/// recorded separately, including for locally requested disconnects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BleDisconnectSource {
+    Controller,
+    DuringNotify,
+    LocalRequest,
+    NotifyTimeout,
+    NotifyOutOfMemory,
+    NotifyError,
+}
+
+impl BleDisconnectSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Controller => "controller",
+            Self::DuringNotify => "during_notify",
+            Self::LocalRequest => "local_request",
+            Self::NotifyTimeout => "notify_timeout",
+            Self::NotifyOutOfMemory => "notify_out_of_memory",
+            Self::NotifyError => "notify_error",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BleDisconnectTx {
+    pub source: BleDisconnectSource,
+    pub free: u8,
+    pub pending: u8,
+    pub other_pending: u8,
+}
+
+impl core::fmt::Display for BleDisconnectTx {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "source={} acl_free={} acl_pending={} acl_other_pending={}",
+            self.source.as_str(),
+            self.free,
+            self.pending,
+            self.other_pending
+        )
+    }
+}
+
 /// Consecutive HID notification failures tolerated before rebuilding a BLE
 /// connection. A successful notification proves forward progress and resets
 /// the streak.

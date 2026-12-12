@@ -12,7 +12,7 @@ pub struct TraySnapshot<'a> {
     pub connection_revision: u64,
     pub status: Option<ManagementStatus>,
     pub output: Option<ManagementOutputTargetStatus>,
-    pub host_names: &'a [Option<String>; 4],
+    pub host_names: &'a [Option<String>; hidshift::HOST_SLOT_COUNT],
     pub computer: &'a LocalComputer,
 }
 
@@ -55,7 +55,7 @@ pub fn update(app: &tauri::AppHandle, state: TraySnapshot<'_>) {
 pub(crate) fn ready_destination_items(
     status: ManagementStatus,
     output: ManagementOutputTargetStatus,
-    host_names: &[Option<String>; 4],
+    host_names: &[Option<String>; hidshift::HOST_SLOT_COUNT],
     computer: &LocalComputer,
 ) -> impl Iterator<Item = (String, String, bool)> {
     let names = core::array::from_fn(|index| host_names[index].clone().unwrap_or_default());
@@ -104,7 +104,7 @@ pub(crate) fn ready_destination_items(
 
 pub(crate) fn host_connection_items(
     status: ManagementStatus,
-    names: &[Option<String>; 4],
+    names: &[Option<String>; hidshift::HOST_SLOT_COUNT],
     connection_revision: u64,
 ) -> Vec<(String, String)> {
     status
@@ -180,6 +180,10 @@ mod tests {
             Some("Tablet".into()),
             Some(String::new()),
             None,
+            None,
+            None,
+            None,
+            None,
         ];
         let items = host_connection_items(status, &names, 12);
 
@@ -212,7 +216,7 @@ mod tests {
             "target-ble-1",
             "host-forget-1-12",
             "host-connect-0-12",
-            "host-disconnect-5-12",
+            "host-disconnect-9-12",
             "host-connect-1-x",
         ] {
             assert_eq!(host_connection_command(id), None);

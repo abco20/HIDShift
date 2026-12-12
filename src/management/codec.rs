@@ -54,7 +54,8 @@ const PAYLOAD_CLIENT_SESSION: u8 = 11;
 const PAYLOAD_OUTPUT_TARGET_STATUS: u8 = 9;
 const PAYLOAD_MIRROR_CANDIDATE: u8 = 10;
 const PAYLOAD_SETTINGS_BATCH: u8 = 12;
-const STATUS_PAYLOAD_LEN: u8 = 11;
+const STATUS_PAYLOAD_LEN: u8 = 15;
+const PAYLOAD_UPPER_BONDS: u8 = 14;
 const HOST_INFO_PAYLOAD_LEN: u8 = 15;
 const USB_DEVICE_PAYLOAD_LEN: u8 = 15;
 const DIAGNOSTICS_PAYLOAD_LEN: u8 = 15;
@@ -108,6 +109,7 @@ impl ManagementRequest {
             (OP_GET_DIAGNOSTICS, []) => ManagementCommand::GetDiagnostics,
             (OP_GET_HOST_TIMING, [host]) => ManagementCommand::GetHostTiming(HostId(*host)),
             (OP_GET_CLIENT_SESSION, []) => ManagementCommand::GetClientSession,
+            (OP_GET_BOND_STATE, [1]) => ManagementCommand::GetUpperBondState,
             (OP_GET_BOND_STATE, []) => ManagementCommand::GetBondState,
             (OP_SELECT_OUTPUT_TARGET, [kind, id]) => {
                 ManagementCommand::SelectOutputTarget(ManagementOutputTarget::decode(*kind, *id)?)
@@ -127,7 +129,7 @@ impl ManagementRequest {
             (OP_SET_WIRED_HOST_LINK, [host, guard @ ..]) => {
                 let ble_host = match *host {
                     0 => None,
-                    id @ 1..=4 => Some(HostId(id)),
+                    id @ 1..=crate::ids::HOST_SLOT_MAX => Some(HostId(id)),
                     _ => return Err(ManagementProtocolError::InvalidArgument),
                 };
                 let expected_generation = decode_generation_guard(guard)?;
@@ -264,6 +266,11 @@ impl ManagementRequest {
                 encode_host_command(&mut bytes, OP_GET_HOST_TIMING, host_id)
             }
             ManagementCommand::GetClientSession => bytes[2] = OP_GET_CLIENT_SESSION,
+            ManagementCommand::GetUpperBondState => {
+                bytes[2] = OP_GET_BOND_STATE;
+                bytes[3] = 1;
+                bytes[4] = 1;
+            }
             ManagementCommand::GetBondState => bytes[2] = OP_GET_BOND_STATE,
             ManagementCommand::SelectOutputTarget(target) => {
                 bytes[2] = OP_SELECT_OUTPUT_TARGET;
@@ -382,7 +389,7 @@ impl ManagementResponse {
                 for (index, host) in status.hosts.iter().enumerate() {
                     bytes[11 + index] = host.bits();
                 }
-                bytes[15] = status.storage_health as u8;
+                bytes[19] = status.storage_health as u8;
             }
             ManagementResponsePayload::HostInfo(info) => {
                 bytes[3] = PAYLOAD_HOST_INFO;
@@ -478,6 +485,16 @@ impl ManagementResponse {
                 bytes[6..12].copy_from_slice(&session.device_id);
                 BondGeneration::encode(session.bond_generation, &mut bytes[12..15]);
             }
+            ManagementResponsePayload::UpperBondState(generations) => {
+                bytes[3] = PAYLOAD_UPPER_BONDS;
+                bytes[4] = 12;
+                for (generation, chunk) in generations
+                    .into_iter()
+                    .zip(bytes[5..17].chunks_exact_mut(3))
+                {
+                    BondGeneration::encode(generation, chunk);
+                }
+            }
             ManagementResponsePayload::BondState(state) => {
                 bytes[3] = PAYLOAD_BOND_STATE;
                 bytes[4] = BOND_STATE_PAYLOAD_LEN;
@@ -535,8 +552,9 @@ impl ManagementResponse {
         let result = ManagementResult::from_byte(bytes[2])?;
         let payload = match (bytes[3], bytes[4]) {
             (PAYLOAD_NONE, 0) => ManagementResponsePayload::None,
-            (PAYLOAD_STATUS, STATUS_PAYLOAD_LEN) => {
-                if bytes[7] > 4 {
+            (PAYLOAD_STATUS, len @ (11 | STATUS_PAYLOAD_LEN)) => {
+                let count = usize::from(len - 7);
+                if usize::from(bytes[7]) > count {
                     return Err(ManagementProtocolError::InvalidArgument);
                 }
                 ManagementResponsePayload::Status(ManagementStatus {
@@ -548,13 +566,10 @@ impl ManagementResponse {
                         interface_count: bytes[9],
                         keyboard_count: bytes[10],
                     },
-                    hosts: [
-                        ManagementHostStatus::from_bits(bytes[11]),
-                        ManagementHostStatus::from_bits(bytes[12]),
-                        ManagementHostStatus::from_bits(bytes[13]),
-                        ManagementHostStatus::from_bits(bytes[14]),
-                    ],
-                    storage_health: StorageHealth::from_byte(bytes[15])
+                    hosts: core::array::from_fn(|i| {
+                        ManagementHostStatus::from_bits(if i < count { bytes[11 + i] } else { 0 })
+                    }),
+                    storage_health: StorageHealth::from_byte(bytes[11 + count])
                         .ok_or(ManagementProtocolError::InvalidArgument)?,
                 })
             }
@@ -680,11 +695,20 @@ impl ManagementResponse {
                     bond_generation: None,
                 })
             }
+            (PAYLOAD_UPPER_BONDS, 12) => {
+                ManagementResponsePayload::UpperBondState(core::array::from_fn(|i| {
+                    BondGeneration::decode(&bytes[5 + 3 * i..])
+                }))
+            }
             (PAYLOAD_BOND_STATE, BOND_STATE_PAYLOAD_LEN) => {
                 ManagementResponsePayload::BondState(ManagementBondState {
                     wired_host: decode_optional_host(bytes[5]),
                     generations: core::array::from_fn(|index| {
-                        BondGeneration::decode(&bytes[6 + index * 3..])
+                        if index < 4 {
+                            BondGeneration::decode(&bytes[6 + index * 3..])
+                        } else {
+                            None
+                        }
                     }),
                 })
             }
@@ -743,7 +767,7 @@ impl ManagementOutputTarget {
     fn decode(kind: u8, id: u8) -> Result<Self, ManagementProtocolError> {
         match (kind, id) {
             (0, 0) => Ok(Self::Wired),
-            (1, 1..=4) => Ok(Self::Ble(HostId(id))),
+            (1, 1..=crate::ids::HOST_SLOT_MAX) => Ok(Self::Ble(HostId(id))),
             _ => Err(ManagementProtocolError::InvalidArgument),
         }
     }
@@ -820,9 +844,9 @@ fn decode_setting_target(scope: u8, target: u8) -> Result<SettingTarget, Managem
             InputProfileId::new(target).ok_or(ManagementProtocolError::InvalidArgument)?,
         )),
         (2, 0) => Ok(SettingTarget::Destination(OutputTarget::Wired)),
-        (2, 1..=4) => Ok(SettingTarget::Destination(OutputTarget::Ble(HostId(
-            target,
-        )))),
+        (2, 1..=crate::ids::HOST_SLOT_MAX) => Ok(SettingTarget::Destination(OutputTarget::Ble(
+            HostId(target),
+        ))),
         _ => Err(ManagementProtocolError::InvalidArgument),
     }
 }

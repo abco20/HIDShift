@@ -380,12 +380,16 @@ pub(super) fn choice_label(
     }
     use SettingId::*;
     match (id, choice.value) {
-        (BootTarget, value @ 0..=4) => [
+        (BootTarget, value @ 0..=8) => [
             "Last used destination",
             "Slot 1",
             "Slot 2",
             "Slot 3",
             "Slot 4",
+            "Slot 5",
+            "Slot 6",
+            "Slot 7",
+            "Slot 8",
         ][value as usize],
         (ButtonShortAction | ButtonLongAction | ButtonVeryLongAction, value @ 0..=3) => [
             "Do nothing",

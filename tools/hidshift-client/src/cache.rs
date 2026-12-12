@@ -50,9 +50,12 @@ impl ManagementCache {
         self.bond_state
     }
 
-    pub fn store_bond_state(&mut self, state: ManagementBondState) -> [bool; 4] {
+    pub fn store_bond_state(
+        &mut self,
+        state: ManagementBondState,
+    ) -> [bool; hidshift::HOST_SLOT_COUNT] {
         let Some(previous) = self.bond_state.replace(state) else {
-            return [false; 4];
+            return [false; hidshift::HOST_SLOT_COUNT];
         };
         if previous.wired_host != state.wired_host {
             self.remove(GetOutputTargetStatus);
@@ -164,8 +167,18 @@ impl ManagementCache {
             return;
         }
         let key = match (command, response.payload) {
-            (GetBondState, Payload::BondState(state)) => {
+            (GetBondState, Payload::BondState(mut state)) => {
+                if let Some(previous) = self.bond_state {
+                    state.set_upper_page(previous.upper_page());
+                }
                 self.store_bond_state(state);
+                return;
+            }
+            (GetUpperBondState, Payload::UpperBondState(page)) => {
+                if let Some(mut state) = self.bond_state {
+                    state.set_upper_page(page);
+                    self.store_bond_state(state);
+                }
                 return;
             }
             (GetSetting { id, target } | SetSetting { id, target, .. }, payload) => {
@@ -347,7 +360,16 @@ mod tests {
         let wired = SettingTarget::Destination(OutputTarget::Wired);
         let id = SettingId::DestinationPlatform;
         let state = |generation| ManagementBondState {
-            generations: [None, hidshift::BondGeneration::new(generation), None, None],
+            generations: [
+                None,
+                hidshift::BondGeneration::new(generation),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
             wired_host: Some(host),
         };
 

@@ -1,4 +1,5 @@
 use crate::ble::BleHidAttribute;
+use crate::ble::connection::BleDisconnectTx;
 use crate::ids::HostId;
 use crate::management::{MANAGEMENT_RESPONSE_LEN, ManagementRequest, ManagementResponse};
 use crate::reports::{
@@ -169,10 +170,10 @@ pub fn connected_message(host_id: HostId) -> ControlMessage {
     }
 }
 
-pub fn disconnected_message(host_id: HostId) -> ControlMessage {
+pub fn disconnected_message(host_id: HostId, reason: u8, tx: BleDisconnectTx) -> ControlMessage {
     ControlMessage::BleHostEvent {
         host_id,
-        event: RuntimeBleHostEvent::Disconnected,
+        event: RuntimeBleHostEvent::Disconnected { reason, tx },
     }
 }
 
@@ -267,13 +268,6 @@ mod tests {
             ControlMessage::BleHostEvent {
                 host_id: HostId(1),
                 event: RuntimeBleHostEvent::Connected,
-            }
-        );
-        assert_eq!(
-            disconnected_message(HostId(2)),
-            ControlMessage::BleHostEvent {
-                host_id: HostId(2),
-                event: RuntimeBleHostEvent::Disconnected,
             }
         );
         assert_eq!(

@@ -11,7 +11,7 @@ use embassy_sync::waitqueue::WakerRegistration;
 #[cfg(feature = "security")]
 use embassy_time::TimeoutError;
 
-use crate::connection::{ConnParams, Connection, ConnectionEvent, SecurityLevel};
+use crate::connection::{AclTxState, ConnParams, Connection, ConnectionEvent, SecurityLevel};
 use crate::host::EventHandler;
 use crate::pdu::Pdu;
 use crate::prelude::sar::PacketReassembly;
@@ -31,6 +31,22 @@ struct State<'d, P> {
 }
 
 impl<P> State<'_, P> {
+    fn acl_tx_state(&self, index: usize) -> AclTxState {
+        let count = |n: usize| n.min(u8::MAX as usize) as u8;
+        AclTxState {
+            free: count(self.free_acl_credits),
+            pending: count(self.connections[index].outstanding_acl_packets),
+            other_pending: count(
+                self.connections
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != index)
+                    .map(|(_, link)| link.outstanding_acl_packets)
+                    .sum(),
+            ),
+        }
+    }
+
     fn reclaim_acl_credits(&mut self, packets: usize) {
         if packets != 0 {
             self.free_acl_credits += packets;
@@ -341,27 +357,44 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         self.with_connected_handle(h, |storage| f(&mut storage.reassembly))
     }
 
+    pub(crate) fn acl_tx_state(&self, index: u8) -> AclTxState {
+        let state = self.state.borrow();
+        let index = index as usize;
+        state.connections[index]
+            .disconnect_tx
+            .unwrap_or_else(|| state.acl_tx_state(index))
+    }
+
     pub(crate) fn disconnected(&self, h: ConnHandle, reason: Status) -> Result<(), Error> {
         let mut state = self.state.borrow_mut();
-        for storage in state.connections.iter_mut() {
-            if Some(h) == storage.handle && storage.state != ConnectionState::Disconnected {
-                storage.state = ConnectionState::Disconnected;
-                let outstanding = core::mem::take(&mut storage.outstanding_acl_packets);
-                storage.acl_credit_waker.wake();
-                storage.acl_transmitted_waker.wake();
-                storage.clear_inboxes();
-                let _ = storage.events.try_send(ConnectionEvent::Disconnected { reason });
-                #[cfg(feature = "connection-metrics")]
-                storage.metrics.reset();
-                #[cfg(feature = "security")]
-                {
-                    storage.security_level = SecurityLevel::NoEncryption;
-                    storage.bondable = false;
-                    let _ = self.security_manager.disconnect(h, storage.peer_identity);
-                }
-                state.reclaim_acl_credits(outstanding);
-                return Ok(());
+        if let Some(index) = state
+            .connections
+            .iter()
+            .position(|storage| Some(h) == storage.handle && storage.state != ConnectionState::Disconnected)
+        {
+            let snapshot = state.acl_tx_state(index);
+            let storage = &mut state.connections[index];
+            storage.disconnect_tx = Some(snapshot);
+            storage.state = ConnectionState::Disconnected;
+            let outstanding = core::mem::take(&mut storage.outstanding_acl_packets);
+            storage.acl_credit_waker.wake();
+            storage.acl_transmitted_waker.wake();
+            storage.clear_inboxes();
+            // A terminal event must survive a burst of parameter/PHY updates.
+            if storage.events.is_full() {
+                storage.events.clear();
             }
+            let _ = storage.events.try_send(ConnectionEvent::Disconnected { reason });
+            #[cfg(feature = "connection-metrics")]
+            storage.metrics.reset();
+            #[cfg(feature = "security")]
+            {
+                storage.security_level = SecurityLevel::NoEncryption;
+                storage.bondable = false;
+                let _ = self.security_manager.disconnect(h, storage.peer_identity);
+            }
+            state.reclaim_acl_credits(outstanding);
+            return Ok(());
         }
         warn!("[link][disconnect] connection handle {:?} not found", h);
         Err(Error::NotFound)
@@ -379,6 +412,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         for storage in state.connections.iter_mut() {
             if ConnectionState::Disconnected == storage.state && storage.refcount == 0 {
                 storage.events.clear();
+                storage.disconnect_tx = None;
                 storage.clear_inboxes();
                 storage.state = ConnectionState::Connecting;
                 storage.generation = storage.generation.wrapping_add(1);
@@ -918,6 +952,7 @@ pub struct ConnectionStorage<P> {
     pub att_mtu: u16,
     generation: u32,
     outstanding_acl_packets: usize,
+    disconnect_tx: Option<AclTxState>,
     acl_credit_waker: WakerRegistration,
     acl_transmitted_waker: WakerRegistration,
     pub refcount: u8,
@@ -1013,6 +1048,7 @@ impl<P> ConnectionStorage<P> {
             att_mtu: 23,
             generation: 0,
             outstanding_acl_packets: 0,
+            disconnect_tx: None,
             acl_credit_waker: WakerRegistration::new(),
             acl_transmitted_waker: WakerRegistration::new(),
             refcount: 0,
@@ -1301,6 +1337,67 @@ pub(crate) mod tests {
         assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
         assert!(mgr.poll_request_to_send(second, 3, None).is_pending());
         assert!(matches!(mgr.poll_request_to_send(second, 2, None), Poll::Ready(Ok(_))));
+    }
+
+    #[test]
+    fn disconnect_snapshot_precedes_reclaim_and_expires_on_reuse() {
+        let mgr = setup();
+        mgr.initialize_acl_credits(12);
+        let a = ConnHandle::new(1);
+        let b = ConnHandle::new(2);
+        let first = connect_peripheral(mgr, a);
+        let second = connect_peripheral(mgr, b);
+        for (handle, count) in [(a, 10), (b, 2)] {
+            let Poll::Ready(Ok(mut grant)) = mgr.poll_request_to_send(handle, count, None) else {
+                panic!("expected credits");
+            };
+            grant.confirm(count).unwrap();
+        }
+        let full = AclTxState {
+            free: 0,
+            pending: 10,
+            other_pending: 2,
+        };
+        assert_eq!(first.acl_tx_state(), full);
+        mgr.disconnected(a, Status::CONN_TIMEOUT).unwrap();
+        assert_eq!(first.acl_tx_state(), full);
+        assert_eq!(second.acl_tx_state().free, 10);
+        drop(first);
+        let reused = connect_peripheral(mgr, a);
+        assert_eq!(
+            reused.acl_tx_state(),
+            AclTxState {
+                free: 10,
+                pending: 0,
+                other_pending: 2
+            }
+        );
+    }
+
+    #[test]
+    fn full_event_inbox_cannot_hide_disconnect_during_tx() {
+        let mgr = setup();
+        let handle = ConnHandle::new(1);
+        let conn = connect_peripheral(mgr, handle);
+        for _ in 0..config::CONNECTION_EVENT_QUEUE_SIZE {
+            mgr.post_handle_event(
+                handle,
+                ConnectionEvent::ConnectionParamsUpdated {
+                    conn_interval: embassy_time::Duration::from_millis(15),
+                    peripheral_latency: 0,
+                    supervision_timeout: embassy_time::Duration::from_secs(4),
+                },
+            )
+            .unwrap();
+        }
+        mgr.disconnected(handle, Status::CONN_TIMEOUT).unwrap();
+        assert!(!conn.is_connected());
+        assert!(matches!(
+            block_on(conn.next()),
+            ConnectionEvent::Disconnected {
+                reason: Status::CONN_TIMEOUT
+            }
+        ));
     }
 
     #[test]

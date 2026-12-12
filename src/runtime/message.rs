@@ -322,7 +322,10 @@ impl TryFrom<RuntimeInput<'_>> for ControlMessage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeBleHostEvent {
     Connected,
-    Disconnected,
+    Disconnected {
+        reason: u8,
+        tx: crate::ble::connection::BleDisconnectTx,
+    },
     SecurityChanged {
         encrypted: bool,
         bonded: bool,
@@ -339,7 +342,10 @@ impl RuntimeBleHostEvent {
     pub fn as_borrowed(&self) -> BleHostAdapterEvent<'_> {
         match self {
             Self::Connected => BleHostAdapterEvent::Connected,
-            Self::Disconnected => BleHostAdapterEvent::Disconnected,
+            Self::Disconnected { reason, tx } => BleHostAdapterEvent::Disconnected {
+                reason: *reason,
+                tx: *tx,
+            },
             Self::SecurityChanged {
                 encrypted,
                 bonded,
@@ -368,7 +374,9 @@ impl TryFrom<BleHostAdapterEvent<'_>> for RuntimeBleHostEvent {
     fn try_from(event: BleHostAdapterEvent<'_>) -> Result<Self, Self::Error> {
         match event {
             BleHostAdapterEvent::Connected => Ok(Self::Connected),
-            BleHostAdapterEvent::Disconnected => Ok(Self::Disconnected),
+            BleHostAdapterEvent::Disconnected { reason, tx } => {
+                Ok(Self::Disconnected { reason, tx })
+            }
             BleHostAdapterEvent::SecurityChanged {
                 encrypted,
                 bonded,

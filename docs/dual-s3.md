@@ -25,7 +25,10 @@ Device S3 native USB uses GPIO19 D− and GPIO20 D+.
 
 ## Output and presentation
 
-At most one output is active, either Wired USB or BLE host 1–4. When
+HIDShift remembers eight BLE hosts and maintains up to four simultaneous links.
+Selecting an offline host or starting pairing when all links are busy frees the
+least recently used inactive link. Its pairing is retained. Only one output
+receives input at a time. When
 Companion links Wired to a BLE slot on the same PC, selecting either route
 selects that PC. HIDShift prefers Wired and can use the linked BLE slot when
 the UART link drops or USB remains unconfigured for one second. It waits for

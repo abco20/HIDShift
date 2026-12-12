@@ -2,12 +2,12 @@ import { expect, test } from "@playwright/test";
 
 test.use({ locale: "en-US" });
 
-test("ready and paused Bluetooth hosts can be renamed inline", async ({ page }) => {
-  const writes: Array<[number, string]> = [];
-  await page.exposeFunction("recordRename", (host: number, name: string) => writes.push([host, name]));
+test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
-    const names = ["", "Desk", "Travel"];
-    const flags = [0, 0x0f, 0x19];
+    const names = ["", "Desk", "Travel", "PC3", "PC4", "PC5", "PC6", "PC7", "PC8"];
+    const flags = [0, 0x0f, 0x19, 9, 9, 9, 9, 9, 0];
+    const pairingRequests: number[] = [];
+    Object.assign(window, { pairingRequests });
     const device = Object.assign(new EventTarget(), {
       async open() {},
       async sendReport(_reportId: number, bytes: Uint8Array) {
@@ -16,7 +16,12 @@ test("ready and paused Bluetooth hosts can be renamed inline", async ({ page }) 
         response.set([1, requestId, 0]);
         switch (opcode) {
           case 0x01: // Ready slot 1, paused slot 2.
-            response.set([1, 11, 1, 0, 4, 0, 0, 0, flags[1], flags[2]], 3);
+            response.set([1, 15, 1, 0, 8, 0, 0, 0, ...flags.slice(1)], 3);
+            break;
+          case 0x03: // Another client bonded the final slot after the status read.
+            pairingRequests.push(host);
+            flags[8] = 9;
+            response.set([3, 1, 15, 1, 0, 8, 0, 0, 0, ...flags.slice(1)], 2);
             break;
           case 0x05:
           case 0x06: {
@@ -31,7 +36,7 @@ test("ready and paused Bluetooth hosts can be renamed inline", async ({ page }) 
             break;
           }
           case 0x0b: // Settings schema v2.
-            response.set([6, 8, 2, 0, 42, 16, 4, 0xf7, 0x39, 0xbf, 0x5c], 3);
+            response.set([6, 8, 2, 0, 42, 16, 4, 0xf3, 0x41, 0x4a, 0x2e], 3);
             break;
           case 0x0e:
             response.set([8, 10, host], 3);
@@ -58,9 +63,23 @@ test("ready and paused Bluetooth hosts can be renamed inline", async ({ page }) 
   await page.goto("/");
   await page.getByRole("button", { name: "Connect with USB HID" }).click();
   await page.locator(".nav-button:visible").getByText("Destinations", { exact: true }).click();
+});
+
+test("adding a destination uses the free slot and handles a concurrent bond", async ({ page }) => {
+  const add = page.getByRole("button", { name: "Add destination" });
+  await add.click();
+  await expect(page.getByText(/This destination is already paired/)).toBeVisible();
+  await expect(page.getByText(/All slots are full/)).toBeVisible();
+  await expect(add).toBeDisabled();
+  expect(await page.evaluate(() => (window as any).pairingRequests)).toEqual([8]);
+});
+
+test("ready and paused Bluetooth hosts can be renamed inline", async ({ page }) => {
+  const writes: Array<[number, string]> = [];
+  await page.exposeFunction("recordRename", (host: number, name: string) => writes.push([host, name]));
   const row = (name: string) => page.locator(".row").filter({ has: page.getByText(name, { exact: true }) });
   const input = page.getByRole("textbox", { name: "Display name" });
-  await expect(page.getByRole("button", { name: "Rename" })).toHaveCount(2);
+  await expect(page.getByRole("button", { name: "Rename" })).toHaveCount(7);
   await expect(row("Wired USB").getByRole("button", { name: "Rename" })).toHaveCount(0);
 
   await row("Desk").getByRole("button", { name: "Rename" }).click();

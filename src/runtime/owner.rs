@@ -286,7 +286,7 @@ mod tests {
             (
                 "StorageState",
                 size_of::<crate::storage::StorageState>(),
-                usize::MAX,
+                1536,
             ),
             ("RuntimeInputMessage", size_of::<RuntimeInputMessage>(), 320),
             ("ControlMessage", size_of::<crate::ControlMessage>(), 280),
@@ -296,7 +296,7 @@ mod tests {
             (
                 "RuntimeCommandQueues",
                 size_of::<DefaultRuntimeCommandQueues>(),
-                13 * 1024,
+                14 * 1024,
             ),
             ("RuntimeOwner", size_of::<DefaultRuntimeOwner>(), 23 * 1024),
         ];

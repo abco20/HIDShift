@@ -43,6 +43,10 @@ fn choice_alias(id: hidshift::SettingId, input: &str) -> Option<i32> {
         (SettingId::BootTarget, "slot-2" | "slot2") => 2,
         (SettingId::BootTarget, "slot-3" | "slot3") => 3,
         (SettingId::BootTarget, "slot-4" | "slot4") => 4,
+        (SettingId::BootTarget, "slot-5" | "slot5") => 5,
+        (SettingId::BootTarget, "slot-6" | "slot6") => 6,
+        (SettingId::BootTarget, "slot-7" | "slot7") => 7,
+        (SettingId::BootTarget, "slot-8" | "slot8") => 8,
         (
             SettingId::ButtonShortAction
             | SettingId::ButtonLongAction
@@ -97,6 +101,10 @@ pub(super) fn choice_cli_name(id: hidshift::SettingId, value: i32) -> &'static s
         (SettingId::BootTarget, 2) => "slot-2",
         (SettingId::BootTarget, 3) => "slot-3",
         (SettingId::BootTarget, 4) => "slot-4",
+        (SettingId::BootTarget, 5) => "slot-5",
+        (SettingId::BootTarget, 6) => "slot-6",
+        (SettingId::BootTarget, 7) => "slot-7",
+        (SettingId::BootTarget, 8) => "slot-8",
         (
             SettingId::ButtonShortAction
             | SettingId::ButtonLongAction
@@ -156,7 +164,7 @@ pub(super) fn setting_target_help(descriptor: &SettingDescriptor) -> &'static st
     match descriptor.scope {
         SettingScope::Global => "本体全体",
         SettingScope::Input => "USB入力プロファイル（--inputが必要）",
-        SettingScope::Destination => "接続先（--destination wired|1..4が必要）",
+        SettingScope::Destination => "接続先（--destination wired|1..8が必要）",
     }
 }
 
@@ -178,9 +186,9 @@ pub(super) fn setting_command(
         (SettingScope::Destination, None, Some(value)) => {
             let id: u8 = value
                 .parse()
-                .map_err(|_| "destination must be wired or 1..4")?;
-            if !(1..=4).contains(&id) {
-                return Err("destination must be wired or 1..4".into());
+                .map_err(|_| "destination must be wired or 1..8")?;
+            if !(1..=hidshift::HOST_SLOT_MAX).contains(&id) {
+                return Err("destination must be wired or 1..8".into());
             }
             SettingTarget::Destination(hidshift::OutputTarget::Ble(hidshift::HostId(id)))
         }
@@ -242,7 +250,7 @@ pub(super) async fn list_settings(
         }
     }
     targets.push(SettingTarget::Destination(OutputTarget::Wired));
-    for (index, host) in status.hosts[..status.host_count.min(4) as usize]
+    for (index, host) in status.hosts[..status.host_count.min(hidshift::HOST_SLOT_MAX) as usize]
         .iter()
         .enumerate()
     {

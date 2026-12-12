@@ -54,8 +54,8 @@ test("settings load in batches for visible targets and paired edits can be undon
             response.set([3, 15, id, id + 1, 2, 1, 0, 1, 0, 4, 0, 4, id + 1], 3);
             response.set(new TextEncoder().encode(id === 0 ? "Keys" : "Pad2"), 16);
             break;
-          case 0x0b: // Settings schema v2, 42 settings, hash 0x5cbf39f7.
-            response.set([6, 8, 2, 0, 42, 16, 4, 0xf7, 0x39, 0xbf, 0x5c], 3);
+          case 0x0b: // Settings schema v2, 42 settings, hash 0x2e4a41f3.
+            response.set([6, 8, 2, 0, 42, 16, 4, 0xf3, 0x41, 0x4a, 0x2e], 3);
             break;
           case 0x10: // BLE slot 1 active, both BLE slots ready, Wired unavailable.
             response.set([9, 14, 1, 1, 1, 1, 0, 0, 3], 3);
@@ -179,7 +179,7 @@ test("settings load in batches for visible targets and paired edits can be undon
 
   await navigate("Destinations");
   const destinations = page.locator("section").filter({
-    has: page.getByRole("heading", { name: "Per-destination keyboard" }),
+    has: page.getByRole("heading", { name: "Per-destination settings" }),
   });
   const desk = destinations.getByRole("button", { name: "Desk" });
   await expect(desk).toBeVisible();
@@ -198,6 +198,7 @@ test("settings load in batches for visible targets and paired edits can be undon
   await navigate("Settings");
   await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
   await expect(page.getByRole("combobox", { name: "Startup destination" })).toBeEnabled();
+  await expect(page.getByRole("combobox", { name: "Startup destination" }).locator('option[value="8"]')).toHaveText("Slot 8");
   const globalReads = (await settingReads()).slice(firstReads.length + destinationReads.length);
   expect(globalReads.map((request) => request.slice(4, 7))).toEqual([[0, 0, 0]]);
   expect((await requests()).filter((request) => request[2] === 0x0c)).toHaveLength(0);
