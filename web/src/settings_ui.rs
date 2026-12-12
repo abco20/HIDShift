@@ -18,29 +18,8 @@ use controls::{choice_label, setting_copy, shortcut_control, usage_control};
 type EditValue = SendWrapper<Rc<dyn Fn(i32)>>;
 
 #[component]
-pub(crate) fn SettingsDisclosure(
-    state: AppState,
-    target: SettingTarget,
-    flags: u8,
-    label: String,
-    locale: Locale,
-) -> impl IntoView {
-    let expanded_state = state.clone();
-    let toggle_state = state.clone();
-    let expanded = Memo::new(move |_| expanded_state.target_expanded(target));
-    view! {
-        <div class="settings-disclosure">
-            <button type="button" class="secondary compact" aria-expanded=move || expanded.get().to_string()
-                on:click=move |_| toggle_state.toggle_target(target)>{label}<span aria-hidden="true">{move || if expanded.get() { "−" } else { "+" }}</span></button>
-            <Show when=move || expanded.get()>
-                <TargetSettings state=state.clone() target flags locale/>
-            </Show>
-        </div>
-    }
-}
-
-#[component]
 pub(crate) fn TargetSettings(
+    #[prop(optional)] device_button: bool,
     state: AppState,
     target: SettingTarget,
     flags: u8,
@@ -60,7 +39,7 @@ pub(crate) fn TargetSettings(
             section_status(notice_state.connected.get(), status.get(), locale).into_any()
         }}
         <Show when=move || status.get() == SectionState::Loaded>
-            {setting_groups(state.clone(), target, flags, locale)}
+            {setting_groups(state.clone(), target, flags, locale,device_button)}
         </Show>
     }
 }
@@ -70,6 +49,7 @@ fn setting_groups(
     target: SettingTarget,
     flags: u8,
     locale: Locale,
+    device_button: bool,
 ) -> impl IntoView {
     use SettingId::*;
     let basics: &[SettingId] = &[BootTarget, RestoreLastTarget, AutoReconnect, LogLevel];
@@ -99,10 +79,8 @@ fn setting_groups(
     view! {
         <div class="settings-panel">
             {match target {
-                SettingTarget::Global => view! {
-                    {group(text(locale, "基本", "Basic"), basics)}
-                    {group(text(locale, "本体ボタン", "Device button"), buttons)}
-                }.into_any(),
+                SettingTarget::Global if device_button => group(text(locale,"本体ボタン","Device button"),buttons).into_any(),
+                SettingTarget::Global => group(text(locale,"基本","Basic"),basics).into_any(),
                 SettingTarget::Input(_) => view! {
                     {(flags & 0x02 != 0).then(|| view! {
                         {group(platform_title, layout)}
@@ -212,7 +190,7 @@ fn RemapGroup(
         <section class="setting-group">
             <div class="setting-group-title"><h3>{title}</h3></div>
             <div class="remap-list">
-                {pairs.iter().map(|&pair| view! { <RuleSlot state=state.clone() target pair drafts locale/> }).collect_view()}
+                {pairs.iter().map(|&pair| view! { <RuleSlot state=state.clone() target pair pairs drafts locale/> }).collect_view()}
             </div>
             <button type="button" class="secondary compact" disabled=move || available.get().is_none()
                 on:click=move |_| {
@@ -227,6 +205,7 @@ fn RuleSlot(
     state: AppState,
     target: SettingTarget,
     pair: RulePair,
+    pairs: &'static [RulePair],
     drafts: RwSignal<Vec<SettingId>>,
     locale: Locale,
 ) -> impl IntoView {
@@ -242,7 +221,7 @@ fn RuleSlot(
     let draft = Memo::new(move |_| drafts.with(|drafts| drafts.contains(&source)));
     view! {
         <Show when=move || configured.get() || draft.get()>
-            <RuleRow state=row_state.clone() target pair drafts draft locale/>
+            <RuleRow state=row_state.clone() target pair pairs drafts draft locale/>
         </Show>
     }
 }
@@ -252,6 +231,7 @@ fn RuleRow(
     state: AppState,
     target: SettingTarget,
     pair: RulePair,
+    pairs: &'static [RulePair],
     drafts: RwSignal<Vec<SettingId>>,
     draft: Memo<bool>,
     locale: Locale,
@@ -267,9 +247,23 @@ fn RuleRow(
             state.setting_pending(source, target) || state.setting_pending(destination, target)
         })
     };
+    let conflict_state = state.clone();
+    let conflict = Memo::new(move |_| {
+        draft.get()
+            && source_draft.get().is_some_and(|value| {
+                value != 0
+                    && pairs.iter().any(|&(other, _)| {
+                        other != source
+                            && conflict_state.setting_value(other, target) == Some(value)
+                    })
+            })
+    });
     let save = {
         let state = state.clone();
         move |_| {
+            if conflict.get_untracked() {
+                return;
+            }
             if let (Some(source_value), Some(destination_value)) = (
                 source_draft.get_untracked(),
                 destination_draft.get_untracked(),
@@ -318,13 +312,16 @@ fn RuleRow(
             <RuleField state=destination_state target id=destination draft local=destination_draft pending locale source=false/>
             <div class="remap-actions">
                 <Show when=move || draft.get()>
-                    <button type="button" class="compact" disabled=move || !source_draft.get().is_some_and(|value| value != 0) || destination_draft.get().is_none()
+                    <button type="button" class="compact" disabled=move || conflict.get() || source_draft.get().is_none_or(|value| value == 0) || destination_draft.get().is_none()
                         on:click=save.clone()>{text(locale, "保存", "Save")}</button>
                 </Show>
                 <button type="button" class="quiet compact" disabled=move || pending.get() on:click=clear>
                     {move || if draft.get() { text(locale, "取り消す", "Cancel") } else { text(locale, "削除", "Delete") }}
                 </button>
             </div>
+            {move || conflict.get().then(||view!{
+                <small class="rule-error" role="alert">{text(locale,"変更元が別のルールと重複しています。","This source is already assigned to another rule.")}</small>
+            })}
         </div>
     }
 }
@@ -370,6 +367,9 @@ fn RuleField(
     view! {
         <div class="setting-control remap-field">
             <span>{label}</span>
+            {(descriptor.kind == SettingValueKind::HidUsage && descriptor.max <= 255).then(|| {
+                controls::record_key(update.clone(),pending,locale,source)
+            })}
             {move || if descriptor.kind == SettingValueKind::KeyboardShortcut {
                 shortcut_control(value.get(), pending, update.clone(), locale, label, !source).into_any()
             } else {

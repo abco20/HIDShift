@@ -5,52 +5,54 @@ use hidshift::{
         ManagementOutputTarget, ManagementProtocolError, ManagementStatus,
     },
     output_target::{OutputTarget, OutputTargetAvailability},
-    settings::SettingTarget,
 };
 use hidshift_manager_ui::{
     DestinationRoute, ready_routes, select_destination_command as select_route_command,
 };
 use leptos::prelude::*;
 use leptos::{ev, html};
+use wasm_bindgen::JsCast;
 
 use super::host_connection::{ConnectionState, connection_button, ready_output, unready_hosts};
 use crate::app::{
     BluetoothRouteIcon, CommandSender, DestinationIcon, UsbRouteIcon, host_name, local_computer,
     text, this_computer_title,
 };
-use crate::settings_ui::SettingsDisclosure;
+use crate::state::Customization;
 use crate::state::{AppState, Locale};
 
 pub(crate) fn destinations_page(state: AppState, send: CommandSender) -> impl IntoView {
     let locale = state.locale.get();
-    let rename = HostRename {
+    let actions = DestinationActions {
+        expanded: RwSignal::new(None),
+        upwards: RwSignal::new(false),
         draft: RwSignal::new(None),
         names: state.names,
         busy: state.busy,
         locale,
     };
+    actions.dismiss_on_outside_interaction();
     let status = state.status;
     Effect::new(move |_| {
         let status = status.get();
-        let slot = rename
-            .draft
-            .with_untracked(|draft| draft.as_ref().and_then(|draft| draft.host.slot_index()));
-        if let Some(index) = slot
+        if let Some(OutputTarget::Ble(host)) = actions.expanded.get_untracked()
+            && let Some(index) = host.slot_index()
             && !status.is_some_and(|status| status.hosts[index].known)
         {
-            rename.draft.set(None);
+            actions.close();
         }
     });
     let pairing = Memo::new(move |_| pairing_availability(status.get()));
     let cancel_send = send.clone();
     let wired_state = state.clone();
+    let wired_send = send.clone();
     let route_state = state.clone();
     let route_send = send.clone();
     let registered_state = state.clone();
     let registered_send = send.clone();
     view! {
         <div class="page-header">
-            <div><h1>{text(locale, "接続先", "Destinations")}</h1><p>{text(locale, "入力を送るPCやスマートフォンを選択・登録します。切断しても登録は保持されます。", "Select and register computers or phones. Registration remains after disconnecting.")}</p>
+            <div><h1>{text(locale, "接続先", "Destinations")}</h1><p>{text(locale, "入力を送るPCやスマートフォンを選択・登録します。一時停止しても登録は保持されます。", "Select and register computers or phones. Pausing keeps registration intact.")}</p>
                 {move || (pairing.get() == PairingAvailability::Full).then(|| view! {
                     <p role="status">{text(locale, "登録数が上限に達しました。追加するには、不要な接続先の登録を解除してください。", "All slots are full. Forget an unused destination to add another.")}</p>
                 })}
@@ -64,26 +66,28 @@ pub(crate) fn destinations_page(state: AppState, send: CommandSender) -> impl In
                         }
                     }
                 }>{text(locale, "接続先を追加", "Add destination")}</button>
-                <button class="secondary" disabled=move || state.busy.get() || state.status.get().and_then(|status| status.pairing_host).is_none() on:click=move |_| cancel_send(ManagementCommand::CancelPairing)>{text(locale, "中止", "Cancel")}</button>
+                <button class="secondary" disabled=move || state.busy.get() hidden=move || status.get().and_then(|status| status.pairing_host).is_none() on:click=move |_| cancel_send(ManagementCommand::CancelPairing)>{text(locale, "中止", "Cancel")}</button>
             </div>
         </div>
-        {move || wired_destination_section(wired_state.clone(), locale)}
+        {move || status.get().and_then(|s|s.pairing_host).map(|_| view! {
+            <div class="notice" role="status">{text(locale,"ペアリング待ちです。追加する端末のBluetooth設定でHIDShiftを選んでください。","Waiting to pair. Select HIDShift in the new device’s Bluetooth settings.")}</div>
+        })}
+        {move || wired_destination_section(wired_state.clone(), wired_send.clone(), actions, locale)}
         <section class="section">
             <div class="section-heading"><h2>{text(locale, "送信可能な経路", "Ready routes")}</h2></div>
-            <div class="row-list">{move || destination_route_rows(route_state.clone(), route_send.clone(), rename, locale)}</div>
+            <div class="row-list destination-list">{move || destination_route_rows(route_state.clone(), route_send.clone(), actions, locale)}</div>
         </section>
         <section class="section">
             <div class="section-heading"><h2>{text(locale, "登録済み", "Registered")}</h2></div>
-            <div class="row-list">{move || registered_destination_rows(registered_state.clone(), registered_send.clone(), rename, locale)}</div>
+            <div class="row-list destination-list">{move || registered_destination_rows(registered_state.clone(), registered_send.clone(), actions, locale)}</div>
         </section>
-        {destination_settings(state, locale)}
     }
 }
 
 fn destination_route_rows(
     state: AppState,
     send: CommandSender,
-    rename: HostRename,
+    actions: DestinationActions,
     locale: Locale,
 ) -> impl IntoView {
     let Some(status) = state.status.get() else {
@@ -128,15 +132,13 @@ fn destination_route_rows(
             let selected = route_view.selected;
             let busy = state.busy;
             let send = send.clone();
-            let connection = ble_slot.map(|(host, index)| {
-                connection_button(host, status.hosts[index], busy, send.clone(), locale)
-            });
-            let rename_host = ble_slot
-                .filter(|&(_, index)| status.hosts[index].known)
-                .map(|(host, _)| host);
-            let editor = rename_host.map(|host| rename.editor(host, send.clone()));
+            let target = match route {
+                DestinationRoute::Wired => OutputTarget::Wired,
+                DestinationRoute::Ble(host) => OutputTarget::Ble(host),
+            };
+            let popup = actions.popup(state.clone(), target, &title, send.clone(), false);
             view! {
-                <div class="row has-actions" class:editing-name=move || rename_host.is_some_and(|host| rename.is_editing(host))>
+                <div class="row destination-row">
                     <span class:active=active class="row-icon"><DestinationIcon/></span>
                     <div class="row-copy">
                         <strong>{title}</strong>
@@ -152,14 +154,12 @@ fn destination_route_rows(
                     </div>
                     <div class="row-meta">
                         {ConnectionState::ready(active).badge(locale)}
-                        {selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}
+                        {(selected && !active).then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}
                     </div>
-                    <div class="row-actions">
-                        <button class="secondary compact" disabled=move || busy.get() || selected on:click=move |_| send(command)>{if selected { text(locale, "選択中", "Selected") } else { text(locale, "選択", "Select") }}</button>
-                        {connection}
-                        {rename_host.map(|host| rename.button(host))}
-                    </div>
-                    {editor}
+                    {(!selected).then(|| view! {
+                        <button class="secondary compact" disabled=move || busy.get() on:click=move |_| send(command)>{text(locale, "選択", "Select")}</button>
+                    })}
+                    {popup}
                 </div>
             }
         })
@@ -167,60 +167,27 @@ fn destination_route_rows(
         .into_any()
 }
 
-fn destination_settings(state: AppState, locale: Locale) -> impl IntoView {
-    let targets = Memo::new(move |_| {
-        if !state.connected.get() {
-            return Vec::new();
-        }
-        let mut targets = vec![(
-            text(locale, "有線USB", "Wired USB").to_string(),
-            OutputTarget::Wired,
-        )];
-        if let Some(status) = state.status.get() {
-            let names = state.names.get();
-            for (index, slot) in status
-                .hosts
-                .iter()
-                .enumerate()
-                .take(status.host_count as usize)
-            {
-                if slot.known {
-                    let host = HostId(index as u8 + 1);
-                    targets.push((host_name(host, &names, locale), OutputTarget::Ble(host)));
-                }
-            }
-        }
-        targets
-    });
+fn customize_link(state: AppState, output: OutputTarget, locale: Locale) -> impl IntoView {
     view! {
-        <Show when=move || !targets.with(Vec::is_empty)>{
-            let state = state.clone();
-            view! {
-            <section class="section">
-                <div class="section-heading"><div><h2>{text(locale, "接続先ごとの設定", "Per-destination settings")}</h2><p>{text(locale, "OSと配列は別々に指定します。未指定なら標準HIDのまま送信します。", "Platform and layout are independent. Defaults preserve standard HID input.")}</p></div></div>
-                <For each=move || targets.get() key=|(name, target)| {
-                    let slot = match target { OutputTarget::Wired => 0, OutputTarget::Ble(host) => host.0 };
-                    (slot, name.clone())
-                } children=move |(name, target)| view! {
-                    <SettingsDisclosure state=state.clone() target=SettingTarget::Destination(target) flags=0 label=name locale/>
-                }/>
-            </section>
-            }
-        }</Show>
+        <button class="secondary compact" on:click=move |_| state.customize(Customization{
+            category:crate::state::Category::Keyboard,
+            destination:Some(output),
+            ..state.customization.get_untracked()
+        })>{text(locale,"カスタマイズで開く","Open in Customize")}</button>
     }
 }
 
 fn registered_destination_rows(
     state: AppState,
     send: CommandSender,
-    rename: HostRename,
+    actions: DestinationActions,
     locale: Locale,
 ) -> impl IntoView {
     let Some(status) = state.status.get() else {
         return view! { <div class="empty-row">{text(locale, "HIDShiftへ接続してください", "Connect to HIDShift")}</div> }.into_any();
     };
     let names = state.names.get();
-    let timings = state.timings.get();
+
     let output = state
         .output_status
         .get()
@@ -229,14 +196,13 @@ fn registered_destination_rows(
         .map(|(index, flags)| {
             let host = HostId((index + 1) as u8);
             destination_row(
+                state.clone(),
                 host,
                 flags,
                 output.is_some_and(|value| value.selected == ManagementOutputTarget::Ble(host)),
                 host_name(host, &names, locale),
-                timings[index],
                 send.clone(),
-                rename,
-                locale,
+                actions,
             )
         })
         .collect::<Vec<_>>();
@@ -247,46 +213,39 @@ fn registered_destination_rows(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn destination_row(
+    state: AppState,
     host: HostId,
     flags: ManagementHostStatus,
     selected: bool,
     title: String,
-    timing: Option<hidshift::management::ManagementHostTiming>,
     send: CommandSender,
-    rename: HostRename,
-    locale: Locale,
+    actions: DestinationActions,
 ) -> impl IntoView {
-    let forget_send = send.clone();
-    let editor = rename.editor(host, send.clone());
-    let busy = rename.busy;
+    let locale = actions.locale;
+    let popup = actions.popup(state, OutputTarget::Ble(host), &title, send.clone(), true);
+    let busy = actions.busy;
     view! {
-        <div class="row has-actions" class:editing-name=move || rename.is_editing(host)>
+        <div class="row destination-row">
             <span class="row-icon"><DestinationIcon/></span>
-            <div class="row-copy"><strong>{title}</strong><small>{timing.map(|value| format!("{}s · 0x{:02x}", value.last_connected_seconds, value.last_disconnect_reason)).unwrap_or_else(|| format!("ID {}", host.0))}</small></div>
+            <div class="row-copy"><strong>{title}</strong><small>{format!("Bluetooth · ID {}",host.0)}</small></div>
             <div class="row-meta">{ConnectionState::for_unready_host(flags).badge(locale)}{selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}</div>
-            <div class="row-actions">
-                {(flags.bonded && !flags.connected && !flags.reconnect_paused).then(|| {
-                    let select=send.clone();
-                    view! { <button class="secondary compact" disabled=move || busy.get() on:click=move |_| {
-                        select(if selected {ManagementCommand::ConnectHost(host)} else {select_route_command(DestinationRoute::Ble(host))});
-                    }>{if selected {text(locale,"接続","Connect")} else {text(locale,"選択","Select")}}</button> }
-                })}
-                {connection_button(host, flags, busy, send, locale)}
-                {rename.button(host)}
-                <button class="danger compact" disabled=move || busy.get() on:click=move |_| {
-                    let confirmed = web_sys::window().and_then(|window| window.confirm_with_message(text(locale, "この接続先の登録を解除しますか？", "Forget this destination?")).ok()).unwrap_or(false);
-                    if confirmed { forget_send(ManagementCommand::ForgetHost(host)); }
-                }>{text(locale, "登録解除", "Forget")}</button>
-            </div>
-            {editor}
+            {(flags.bonded && !flags.connected && !flags.reconnect_paused).then(|| {
+                let select=send.clone();
+                view! { <button class="secondary compact" disabled=move || busy.get() on:click=move |_| {
+                    select(if selected {ManagementCommand::ConnectHost(host)} else {select_route_command(DestinationRoute::Ble(host))});
+                }>{if selected {text(locale,"接続","Connect")} else {text(locale,"選択","Select")}}</button> }
+            })}
+            {flags.reconnect_paused.then(|| actions.connection_button(host, flags, send))}
+            {popup}
         </div>
     }
 }
 
 #[derive(Clone, Copy)]
-struct HostRename {
+struct DestinationActions {
+    expanded: RwSignal<Option<OutputTarget>>,
+    upwards: RwSignal<bool>,
     draft: RwSignal<Option<RenameDraft>>,
     names: RwSignal<[String; hidshift::ids::HOST_SLOT_COUNT]>,
     busy: RwSignal<bool>,
@@ -299,7 +258,131 @@ struct RenameDraft {
     invalid: bool,
 }
 
-impl HostRename {
+impl DestinationActions {
+    fn close(self) {
+        self.expanded.set(None);
+        self.draft.set(None);
+    }
+
+    fn connection_button(
+        self,
+        host: HostId,
+        flags: ManagementHostStatus,
+        send: CommandSender,
+    ) -> impl IntoView {
+        connection_button(
+            host,
+            flags,
+            self.busy,
+            move |command| {
+                self.close();
+                send(command);
+            },
+            self.locale,
+        )
+    }
+
+    fn dismiss_on_outside_interaction(self) {
+        for event in ["pointerdown", "focusin"] {
+            let listener = window_event_listener_untyped(event, move |event| {
+                if self.expanded.get_untracked().is_none() {
+                    return;
+                }
+                let inside = event
+                    .target()
+                    .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                    .and_then(|element| {
+                        element.closest(".destination-popup.is-open").ok().flatten()
+                    })
+                    .is_some();
+                if !inside {
+                    self.close();
+                }
+            });
+            on_cleanup(move || listener.remove());
+        }
+    }
+
+    fn popup(
+        self,
+        state: AppState,
+        target: OutputTarget,
+        title: &str,
+        send: CommandSender,
+        unready: bool,
+    ) -> impl IntoView + use<> {
+        let locale = self.locale;
+        let label = match locale {
+            Locale::Ja => format!("{title}のその他の操作"),
+            Locale::En => format!("More actions for {title}"),
+        };
+        let host = match target {
+            OutputTarget::Wired => None,
+            OutputTarget::Ble(host) => Some(host),
+        };
+        let id = format!("destination-actions-{}", host.map_or(0, |host| host.0));
+        let open = move || self.expanded.get() == Some(target);
+        let trigger = NodeRef::<html::Button>::new();
+        let editing = move || host.is_some_and(|host| self.is_editing(host));
+        let editor = host.map(|host| self.editor(host, send.clone(), trigger));
+        let controls = host.and_then(|host| {
+            let index = host.slot_index()?;
+            let flags = state.status.get()?.hosts[index];
+            let timing = if unready { state.timings.get()[index] } else { None };
+            let prompt = match locale {
+                Locale::Ja => format!("「{title}」の登録を解除しますか？再接続にはペアリングが必要です。"),
+                Locale::En => format!("Forget “{title}”? You will need to pair again."),
+            };
+            let pause = (!flags.reconnect_paused).then(|| self.connection_button(host, flags, send.clone()));
+
+            Some(view! {
+                {flags.known.then(|| self.button(host))}
+                {pause}
+                {unready.then(|| view! {
+                    <button class="danger compact" disabled=move || self.busy.get() on:click=move |_| {
+                        self.close();
+                        let confirmed = web_sys::window().and_then(|window| window.confirm_with_message(&prompt).ok()).unwrap_or(false);
+                        if confirmed { send(ManagementCommand::ForgetHost(host)); }
+                    }>{text(locale, "登録解除", "Forget")}</button>
+                })}
+                {timing.map(|value|view! {
+                    <small>{text(locale,"接続情報","Connection details")} " · " {format!("{}s · 0x{:02x}", value.last_connected_seconds, value.last_disconnect_reason)}</small>
+                })}
+            })
+        });
+        let escape = move |event: ev::KeyboardEvent| {
+            if event.key() == "Escape" && !event.is_composing() && !event.default_prevented() {
+                self.close();
+                if let Some(button) = trigger.get_untracked() {
+                    let _ = button.focus();
+                }
+            }
+        };
+        view! {
+            <div class="destination-popup" class:is-open=open on:keydown=escape>
+                <button class="quiet destination-more" node_ref=trigger aria-label=label.clone() title=label
+                    aria-controls=id.clone() aria-expanded=move || open().to_string()
+                    on:click=move |_| {
+                        let was_open = self.expanded.get_untracked() == Some(target);
+                        self.close();
+                        if !was_open && let Some(button) = trigger.get_untracked() {
+                            let rect = button.get_bounding_client_rect();
+                            let height = window().inner_height().ok().and_then(|v| v.as_f64()).unwrap_or_default();
+                            self.upwards.set(rect.top() + rect.bottom() > height);
+                            self.expanded.set(Some(target));
+                        }
+                    }>"…"</button>
+                <div class="destination-options" class:upwards=move || self.upwards.get() id=id hidden=move || !open()>
+                    <div class="destination-items" hidden=editing>
+                        {customize_link(state, target, locale)}
+                        {controls}
+                    </div>
+                    {editor}
+                </div>
+            </div>
+        }
+    }
+
     fn is_editing(self, host: HostId) -> bool {
         self.draft
             .with(|draft| draft.as_ref().is_some_and(|draft| draft.host == host))
@@ -316,11 +399,22 @@ impl HostRename {
                     let Some(index) = host.slot_index() else { return; };
                     let value = self.names.with_untracked(|names| names[index].clone());
                     self.draft.set(Some(RenameDraft { host, value, invalid: false }));
-                }>{text(self.locale, "名前", "Rename")}</button>
+                }>{text(self.locale, "名前を変更", "Rename")}</button>
         }
     }
 
-    fn editor(self, host: HostId, send: CommandSender) -> impl IntoView {
+    fn editor(
+        self,
+        host: HostId,
+        send: CommandSender,
+        trigger: NodeRef<html::Button>,
+    ) -> impl IntoView {
+        let cancel = move || {
+            self.draft.set(None);
+            if let Some(button) = trigger.get_untracked() {
+                let _ = button.focus();
+            }
+        };
         view! {
             <Show when=move || self.is_editing(host)>
                 {
@@ -338,7 +432,7 @@ impl HostRename {
                             let Some(input) = input.get_untracked() else { return; };
                             match rename_command(host, &input.value()) {
                                 Ok(command) => {
-                                    self.draft.set(None);
+                                    self.close();
                                     send(command);
                                 }
                                 Err(_) => {
@@ -351,7 +445,7 @@ impl HostRename {
                         } on:keydown=move |event: ev::KeyboardEvent| {
                             if event.key() == "Escape" && !event.is_composing() {
                                 event.prevent_default();
-                                self.draft.set(None);
+                                cancel();
                             }
                         }>
                             <input type="text" id=input_id node_ref=input maxlength=MANAGEMENT_HOST_NAME_LEN
@@ -366,7 +460,7 @@ impl HostRename {
                                     }
                                 })/>
                             <button type="submit" class="compact" disabled=move || self.busy.get()>{text(self.locale, "保存", "Save")}</button>
-                            <button type="button" class="secondary compact" on:click=move |_| self.draft.set(None)>{text(self.locale, "キャンセル", "Cancel")}</button>
+                            <button type="button" class="secondary compact" on:click=move |_| cancel()>{text(self.locale, "キャンセル", "Cancel")}</button>
                             {move || invalid().then(|| view! {
                                 <p class="rename-error" id=error_id.clone() role="alert">{text(self.locale, "半角英数字・記号12文字以内で入力してください", "Use up to 12 printable ASCII characters")}</p>
                             })}
@@ -394,7 +488,12 @@ fn rename_command(
     Ok(ManagementCommand::SetHostName { host_id, name })
 }
 
-fn wired_destination_section(state: AppState, locale: Locale) -> impl IntoView {
+fn wired_destination_section(
+    state: AppState,
+    send: CommandSender,
+    actions: DestinationActions,
+    locale: Locale,
+) -> impl IntoView {
     view! {
         {move || state.output_status.get().filter(|output| !output.wired_ready).map(|output| {
             let selected = output.selected == ManagementOutputTarget::Wired;
@@ -402,11 +501,12 @@ fn wired_destination_section(state: AppState, locale: Locale) -> impl IntoView {
             view! {
                 <section class="section">
                     <div class="section-heading"><h2>{text(locale, "有線USB", "Wired USB")}</h2></div>
-                    <div class="row-list">
-                        <div class="row has-actions">
+                    <div class="row-list destination-list">
+                        <div class="row destination-row">
                             <span class="row-icon"><UsbRouteIcon/></span>
                             <div class="row-copy"><strong>{text(locale, "有線USB", "Wired USB")}</strong><small>{text(locale, "Device S3からPCへUSB HIDとして出力", "USB HID output to the PC through Device S3")}</small></div>
                             <div class="row-meta"><span class=if waiting { "state waiting" } else { "state" }>{if waiting { text(locale, "準備中", "Waiting") } else { text(locale, "未接続", "Unavailable") }}</span>{selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}</div>
+                            {actions.popup(state.clone(),OutputTarget::Wired,text(locale, "有線USB", "Wired USB"),send.clone(),false)}
                         </div>
                     </div>
                 </section>

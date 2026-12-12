@@ -139,63 +139,34 @@ fn usage_choices(descriptor: &SettingDescriptor, locale: Locale) -> Vec<(i32, &'
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn usage_choices_have_friendly_labels_and_unique_values() {
-        for descriptor in hidshift::settings::SETTING_DESCRIPTORS
-            .iter()
-            .filter(|item| item.kind == SettingValueKind::HidUsage)
-        {
-            let choices = usage_choices(descriptor, Locale::Ja);
-            assert!(
-                choices
-                    .iter()
-                    .any(|(value, label)| *value == 0 && *label == "変更しない")
-            );
-            for (index, (value, label)) in choices.iter().enumerate() {
-                assert!(!label.is_empty());
-                assert!((descriptor.min..=descriptor.max).contains(value));
-                assert!(!choices[index + 1..].iter().any(|(other, _)| other == value));
-            }
-        }
-    }
-
-    #[test]
-    fn keyboard_usage_choices_include_extended_function_keys() {
-        let descriptor = hidshift::settings::SETTING_DESCRIPTORS
-            .iter()
-            .find(|item| item.id == SettingId::RemapFromUsage)
-            .unwrap();
-        let choices = usage_choices(descriptor, Locale::Ja);
-
-        assert!(choices.contains(&(104, "F13")));
-        assert!(choices.contains(&(105, "F14")));
-        assert!(choices.contains(&(115, "F24")));
-    }
-
-    #[test]
-    fn keyboard_usage_choices_include_caps_lock_and_modifiers_in_both_locales() {
-        let descriptor = hidshift::settings::setting_descriptor(SettingId::RemapFromUsage);
-        let japanese = usage_choices(descriptor, Locale::Ja);
-        let english = usage_choices(descriptor, Locale::En);
-
-        for (usage, ja, en) in [
-            (0x39, "Caps Lock", "Caps Lock"),
-            (0xe0, "左 Ctrl", "Left Ctrl"),
-            (0xe1, "左 Shift", "Left Shift"),
-            (0xe2, "左 Alt", "Left Alt"),
-            (0xe3, "左 GUI", "Left GUI"),
-            (0xe4, "右 Ctrl", "Right Ctrl"),
-            (0xe5, "右 Shift", "Right Shift"),
-            (0xe6, "右 Alt", "Right Alt"),
-            (0xe7, "右 GUI", "Right GUI"),
-        ] {
-            assert!(japanese.contains(&(usage, ja)));
-            assert!(english.contains(&(usage, en)));
-        }
+pub(super) fn record_key(
+    record: EditValue,
+    disabled: Signal<bool>,
+    locale: Locale,
+    source: bool,
+) -> impl IntoView {
+    let capturing = RwSignal::new(false);
+    let name = if source {
+        text(locale, "変更元キーを記録", "Record source key")
+    } else {
+        text(locale, "変更先キーを記録", "Record target key")
+    };
+    view! {
+        <button type="button" class="text-button record-key" aria-label=name disabled=move || disabled.get()
+            aria-pressed=move || capturing.get().to_string()
+            on:blur=move |_| capturing.set(false)
+            on:click=move |_| capturing.update(|active| *active = !*active)
+            on:keydown=move |event: web_sys::KeyboardEvent| {
+                if !capturing.get_untracked() || event.repeat() { return; }
+                event.prevent_default();
+                if event.code()=="Escape" { capturing.set(false); }
+                else if let Some(key)=hidshift_manager_ui::code_to_usage(&event.code()) {
+                    capturing.set(false);
+                    record(i32::from(key));
+                }
+            }>
+            {move || if capturing.get(){text(locale,"入力待ち · Escで中止","Press key · Esc cancels")}else{text(locale,"キーを入力","Record key")}}
+        </button>
     }
 }
 
@@ -414,5 +385,65 @@ pub(super) fn choice_label(
             ["Errors only", "Warnings and errors", "Info (recommended)"][value as usize]
         }
         _ => choice.label,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_choices_have_friendly_labels_and_unique_values() {
+        for descriptor in hidshift::settings::SETTING_DESCRIPTORS
+            .iter()
+            .filter(|item| item.kind == SettingValueKind::HidUsage)
+        {
+            let choices = usage_choices(descriptor, Locale::Ja);
+            assert!(
+                choices
+                    .iter()
+                    .any(|(value, label)| *value == 0 && *label == "変更しない")
+            );
+            for (index, (value, label)) in choices.iter().enumerate() {
+                assert!(!label.is_empty());
+                assert!((descriptor.min..=descriptor.max).contains(value));
+                assert!(!choices[index + 1..].iter().any(|(other, _)| other == value));
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_usage_choices_include_extended_function_keys() {
+        let descriptor = hidshift::settings::SETTING_DESCRIPTORS
+            .iter()
+            .find(|item| item.id == SettingId::RemapFromUsage)
+            .unwrap();
+        let choices = usage_choices(descriptor, Locale::Ja);
+
+        assert!(choices.contains(&(104, "F13")));
+        assert!(choices.contains(&(105, "F14")));
+        assert!(choices.contains(&(115, "F24")));
+    }
+
+    #[test]
+    fn keyboard_usage_choices_include_caps_lock_and_modifiers_in_both_locales() {
+        let descriptor = hidshift::settings::setting_descriptor(SettingId::RemapFromUsage);
+        let japanese = usage_choices(descriptor, Locale::Ja);
+        let english = usage_choices(descriptor, Locale::En);
+
+        for (usage, ja, en) in [
+            (0x39, "Caps Lock", "Caps Lock"),
+            (0xe0, "左 Ctrl", "Left Ctrl"),
+            (0xe1, "左 Shift", "Left Shift"),
+            (0xe2, "左 Alt", "Left Alt"),
+            (0xe3, "左 GUI", "Left GUI"),
+            (0xe4, "右 Ctrl", "Right Ctrl"),
+            (0xe5, "右 Shift", "Right Shift"),
+            (0xe6, "右 Alt", "Right Alt"),
+            (0xe7, "右 GUI", "Right GUI"),
+        ] {
+            assert!(japanese.contains(&(usage, ja)));
+            assert!(english.contains(&(usage, en)));
+        }
     }
 }

@@ -10,6 +10,12 @@ use crate::state::{AppState, Locale};
 
 pub(crate) fn support_page(state: AppState) -> impl IntoView {
     let locale = state.locale.get();
+    if !state.connected.get() {
+        return view! {
+            {page_header(locale,"サポート","Support","診断情報を取得するには本体に接続してください。","Connect to HIDShift to view diagnostics.")}
+            <button on:click=move |_| state.navigate(crate::state::Page::Home)>{text(locale,"接続手順を確認","View connection steps")}</button>
+        }.into_any();
+    }
     let status_state = state.clone();
     let copy_history = {
         let state = state.clone();
@@ -48,7 +54,7 @@ pub(crate) fn support_page(state: AppState) -> impl IntoView {
             <h2>{text(locale, "復旧操作", "Recovery actions")}</h2>
             <p>{text(locale, "工場出荷状態へ戻すには、GPIO0を離した状態で電源投入またはresetし、firmware起動後3秒以内にGPIO0を押し始めて5秒以上保持してから離してください。GPIO0はROM download modeのstrapでもあるため、reset中は押さないでください。保存済みのbond、設定、active targetを消去して自動的に再起動します。", "To factory-reset the device, power or reset it with GPIO0 released, then press GPIO0 within the first three seconds of firmware startup, hold it for at least five seconds, and release it. GPIO0 is also the ROM download-mode strap, so do not hold it during reset. Saved bonds, settings, and the active target are erased before an automatic reboot.")}</p>
         </section>
-    }
+    }.into_any()
 }
 
 fn diagnostics_view(value: ManagementDiagnostics) -> impl IntoView {

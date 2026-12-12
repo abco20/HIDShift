@@ -17,6 +17,8 @@ use wasm_bindgen_futures::spawn_local;
 use crate::browser_client::{BrowserClient, BrowserClientError};
 use crate::transport::{BrowserTransport, NativeCompanionSnapshot};
 
+mod customization;
+pub(crate) use customization::{Category, Customization};
 mod refresh;
 mod settings;
 
@@ -35,6 +37,7 @@ pub(crate) enum Page {
     Home,
     Destinations,
     Inputs,
+    Customize,
     Settings,
     Support,
 }
@@ -60,6 +63,16 @@ pub(crate) struct UsbDeviceView {
     pub name: String,
 }
 
+impl UsbDeviceView {
+    pub fn display_name(&self) -> String {
+        if self.name.is_empty() {
+            format!("USB {}", self.index + 1)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AppState {
     client: SendWrapper<Rc<BrowserClient>>,
@@ -80,7 +93,7 @@ pub(crate) struct AppState {
     setting_jobs: RwSignal<Vec<(u64, SettingTarget)>>,
     setting_job_id: RwSignal<u64>,
     setting_errors: RwSignal<Vec<SettingTarget>>,
-    expanded: RwSignal<Vec<SettingTarget>>,
+    pub customization: RwSignal<Customization>,
     pub usb_state: RwSignal<SectionState>,
     pub mirror_state: RwSignal<SectionState>,
     pub support_state: RwSignal<SectionState>,
@@ -91,6 +104,7 @@ pub(crate) struct AppState {
     pub output_status: RwSignal<Option<ManagementOutputTargetStatus>>,
     pub mirror_candidates: RwSignal<Vec<ManagementMirrorCandidate>>,
     pub connection: RwSignal<String>,
+    pub last_output: RwSignal<Option<String>>,
     pub connected: RwSignal<bool>,
     pub busy: RwSignal<bool>,
     pub message: RwSignal<String>,
@@ -125,7 +139,7 @@ impl AppState {
             setting_jobs: RwSignal::new(Vec::new()),
             setting_job_id: RwSignal::new(0),
             setting_errors: RwSignal::new(Vec::new()),
-            expanded: RwSignal::new(Vec::new()),
+            customization: RwSignal::new(Customization::default()),
             usb_state: RwSignal::new(SectionState::Loading),
             mirror_state: RwSignal::new(SectionState::Loading),
             support_state: RwSignal::new(SectionState::Loading),
@@ -136,6 +150,7 @@ impl AppState {
             output_status: RwSignal::new(None),
             mirror_candidates: RwSignal::new(Vec::new()),
             connection: RwSignal::new(String::new()),
+            last_output: RwSignal::new(None),
             connected: RwSignal::new(false),
             busy: RwSignal::new(false),
             message: RwSignal::new(String::new()),
@@ -151,7 +166,13 @@ impl AppState {
     }
 
     pub fn navigate(&self, page: Page) {
+        if self.page.get_untracked() == page {
+            return;
+        }
         self.page.set(page);
+        if let Some(window) = web_sys::window() {
+            window.scroll_to_with_x_and_y(0., 0.);
+        }
         self.queue_refresh(RefreshMode::Cached);
         self.load_visible_settings(false);
     }
@@ -202,6 +223,15 @@ impl AppState {
             .await;
             if state.client.connection_id() == connection {
                 let success = match command {
+                    ManagementCommand::StartPairing(_) => {
+                        ("ペアリングを開始しました", "Pairing started")
+                    }
+                    ManagementCommand::CancelPairing => {
+                        ("ペアリングを中止しました", "Pairing cancelled")
+                    }
+                    ManagementCommand::SelectOutputTarget(_) => {
+                        ("送信先を選択しました", "Destination selected")
+                    }
                     ManagementCommand::DisconnectHost(_) => {
                         ("接続先を一時停止しました", "Destination paused")
                     }
@@ -217,6 +247,19 @@ impl AppState {
     }
 
     fn reset_connection(&self) {
+        self.last_output.set(
+            self.output_status
+                .get_untracked()
+                .filter(|o| o.active.is_some())
+                .map(|output| {
+                    crate::app::current_target(
+                        Some(output),
+                        &self.names.get_untracked(),
+                        self.native.get_untracked().as_ref(),
+                        self.locale.get_untracked(),
+                    )
+                }),
+        );
         self.client.detach();
         self.connected.set(false);
         self.connection.set(String::new());
@@ -239,7 +282,7 @@ impl AppState {
         self.support_state.set(SectionState::Loading);
         self.invalidate_input_inventory();
         self.invalidate_setting_jobs();
-        self.expanded.set(Vec::new());
+        self.customization.set(Customization::default());
         self.events.set(ManagementEventTracker::default());
         self.pending_refresh.set(None);
         self.refreshing.set(false);
@@ -271,12 +314,22 @@ impl AppState {
                     event_state.handle_management_event(bytes);
                 }
             });
-            let on_disconnect = Rc::new(move |reason: String| {
+            let on_disconnect = Rc::new(move || {
                 if disconnect_state.client.connection_id() != connection_id {
                     return;
                 }
                 disconnect_state.reset_connection();
-                disconnect_state.message.set(reason);
+                let transport = if bluetooth { "Bluetooth" } else { "USB HID" };
+                disconnect_state
+                    .message
+                    .set(match disconnect_state.locale.get_untracked() {
+                        Locale::Ja => {
+                            format!("本体との{transport}接続が切れました。再接続してください。")
+                        }
+                        Locale::En => format!(
+                            "Lost the {transport} management connection. Reconnect to HIDShift."
+                        ),
+                    });
                 disconnect_state.is_error.set(true);
             });
             let transport = if bluetooth {
@@ -291,9 +344,10 @@ impl AppState {
                 Ok(transport) => {
                     state.connection.set(transport.label());
                     state.client.attach(transport);
+                    state.last_output.set(None);
                     state.connected.set(true);
                     state.busy.set(false);
-                    state.finish(Ok(()), Some(("接続しました", "Connected")));
+                    state.message.set(String::new());
                     state.queue_refresh(RefreshMode::Cached);
                 }
                 Err(error) => {
@@ -532,18 +586,48 @@ fn local_storage() -> Option<web_sys::Storage> {
 }
 
 fn client_error_message(error: BrowserClientError, locale: Locale) -> String {
+    use crate::app::text;
     match error {
-        BrowserClientError::Busy => "Another request is still running".into(),
-        BrowserClientError::Disconnected => "HIDShift disconnected".into(),
+        BrowserClientError::Busy => text(
+            locale,
+            "処理が完了してからもう一度お試しください。",
+            "Wait for the current request to finish and try again.",
+        )
+        .into(),
+        BrowserClientError::Disconnected => text(
+            locale,
+            "本体に再接続してください。",
+            "Reconnect to HIDShift.",
+        )
+        .into(),
         BrowserClientError::Transport(error) => error,
-        BrowserClientError::Protocol(error) => format!("Invalid device response: {error}"),
+        BrowserClientError::Protocol(error) => format!(
+            "{} ({error})",
+            text(
+                locale,
+                "応答を読み取れません。更新してください。",
+                "Invalid response. Refresh to retry."
+            )
+        ),
         BrowserClientError::Rejected(ManagementResult::HostAlreadyBonded) => match locale {
             Locale::Ja => {
                 "この接続先はすでに登録されています。接続先一覧を確認してください。".into()
             }
             Locale::En => "This destination is already paired. Check the destination list.".into(),
         },
-        BrowserClientError::Rejected(result) => format!("Command rejected: {result:?}"),
-        BrowserClientError::Timeout => "HIDShift did not respond in time".into(),
+        BrowserClientError::Rejected(result) => format!(
+            "{} ({result:?})",
+            text(
+                locale,
+                "変更できません。設定や接続状態を確認してください。",
+                "Check the settings and connection, then retry."
+            )
+        ),
+        BrowserClientError::Timeout => text(
+            locale,
+            "本体が応答しません。電源を確認して更新してください。",
+            "No response. Check power and refresh.",
+        )
+        .into(),
     }
 }

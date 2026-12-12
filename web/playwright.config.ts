@@ -15,7 +15,7 @@ export default defineConfig({
     reducedMotion: "reduce",
   },
   webServer: {
-    command: "NO_COLOR=false trunk serve --address 127.0.0.1 --port 1420",
+    command: "NO_COLOR=false trunk serve --no-autoreload --address 127.0.0.1 --port 1420",
     cwd: ".",
     url: "http://127.0.0.1:1420",
     reuseExistingServer: !process.env.CI,

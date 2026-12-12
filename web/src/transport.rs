@@ -21,7 +21,7 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{Event, EventTarget};
 
 type BytesCallback = Rc<dyn Fn(&[u8])>;
-type DisconnectCallback = Rc<dyn Fn(String)>;
+type DisconnectCallback = Rc<dyn Fn()>;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NativeCompanionSnapshot {
@@ -135,7 +135,7 @@ impl BrowserTransport {
         match self {
             Self::Tauri(transport) => transport.label.clone(),
             Self::Bluetooth(_) => "Bluetooth · HIDShift".into(),
-            Self::Hid(_) => "有線 · HID".into(),
+            Self::Hid(_) => "USB HID · HIDShift".into(),
         }
     }
 }
@@ -451,7 +451,7 @@ impl BluetoothTransport {
             .dyn_into()
             .map_err(|_| "Bluetooth device is not an EventTarget")?;
         let disconnect = EventListener::new(device_target, "gattserverdisconnected", move |_| {
-            on_disconnect("Bluetooth 接続が切れました".into());
+            on_disconnect();
         })?;
 
         if Reflect::get(&server, &"connected".into())
@@ -573,7 +573,7 @@ impl HidTransport {
         let disconnect = EventListener::new(hid_target, "disconnect", move |event| {
             let event_device = Reflect::get(&event, &"device".into()).unwrap_or_default();
             if Object::is(&event_device, &disconnected_device) {
-                on_disconnect("USB HID接続が切れました".into());
+                on_disconnect();
             }
         })?;
 

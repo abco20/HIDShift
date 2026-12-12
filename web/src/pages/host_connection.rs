@@ -7,12 +7,13 @@ use hidshift::{
 };
 use leptos::prelude::*;
 
-use crate::app::{CommandSender, text};
+use crate::app::text;
 use crate::state::Locale;
 
 #[derive(Clone, Copy)]
 pub(super) enum ConnectionState {
-    Connected,
+    Active,
+    Available,
     Standby,
     Paused,
     Disconnected,
@@ -21,9 +22,9 @@ pub(super) enum ConnectionState {
 impl ConnectionState {
     pub(super) fn ready(active: bool) -> Self {
         if active {
-            Self::Connected
+            Self::Active
         } else {
-            Self::Standby
+            Self::Available
         }
     }
 
@@ -39,7 +40,8 @@ impl ConnectionState {
 
     fn label(self, locale: Locale) -> &'static str {
         match self {
-            Self::Connected => text(locale, "接続中", "Connected"),
+            Self::Active => text(locale, "送信中", "Active"),
+            Self::Available => text(locale, "利用可能", "Available"),
             Self::Standby => text(locale, "待機中", "Standby"),
             Self::Paused => text(locale, "一時停止中", "Paused"),
             Self::Disconnected => text(locale, "未接続", "Disconnected"),
@@ -48,8 +50,8 @@ impl ConnectionState {
 
     pub(super) fn badge(self, locale: Locale) -> impl IntoView {
         let class = match self {
-            Self::Connected | Self::Standby => "state connected",
-            Self::Paused => "state waiting",
+            Self::Active | Self::Available => "state connected",
+            Self::Paused | Self::Standby => "state waiting",
             Self::Disconnected => "state",
         };
         view! { <span class=class>{self.label(locale)}</span> }
@@ -97,12 +99,12 @@ fn connection_action(
         if flags.reconnect_paused {
             (
                 ManagementCommand::ConnectHost(host),
-                text(locale, "接続", "Connect"),
+                text(locale, "再開", "Resume"),
             )
         } else {
             (
                 ManagementCommand::DisconnectHost(host),
-                text(locale, "切断", "Disconnect"),
+                text(locale, "一時停止", "Pause"),
             )
         }
     })
@@ -112,7 +114,7 @@ pub(super) fn connection_button(
     host: HostId,
     flags: ManagementHostStatus,
     busy: RwSignal<bool>,
-    send: CommandSender,
+    send: impl Fn(ManagementCommand) + 'static,
     locale: Locale,
 ) -> impl IntoView {
     connection_action(host, flags, locale).map(|(command, label)| {
@@ -142,8 +144,8 @@ mod tests {
             ..connected
         };
         for (state, ja, en) in [
-            (ConnectionState::ready(true), "接続中", "Connected"),
-            (ConnectionState::ready(false), "待機中", "Standby"),
+            (ConnectionState::ready(true), "送信中", "Active"),
+            (ConnectionState::ready(false), "利用可能", "Available"),
             (
                 ConnectionState::for_unready_host(connected),
                 "待機中",
@@ -185,8 +187,8 @@ mod tests {
             ..disconnected
         };
         for (locale, connect, disconnect) in [
-            (Locale::Ja, "接続", "切断"),
-            (Locale::En, "Connect", "Disconnect"),
+            (Locale::Ja, "再開", "一時停止"),
+            (Locale::En, "Resume", "Pause"),
         ] {
             assert_eq!(connection_action(host, unbonded, locale), None);
             assert_eq!(

@@ -62,7 +62,7 @@ impl AppState {
             );
             self.schema_failed
                 .set(self.cache.with_untracked(|cache| cache.schema().is_none()));
-            if self.page.get_untracked() == Page::Inputs
+            if matches!(self.page.get_untracked(), Page::Inputs | Page::Customize)
                 && self.usb_state.get_untracked() != SectionState::Loaded
             {
                 self.usb_state.set(SectionState::Failed);
@@ -99,7 +99,7 @@ impl AppState {
         let manual = mode == RefreshMode::Manual;
         match page {
             Page::Destinations => self.load_timings(connection, manual).await?,
-            Page::Inputs => self.load_input_overview(connection, mode).await?,
+            Page::Inputs | Page::Customize => self.load_input_overview(connection, mode).await?,
             Page::Support
                 if manual || self.support_state.get_untracked() != SectionState::Loaded =>
             {
@@ -380,7 +380,7 @@ impl AppState {
             let mut name = Vec::new();
             let mut metadata = None;
             loop {
-                if self.page.get_untracked() != Page::Inputs {
+                if !matches!(self.page.get_untracked(), Page::Inputs | Page::Customize) {
                     self.usb_stale.set(true);
                     return Ok(());
                 }

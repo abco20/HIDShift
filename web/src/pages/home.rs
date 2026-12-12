@@ -1,144 +1,107 @@
-use hidshift::{ids::HostId, management::ManagementOutputTarget};
-use hidshift_manager_ui::{
-    DestinationRoute, ready_destinations, select_destination_command as select_route_command,
-};
+use hidshift::management::{ManagementOutputTargetStatus, ManagementStatus};
+use hidshift_manager_ui::{ready_destinations, select_destination_command};
 use leptos::prelude::*;
 
-use super::host_connection::{ConnectionState, connection_button, ready_output, unready_hosts};
+use super::host_connection::ready_output;
 use crate::app::{
-    BluetoothRouteIcon, CommandSender, DestinationIcon, InputIcon, RouteIcon, UsbRouteIcon,
-    current_target, host_name, local_computer, page_header, route_state, section_status, text,
-    this_computer_title,
+    BluetoothRouteIcon, CommandSender, DestinationIcon, InputIcon, UsbRouteIcon, host_name,
+    local_computer, section_status, text, this_computer_title,
 };
 use crate::state::{AppState, Locale, Page, SectionState};
 
 pub(crate) fn home_page(state: AppState, send: CommandSender) -> impl IntoView {
     let locale = state.locale.get();
     view! {
-        {page_header(locale, "ホーム", "Home", "現在の送信先と各接続先の状態を確認します。", "See the current route and the status of your destinations.")}
-        {move || if state.connected.get() && (state.status.get().is_none() || state.output_status.get().is_none()) {
-            if state.summary_failed.get() {
-                section_status(true, SectionState::Failed, locale).into_any()
-            } else {
-                view! { <div class="row-list"><div class="skeleton" role="status" aria-label=text(locale, "読み込み中", "Loading")></div></div> }.into_any()
-            }
-        } else {
-            let status = state.status.get();
-            let output = state.output_status.get().map(|output| {
-                status.map_or(output, |status| ready_output(status, output))
-            });
+        <div class="page-header"><h1>{Page::Home.title(locale)}</h1></div>
+        {move || {
+            let Some((status, output)) = state.status.get().zip(state.output_status.get()) else {
+                return if state.summary_failed.get() {
+                    section_status(true, SectionState::Failed, locale).into_any()
+                } else {
+                    view! { <div class="skeleton" role="status" aria-label=text(locale,"読み込み中","Loading")></div> }.into_any()
+                };
+            };
+            let output = ready_output(status,output);
+            let count = status.usb.device_count;
+            let input_label = match (locale,count) {
+                (Locale::Ja,0) => "入力機器を接続してください".to_string(),
+                (Locale::Ja,n) => format!("USB入力 · {n}台"),
+                (Locale::En,0) => "Connect a USB input".to_string(),
+                (Locale::En,1) => "1 USB input".to_string(),
+                (Locale::En,n) => format!("{n} USB inputs"),
+            };
             view! {
                 <section>
-                    <div class="hero-route">
-                        <span class="row-icon active"><RouteIcon/></span>
-                        <div class="row-copy">
-                            <small>{text(locale, "現在の送信先", "Current destination")}</small>
-                            <strong>{current_target(output, &state.names.get(), state.native.get().as_ref(), locale)}</strong>
-                        </div>
-                        <div class="row-meta">{route_state(output, locale)}</div>
+                    <div class="section-heading">
+                        <h2>{text(locale,"送信先を切り替え","Switch destination")}</h2>
+                        <button class="quiet compact" on:click={
+                            let state=state.clone();
+                            move |_| state.navigate(Page::Destinations)
+                        }>{text(locale,"接続先を管理","Manage destinations")}</button>
                     </div>
+                    {destination_list(&state,send.clone(),status,output,locale)}
                 </section>
-                <section class="section">
-                    <div class="section-heading"><div><h2>{text(locale, "接続先", "Destinations")}</h2></div><button class="quiet compact" on:click={
-                        let state = state.clone();
-                        move |_| state.navigate(Page::Destinations)
-                    }>{text(locale, "すべて表示", "View all")}</button></div>
-                    <div class="row-list">{home_destination_rows(state.clone(), send.clone(), locale)}</div>
-                </section>
-                <section class="section">
-                    <div class="section-heading"><div><h2>{text(locale, "USB入力", "USB inputs")}</h2></div><button class="quiet compact" on:click={
-                        let state = state.clone();
+                <div class="input-summary">
+                    <InputIcon/>
+                    <span>{input_label}</span>
+                    <button class="quiet compact" on:click={
+                        let state=state.clone();
                         move |_| state.navigate(Page::Inputs)
-                    }>{text(locale, "詳細", "Details")}</button></div>
-                    <div class="row-list">
-                        <div class="row">
-                            <span class="row-icon"><InputIcon/></span>
-                            <div class="row-copy"><strong>{status.map(|value| format!("{} {}", value.usb.device_count, text(locale, "台", "devices"))).unwrap_or_else(|| "—".into())}</strong><small>{status.map(|value| format!("{} HID interfaces", value.usb.interface_count)).unwrap_or_default()}</small></div>
-                            <span class=move || if status.is_some_and(|value| value.usb.device_count > 0) { "state connected" } else { "state" }>{if status.is_some_and(|value| value.usb.device_count > 0) { text(locale, "接続中", "Connected") } else { text(locale, "未接続", "None") }}</span>
-                        </div>
-                    </div>
-                </section>
+                    }>{text(locale,"詳細","Details")}</button>
+                </div>
             }.into_any()
         }}
     }
 }
 
-fn home_destination_rows(state: AppState, send: CommandSender, locale: Locale) -> impl IntoView {
-    let Some((status, output)) = state.status.get().zip(state.output_status.get()) else {
-        return view! { <div class="empty-row">{text(locale, "HIDShiftへ接続してください", "Connect to HIDShift")}</div> }.into_any();
-    };
-    let local = local_computer(&state);
+fn destination_list(
+    state: &AppState,
+    send: CommandSender,
+    status: ManagementStatus,
+    output: ManagementOutputTargetStatus,
+    locale: Locale,
+) -> impl IntoView {
     let names = state.names.get();
-    let output = ready_output(status, output);
-    let destinations = ready_destinations(status, output, &names, local.as_ref());
-    let mut unready = unready_hosts(status, output.ready_ble_mask).peekable();
-    if destinations.is_empty() && unready.peek().is_none() {
-        return view! { <div class="empty-row">{text(locale, "接続先はありません", "No destinations")}</div> }.into_any();
-    }
-    let ready_rows = destinations
-        .into_iter()
-        .filter_map(|destination| {
-            let route = destination.preferred_route()?;
-            let command = select_route_command(route);
-            let title = if destination.this_computer {
-                this_computer_title(&destination.name, locale)
-            } else if destination.wired {
-                text(locale, "有線USB", "Wired USB").into()
-            } else if destination.name.is_empty() {
-                match destination.ble_host {
-                    Some(host) => format!("{} {}", text(locale, "接続先", "Destination"), host.0),
-                    None => return None,
-                }
-            } else {
-                destination.name.clone()
-            };
-            let active = destination.active_route.is_some();
-            let selected = destination.selected;
-            let busy = state.busy;
-            let send = send.clone();
-            let connection = destination.ble_host.and_then(|host| {
-                host.slot_index().map(|index| connection_button(host, status.hosts[index], busy, send.clone(), locale))
-            });
-            Some(view! {
-                <div class="row has-actions">
-                    <span class:active=active class="row-icon"><DestinationIcon/></span>
-                    <div class="row-copy">
-                        <strong>{title}</strong>
-                        <small class="route-icons">
-                            {destination.wired.then(|| view! {
-                                <span class:active=destination.active_route == Some(DestinationRoute::Wired) class="route-kind"><UsbRouteIcon/>{text(locale, "有線", "USB")}</span>
-                            })}
-                            {destination.ble_host.map(|host| view! {
-                                <span class:active=destination.active_route == Some(DestinationRoute::Ble(host)) class="route-kind"><BluetoothRouteIcon/>"Bluetooth"</span>
-                            })}
-                        </small>
-                    </div>
-                    <div class="row-meta">{ConnectionState::ready(active).badge(locale)}{selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}</div>
-                    <div class="row-actions">
-                        <button class="secondary compact" disabled=move || busy.get() || selected on:click=move |_| send(command)>{if selected { text(locale, "選択中", "Selected") } else { text(locale, "選択", "Select") }}</button>
-                        {connection}
-                    </div>
-                </div>
-            })
-        })
-        .collect_view();
-    let unready_rows = unready.map(|(index, flags)| {
-        let host = HostId((index + 1) as u8);
-        let selected = output.selected == ManagementOutputTarget::Ble(host);
-        let title = host_name(host, &names, locale);
-        view! {
-            <div class="row has-actions">
-                <span class="row-icon"><DestinationIcon/></span>
-                <div class="row-copy">
-                    <strong>{title}</strong>
-                    <small class="route-icons"><span class="route-kind"><BluetoothRouteIcon/>"Bluetooth"</span></small>
-                </div>
-                <div class="row-meta">{ConnectionState::for_unready_host(flags).badge(locale)}{selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}</div>
-                {flags.bonded.then(|| view! {
-                    <div class="row-actions">{connection_button(host, flags, state.busy, send.clone(), locale)}</div>
-                })}
+    let destinations = ready_destinations(status, output, &names, local_computer(state).as_ref());
+    if destinations.is_empty() {
+        let state = state.clone();
+        let registered = status.hosts.iter().any(|host| host.known);
+        return view! {
+            <div class="row-list empty-row">
+                <p>{if registered {text(locale,"送信できる接続先がありません。接続先の電源やBluetoothを確認してください。","No destination is ready. Check power and Bluetooth on the receiving device.")}else{text(locale,"入力を送るPCやタブレットを登録してください。","Register a computer or tablet to receive input.")}}</p>
+                <button on:click=move |_| state.navigate(Page::Destinations)>{if registered {text(locale,"接続を確認","Check connections")}else{text(locale,"接続先の追加へ","Set up a destination")}}</button>
             </div>
-        }
-    }).collect_view();
-    view! { {ready_rows}{unready_rows} }.into_any()
+        }.into_any();
+    }
+    let busy = state.busy;
+    view! {
+        <div class="row-list" aria-live="polite">
+            {destinations.into_iter().filter_map(|device| {
+                let command = select_destination_command(device.preferred_route()?);
+                let title = if device.this_computer {
+                    this_computer_title(&device.name,locale)
+                } else if let Some(host) = device.ble_host {
+                    host_name(host,&names,locale)
+                } else {
+                    text(locale,"有線USB","Wired USB").into()
+                };
+                let active = device.active_route.is_some();
+                let send = send.clone();
+                Some(view! {
+                    <button class="row destination-choice" aria-pressed=active.to_string()
+                        disabled=move || busy.get() || device.selected on:click=move |_| send(command)>
+                        <span class="row-icon"><DestinationIcon/></span>
+                        <span class="row-copy">
+                            <strong>{title}</strong>
+                            <small class="route-icons">
+                                {device.wired.then(||view!{<span class="route-kind"><UsbRouteIcon/>"USB"</span>})}
+                                {device.ble_host.map(|_| view!{<span class="route-kind"><BluetoothRouteIcon/>"Bluetooth"</span>})}
+                            </small>
+                        </span>
+                        <span class="choice-action">{if active {text(locale,"送信中","Active")} else if device.selected {text(locale,"接続待ち","Waiting")} else {text(locale,"切り替え","Switch")}}</span>
+                    </button>
+                })
+            }).collect_view()}
+        </div>
+    }.into_any()
 }
