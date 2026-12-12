@@ -47,13 +47,12 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     critical_section::with(|cs| f(&mut STATE.borrow_ref_mut(cs)))
 }
 
-fn host_index(host_id: HostId) -> usize {
-    usize::from(host_id.0).wrapping_sub(1)
-}
-
 pub(crate) fn invalidate(host_id: HostId) {
     with_state(|state| {
-        if let Some(generation) = state.generations.get_mut(host_index(host_id)) {
+        if let Some(generation) = host_id
+            .slot_index()
+            .and_then(|i| state.generations.get_mut(i))
+        {
             *generation = generation.wrapping_add(1);
         }
         state.queue.discard(host_id);
@@ -69,9 +68,10 @@ pub(crate) async fn send(notification: BleInputNotification) {
     let mut generation = None;
     poll_fn(|cx| {
         with_state(|state| {
-            let current = state
-                .generations
-                .get(host_index(notification.host_id))
+            let current = notification
+                .host_id
+                .slot_index()
+                .and_then(|i| state.generations.get(i))
                 .copied();
             // A route change or disconnect may invalidate a report while the
             // producer is suspended waiting for an ordered slot to open.

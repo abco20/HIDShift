@@ -99,11 +99,13 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 | ManagementCommand::GetBondState
                 | ManagementCommand::GetUpperBondState => ManagementResult::Ok,
                 ManagementCommand::GetHostTiming(host_id) => {
-                    if valid_management_host::<HOSTS>(host_id) {
-                        ManagementResult::Ok
-                    } else {
-                        ManagementResult::InvalidHost
+                    if let Some(timing) = self.diagnostics_state.host_timing(host_id) {
+                        return Ok((
+                            ManagementResult::Ok,
+                            ManagementResponsePayload::HostTiming(timing),
+                        ));
                     }
+                    ManagementResult::InvalidHost
                 }
                 ManagementCommand::GetSetting { id, target } => {
                     if self.setting_value(id, target).is_some() {
@@ -201,8 +203,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         Some(match command {
             ManagementCommand::SelectOutputTarget(target) => {
                 let target = target.to_output_target();
-                if target.validate().is_err()
-                    || matches!(target, OutputTarget::Ble(host) if !valid_management_host::<HOSTS>(host))
+                if matches!(target, OutputTarget::Ble(host) if !valid_management_host::<HOSTS>(host))
                 {
                     Err(ManagementResult::InvalidHost)
                 } else if matches!(target, OutputTarget::Ble(host_id)
@@ -364,8 +365,8 @@ pub(super) fn self_disconnect_host(
     }
 }
 
-pub(super) const fn valid_management_host<const HOSTS: usize>(host_id: HostId) -> bool {
-    host_id.0 != 0 && (host_id.0 as usize) <= HOSTS && host_id.0 <= crate::ids::HOST_SLOT_MAX
+fn valid_management_host<const HOSTS: usize>(host_id: HostId) -> bool {
+    host_id.slot_index_in(HOSTS).is_some()
 }
 
 pub(super) const fn management_command_requires_storage(command: &ManagementCommand) -> bool {

@@ -1,14 +1,7 @@
 use hidshift::{
-    ids::{HOST_SLOT_MIN, HostId},
     input_profile::InputProfileId,
     management::{ManagementOutputTargetStatus, ManagementStatus, ManagementUsbDevice},
 };
-
-pub fn host_index(host: HostId) -> Option<usize> {
-    host.validated()
-        .ok()
-        .map(|slot| usize::from(slot.get() - HOST_SLOT_MIN))
-}
 
 /// Yields the slot index and whether its registration changed. A connection
 /// change invalidates timing, and a registration change also invalidates

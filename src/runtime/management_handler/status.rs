@@ -4,10 +4,10 @@ use crate::bridge::HostRuntimeState;
 use crate::ids::{BondGeneration, HostId};
 use crate::management::{
     ManagementBondState, ManagementCommand, ManagementDestination, ManagementHostInfo,
-    ManagementHostName, ManagementHostStatus, ManagementHostTiming, ManagementMirrorCandidate,
-    ManagementOutputTarget, ManagementOutputTargetStatus, ManagementResponsePayload,
-    ManagementResult, ManagementSchema, ManagementSetting, ManagementStatus, ManagementUsbDevice,
-    ManagementUsbPresentationKind, ManagementUsbStatus,
+    ManagementHostName, ManagementHostStatus, ManagementMirrorCandidate, ManagementOutputTarget,
+    ManagementOutputTargetStatus, ManagementResponsePayload, ManagementResult, ManagementSchema,
+    ManagementSetting, ManagementStatus, ManagementUsbDevice, ManagementUsbPresentationKind,
+    ManagementUsbStatus,
 };
 use crate::output_target::MirrorCandidateId;
 use crate::runtime::{BridgeRuntime, RUNTIME_HISTORY_CAPACITY};
@@ -48,19 +48,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 ),
             ManagementCommand::GetDiagnostics => {
                 ManagementResponsePayload::Diagnostics(self.diagnostics_state.diagnostics)
-            }
-            ManagementCommand::GetHostTiming(host_id) if result == ManagementResult::Ok => {
-                let index = host_id.0.saturating_sub(1) as usize;
-                ManagementResponsePayload::HostTiming(ManagementHostTiming {
-                    host_id,
-                    last_connected_seconds: self.diagnostics_state.host_last_connected_seconds
-                        [index],
-                    last_disconnected_seconds: self
-                        .diagnostics_state
-                        .host_last_disconnected_seconds[index],
-                    last_disconnect_reason: self.diagnostics_state.host_last_disconnect_reason
-                        [index],
-                })
             }
             ManagementCommand::GetHistory { index } => self
                 .diagnostics_state
@@ -148,17 +135,13 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     }
 
     pub fn management_status(&self) -> ManagementStatus {
-        let mut status = ManagementStatus::empty(
-            u8::try_from(HOSTS.min(crate::ids::HOST_SLOT_COUNT))
-                .unwrap_or(crate::ids::HOST_SLOT_MAX),
-        );
+        let mut status = ManagementStatus::empty(HOSTS.min(crate::ids::HOST_SLOT_COUNT) as u8);
         status.active_host = self.bridge.state().hosts.active_target();
         status.pairing_host = self.bridge.state().pairable_host();
         status.usb = self.management_usb_status();
         status.storage_health = self.storage_health;
-        for index in 0..HOSTS.min(crate::ids::HOST_SLOT_COUNT) {
-            let host_id = HostId((index + 1) as u8);
-            if let Some(host) = self.bridge.state().hosts.host(host_id) {
+        for host in self.bridge.state().hosts.hosts().iter().flatten() {
+            if let Some(index) = host.host_id.slot_index_in(HOSTS) {
                 status.hosts[index] = host_status(host);
             }
         }

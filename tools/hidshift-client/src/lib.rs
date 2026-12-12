@@ -8,7 +8,7 @@ mod inventory;
 
 pub use cache::{ManagementCache, setting_from_payload};
 pub use inventory::{
-    UsbInputIdentity, UsbNamePageError, changed_host_slots, host_index, mirror_inventory_changed,
+    UsbInputIdentity, UsbNamePageError, changed_host_slots, mirror_inventory_changed,
     usb_name_page_end,
 };
 

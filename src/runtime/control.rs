@@ -423,7 +423,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 Ok(())
             }
             RuntimeInput::DiagnosticsEvent(event) => {
-                self.apply_diagnostics_event(event);
+                self.diagnostics_state.apply_event(event);
                 Ok(())
             }
             RuntimeInput::StorageHealthChanged(health) => {

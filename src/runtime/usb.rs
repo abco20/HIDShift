@@ -41,7 +41,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             commands,
         )?;
         if first_interface_for_device {
-            self.record_history(3, device_id.0, 0, 0, 0);
+            self.diagnostics_state.record_history(3, device_id.0);
             self.reconcile_wired_presentation(commands)?;
         }
         Ok(())
@@ -83,7 +83,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     self.push_storage_snapshot(commands, StoragePersistPriority::Lazy)?;
                 }
             }
-            self.record_history(4, removed.device_id.0, 0, 0, 0);
+            self.diagnostics_state
+                .record_history(4, removed.device_id.0);
             self.mirror
                 .mirror_candidates
                 .clear_source(removed.device_id);

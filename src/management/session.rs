@@ -31,8 +31,7 @@ impl ManagementBondState {
     }
 
     pub fn generation(self, host_id: HostId) -> Option<BondGeneration> {
-        let slot = host_id.validated().ok()?;
-        self.generations[usize::from(slot.get() - 1)]
+        self.generations[host_id.slot_index()?]
     }
 }
 

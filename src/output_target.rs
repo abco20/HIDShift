@@ -1,6 +1,6 @@
 pub(crate) mod routing;
 
-use crate::ids::{HOST_SLOT_COUNT, HostId};
+use crate::ids::HostId;
 
 pub const MIRROR_PORT_PATH_MAX_LEN: usize = 8;
 
@@ -14,7 +14,7 @@ impl OutputTarget {
     pub const fn validate(self) -> Result<Self, OutputTargetError> {
         match self {
             Self::Wired => Ok(self),
-            Self::Ble(host) if host.0 >= 1 && (host.0 as usize) <= HOST_SLOT_COUNT => Ok(self),
+            Self::Ble(host) if host.validated().is_ok() => Ok(self),
             Self::Ble(_) => Err(OutputTargetError::InvalidBleHost),
         }
     }

@@ -1,6 +1,12 @@
+use super::{
+    BridgeRuntime, BridgeStatus, ManagementDiagnostics, ManagementHistoryEvent,
+    RUNTIME_HISTORY_CAPACITY, StatusSnapshot,
+};
 use crate::ble::connection::BleDisconnectTx;
 use crate::ble::notify_queue::MouseAccumulatorStats;
+use crate::bridge::BridgeEvent;
 use crate::ids::HostId;
+use crate::management::ManagementHostTiming;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeDiagnosticsEvent {
@@ -71,24 +77,15 @@ pub struct RuntimeTransportMetrics {
     pub status_updates_dropped: u32,
 }
 
-pub(super) fn saturating_depth(depth: usize) -> u16 {
-    depth.min(u16::MAX as usize) as u16
-}
-
-use super::{
-    BridgeRuntime, BridgeStatus, ManagementDiagnostics, ManagementHistoryEvent,
-    RUNTIME_HISTORY_CAPACITY, StatusSnapshot,
-};
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct RuntimeDiagnosticsState<const HOSTS: usize> {
     pub(super) diagnostics: ManagementDiagnostics,
     pub(super) history: heapless::Deque<ManagementHistoryEvent, RUNTIME_HISTORY_CAPACITY>,
-    pub(super) next_history_sequence: u16,
-    pub(super) host_last_connected_seconds: [u32; HOSTS],
-    pub(super) host_last_disconnected_seconds: [u32; HOSTS],
-    pub(super) host_last_disconnect_reason: [u8; HOSTS],
-    pub(super) status_sequence: u64,
+    next_history_sequence: u16,
+    host_last_connected_seconds: [u32; HOSTS],
+    host_last_disconnected_seconds: [u32; HOSTS],
+    host_last_disconnect_reason: [u8; HOSTS],
+    status_sequence: u64,
     pub(super) counters: RuntimeCounters,
 }
 
@@ -114,76 +111,52 @@ impl<const HOSTS: usize> RuntimeDiagnosticsState<HOSTS> {
             counters: RuntimeCounters::new(),
         }
     }
-}
 
-impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_INTERFACES> {
-    pub fn observe_transport_metrics(&mut self, metrics: RuntimeTransportMetrics) {
-        self.diagnostics_state
-            .counters
-            .runtime_input_queue_high_watermark = self
-            .diagnostics_state
-            .counters
-            .runtime_input_queue_high_watermark
-            .max(saturating_depth(metrics.runtime_input_depth));
-        self.diagnostics_state
-            .counters
-            .ble_control_queue_high_watermark = self
-            .diagnostics_state
-            .counters
-            .ble_control_queue_high_watermark
-            .max(saturating_depth(metrics.ble_control_depth));
-        self.diagnostics_state
-            .counters
-            .ble_notify_queue_high_watermark = self
-            .diagnostics_state
-            .counters
-            .ble_notify_queue_high_watermark
-            .max(saturating_depth(metrics.ble_notify_depth));
-        self.diagnostics_state
-            .counters
-            .usb_command_queue_high_watermark = self
-            .diagnostics_state
-            .counters
-            .usb_command_queue_high_watermark
-            .max(saturating_depth(metrics.usb_depth));
-        self.diagnostics_state.counters.storage_queue_high_watermark = self
-            .diagnostics_state
-            .counters
-            .storage_queue_high_watermark
-            .max(saturating_depth(metrics.storage_depth));
-        self.diagnostics_state.counters.status_queue_high_watermark = self
-            .diagnostics_state
-            .counters
-            .status_queue_high_watermark
-            .max(saturating_depth(metrics.status_depth));
-        self.diagnostics_state.counters.mouse_reports_coalesced = metrics.mouse.reports_coalesced;
-        self.diagnostics_state.counters.mouse_movement_saturated = metrics.mouse.movement_saturated;
-        self.diagnostics_state.counters.status_updates_dropped = metrics.status_updates_dropped;
+    pub(super) fn host_timing(&self, host_id: HostId) -> Option<ManagementHostTiming> {
+        let index = host_id.slot_index_in(HOSTS)?;
+        Some(ManagementHostTiming {
+            host_id,
+            last_connected_seconds: self.host_last_connected_seconds[index],
+            last_disconnected_seconds: self.host_last_disconnected_seconds[index],
+            last_disconnect_reason: self.host_last_disconnect_reason[index],
+        })
     }
 
-    pub(super) fn record_history(
-        &mut self,
-        kind: u8,
-        subject: u8,
-        detail: u8,
-        vendor_id: u16,
-        product_id: u16,
-    ) {
-        if self.diagnostics_state.history.is_full() {
-            let _ = self.diagnostics_state.history.pop_front();
+    pub(super) fn observe_bridge_event(&mut self, event: &BridgeEvent) {
+        let (kind, subject) = match *event {
+            BridgeEvent::HostConnected { host_id } => {
+                if let Some(index) = host_id.slot_index_in(HOSTS) {
+                    self.host_last_connected_seconds[index] = self.diagnostics.uptime_seconds;
+                }
+                (1, host_id.0)
+            }
+            BridgeEvent::HostDisconnected { host_id } => {
+                if let Some(index) = host_id.slot_index_in(HOSTS) {
+                    self.host_last_disconnected_seconds[index] = self.diagnostics.uptime_seconds;
+                }
+                (2, host_id.0)
+            }
+            BridgeEvent::EnterPairingMode { session } => (6, session.host_id.0),
+            _ => return,
+        };
+        self.record_history(kind, subject);
+    }
+
+    pub(super) fn record_history(&mut self, kind: u8, subject: u8) {
+        if self.history.is_full() {
+            let _ = self.history.pop_front();
         }
         let event = ManagementHistoryEvent {
             kind,
-            sequence: self.diagnostics_state.next_history_sequence,
-            timestamp_seconds: self.now_ms.saturating_div(1000).min(u32::MAX as u64) as u32,
+            sequence: self.next_history_sequence,
+            timestamp_seconds: self.diagnostics.uptime_seconds,
             subject,
-            detail,
-            vendor_id,
-            product_id,
+            detail: 0,
+            vendor_id: 0,
+            product_id: 0,
         };
-        self.diagnostics_state.next_history_sequence =
-            self.diagnostics_state.next_history_sequence.wrapping_add(1);
-        let _ = self.diagnostics_state.history.push_back(event);
+        self.next_history_sequence = self.next_history_sequence.wrapping_add(1);
+        let _ = self.history.push_back(event);
     }
 
     pub(super) fn record_ble_disconnect(
@@ -192,19 +165,14 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         reason: u8,
         tx: BleDisconnectTx,
     ) {
-        let state = &mut self.diagnostics_state;
-        let count = &mut state.diagnostics.ble_disconnect_count;
+        let count = &mut self.diagnostics.ble_disconnect_count;
         *count = count.saturating_add(1);
-        if let Some(index) = host_id.0.checked_sub(1)
-            && let Some(value) = state
-                .host_last_disconnect_reason
-                .get_mut(usize::from(index))
-        {
-            *value = reason;
+        if let Some(index) = host_id.slot_index_in(HOSTS) {
+            self.host_last_disconnect_reason[index] = reason;
         }
         // The bridge transition and its diagnostics share a single control
         // message. No other input can interleave before the history is updated.
-        if let Some(entry) = state.history.back_mut()
+        if let Some(entry) = self.history.back_mut()
             && entry.kind == 2
             && entry.subject == host_id.0
         {
@@ -213,90 +181,80 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         }
     }
 
-    pub(super) fn apply_diagnostics_event(&mut self, event: RuntimeDiagnosticsEvent) {
+    pub(super) fn apply_event(&mut self, event: RuntimeDiagnosticsEvent) {
+        use RuntimeDiagnosticsEvent::*;
+        let diagnostics = &mut self.diagnostics;
+        let counters = &mut self.counters;
         match event {
-            RuntimeDiagnosticsEvent::ResetReason(reason) => {
-                self.diagnostics_state.diagnostics.reset_reason = reason
+            ResetReason(reason) => diagnostics.reset_reason = reason,
+            Brownout => diagnostics.brownout_count = diagnostics.brownout_count.saturating_add(1),
+            BleNotifyFailed => {
+                diagnostics.ble_notify_failure_count =
+                    diagnostics.ble_notify_failure_count.saturating_add(1);
+                counters.ble_notify_dropped = counters.ble_notify_dropped.saturating_add(1);
             }
-            RuntimeDiagnosticsEvent::Brownout => {
-                self.diagnostics_state.diagnostics.brownout_count = self
-                    .diagnostics_state
-                    .diagnostics
-                    .brownout_count
-                    .saturating_add(1)
-            }
-            RuntimeDiagnosticsEvent::BleNotifyFailed => {
-                self.diagnostics_state.diagnostics.ble_notify_failure_count = self
-                    .diagnostics_state
-                    .diagnostics
-                    .ble_notify_failure_count
-                    .saturating_add(1);
-                self.diagnostics_state.counters.ble_notify_dropped = self
-                    .diagnostics_state
-                    .counters
-                    .ble_notify_dropped
-                    .saturating_add(1);
-            }
-            RuntimeDiagnosticsEvent::BleNotifyTimedOut { critical_release } => {
-                self.diagnostics_state.diagnostics.ble_notify_failure_count = self
-                    .diagnostics_state
-                    .diagnostics
-                    .ble_notify_failure_count
-                    .saturating_add(1);
-                self.diagnostics_state.counters.ble_notify_timeouts = self
-                    .diagnostics_state
-                    .counters
-                    .ble_notify_timeouts
-                    .saturating_add(1);
-                if critical_release {
-                    self.diagnostics_state.counters.critical_release_failures = self
-                        .diagnostics_state
-                        .counters
-                        .critical_release_failures
-                        .saturating_add(1);
+            BleNotifyTimedOut { .. } | BleManagementNotifyTimedOut => {
+                diagnostics.ble_notify_failure_count =
+                    diagnostics.ble_notify_failure_count.saturating_add(1);
+                counters.ble_notify_timeouts = counters.ble_notify_timeouts.saturating_add(1);
+                if matches!(
+                    event,
+                    BleNotifyTimedOut {
+                        critical_release: true
+                    }
+                ) {
+                    counters.critical_release_failures =
+                        counters.critical_release_failures.saturating_add(1);
                 }
             }
-            RuntimeDiagnosticsEvent::BleManagementNotifyTimedOut => {
-                self.diagnostics_state.diagnostics.ble_notify_failure_count = self
-                    .diagnostics_state
-                    .diagnostics
-                    .ble_notify_failure_count
-                    .saturating_add(1);
-                self.diagnostics_state.counters.ble_notify_timeouts = self
-                    .diagnostics_state
-                    .counters
-                    .ble_notify_timeouts
-                    .saturating_add(1);
+            UsbLedWriteTimedOut => {
+                counters.usb_led_write_timeouts = counters.usb_led_write_timeouts.saturating_add(1);
             }
-            RuntimeDiagnosticsEvent::UsbLedWriteTimedOut => {
-                self.diagnostics_state.counters.usb_led_write_timeouts = self
-                    .diagnostics_state
-                    .counters
-                    .usb_led_write_timeouts
-                    .saturating_add(1);
+            UsbError => diagnostics.usb_error_count = diagnostics.usb_error_count.saturating_add(1),
+            FlashWrite { success: true } => {
+                diagnostics.flash_write_count = diagnostics.flash_write_count.saturating_add(1);
             }
-            RuntimeDiagnosticsEvent::UsbError => {
-                self.diagnostics_state.diagnostics.usb_error_count = self
-                    .diagnostics_state
-                    .diagnostics
-                    .usb_error_count
-                    .saturating_add(1)
-            }
-            RuntimeDiagnosticsEvent::FlashWrite { success: true } => {
-                self.diagnostics_state.diagnostics.flash_write_count = self
-                    .diagnostics_state
-                    .diagnostics
-                    .flash_write_count
-                    .saturating_add(1)
-            }
-            RuntimeDiagnosticsEvent::FlashWrite { success: false } => {
-                self.diagnostics_state.diagnostics.flash_failure_count = self
-                    .diagnostics_state
-                    .diagnostics
-                    .flash_failure_count
-                    .saturating_add(1)
+            FlashWrite { success: false } => {
+                diagnostics.flash_failure_count = diagnostics.flash_failure_count.saturating_add(1);
             }
         }
+    }
+}
+
+impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_INTERFACES> {
+    pub fn observe_transport_metrics(&mut self, metrics: RuntimeTransportMetrics) {
+        fn observe_depth(peak: &mut u16, depth: usize) {
+            *peak = (*peak).max(depth.min(u16::MAX as usize) as u16);
+        }
+
+        let counters = &mut self.diagnostics_state.counters;
+        observe_depth(
+            &mut counters.runtime_input_queue_high_watermark,
+            metrics.runtime_input_depth,
+        );
+        observe_depth(
+            &mut counters.ble_control_queue_high_watermark,
+            metrics.ble_control_depth,
+        );
+        observe_depth(
+            &mut counters.ble_notify_queue_high_watermark,
+            metrics.ble_notify_depth,
+        );
+        observe_depth(
+            &mut counters.usb_command_queue_high_watermark,
+            metrics.usb_depth,
+        );
+        observe_depth(
+            &mut counters.storage_queue_high_watermark,
+            metrics.storage_depth,
+        );
+        observe_depth(
+            &mut counters.status_queue_high_watermark,
+            metrics.status_depth,
+        );
+        counters.mouse_reports_coalesced = metrics.mouse.reports_coalesced;
+        counters.mouse_movement_saturated = metrics.mouse.movement_saturated;
+        counters.status_updates_dropped = metrics.status_updates_dropped;
     }
 
     pub(super) fn next_status_snapshot(&mut self, status: BridgeStatus) -> StatusSnapshot {
@@ -304,8 +262,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             self.diagnostics_state.status_sequence.wrapping_add(1);
         let mut connected_hosts = 0u8;
         for host in self.bridge.state().hosts.hosts().iter().flatten() {
-            if host.connected && (1..=8).contains(&host.host_id.0) {
-                connected_hosts |= 1 << (host.host_id.0 - 1);
+            if host.connected {
+                connected_hosts |= host.host_id.slot_mask();
             }
         }
         StatusSnapshot {
