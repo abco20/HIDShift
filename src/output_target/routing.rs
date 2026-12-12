@@ -60,6 +60,25 @@ pub(crate) fn computer_selection(target: OutputTarget, linked: Option<HostId>) -
 }
 
 impl RoutingInputs {
+    /// No change, or the new BLE slot to suppress (None restores normal reconnect).
+    pub(crate) fn suppression_change(
+        self,
+        selected: OutputTarget,
+        previous: Option<HostId>,
+    ) -> Option<Option<HostId>> {
+        let suppressed = match (selected, self.wired) {
+            (Wired, Ready) => self.linked,
+            // Preserve suppression through re-enumeration, but don't start it during USB setup.
+            (Wired, OutputTargetAvailability::ConnectedNotReady)
+                if !self.unconfigured_timed_out =>
+            {
+                previous.filter(|host| Some(*host) == self.linked)
+            }
+            _ => None,
+        };
+        (suppressed != previous).then_some(suppressed)
+    }
+
     pub(crate) fn after_event(
         self,
         previous_active: Option<OutputTarget>,

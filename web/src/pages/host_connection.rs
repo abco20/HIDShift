@@ -98,6 +98,11 @@ fn connection_action(
                 ManagementCommand::ConnectHost(host),
                 text(locale, "接続", "Connect"),
             )
+        } else if !flags.connected {
+            (
+                ManagementCommand::DisconnectHost(host),
+                text(locale, "再接続を停止", "Pause reconnect"),
+            )
         } else {
             (
                 ManagementCommand::DisconnectHost(host),
@@ -192,12 +197,17 @@ mod tests {
                 connection_action(host, paused, locale),
                 Some((ManagementCommand::ConnectHost(host), connect))
             );
-            for flags in [connected, disconnected] {
-                assert_eq!(
-                    connection_action(host, flags, locale),
-                    Some((ManagementCommand::DisconnectHost(host), disconnect))
-                );
-            }
+            assert_eq!(
+                connection_action(host, connected, locale),
+                Some((ManagementCommand::DisconnectHost(host), disconnect))
+            );
+            assert_eq!(
+                connection_action(host, disconnected, locale),
+                Some((
+                    ManagementCommand::DisconnectHost(host),
+                    text(locale, "再接続を停止", "Pause reconnect")
+                ))
+            );
         }
     }
 

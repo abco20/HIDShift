@@ -34,10 +34,15 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             result,
             payload,
         };
-        if let Some(host_id) = self_disconnect_host(destination, request.command) {
-            // The reply must use the same FIFO as the release and pause commands.
+        if let Some(host_id) = self_disconnect_host(
+            destination,
+            request.command,
+            self.bridge.state().wired_ble_host,
+        ) {
+            // Keep the reply in the release FIFO ahead of any local disconnect.
             let index = commands.iter().position(|command| matches!(command,
-                RuntimeCommand::BleCommand(BleTaskCommand::SetHostReconnectPaused { host_id: host, paused: true }) if *host == host_id
+                RuntimeCommand::BleCommand(BleTaskCommand::SetHostReconnectPaused { host_id: host, paused: true }
+                    | BleTaskCommand::SetWiredSuppression { host: Some(host) }) if *host == host_id
             )).unwrap_or(commands.len());
             return commands
                 .insert(
@@ -353,15 +358,21 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
 pub(super) fn self_disconnect_host(
     destination: ManagementDestination,
     command: ManagementCommand,
+    linked: Option<HostId>,
 ) -> Option<HostId> {
-    match (destination, command) {
-        (ManagementDestination::Ble(source), ManagementCommand::DisconnectHost(host))
-            if source == host =>
-        {
-            Some(host)
-        }
+    let ManagementDestination::Ble(source) = destination else {
+        return None;
+    };
+    let closing = match command {
+        ManagementCommand::DisconnectHost(host) => Some(host),
+        ManagementCommand::SetWiredHostLink { ble_host, .. } => ble_host,
+        ManagementCommand::SelectOutputTarget(target) => match target.to_output_target() {
+            OutputTarget::Wired => linked,
+            OutputTarget::Ble(host) => linked.filter(|id| *id == host),
+        },
         _ => None,
-    }
+    };
+    closing.filter(|host| *host == source)
 }
 
 pub(super) const fn valid_management_host<const HOSTS: usize>(host_id: HostId) -> bool {

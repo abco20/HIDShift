@@ -226,6 +226,9 @@ fn registered_destination_rows(
         .output_status
         .get()
         .map(|output| ready_output(status, output));
+    let served_by_wire = state.wired_host().filter(|_| {
+        output.is_some_and(|value| value.active == Some(ManagementOutputTarget::Wired))
+    });
     let rows = unready_hosts(status, output.map_or(0, |value| value.ready_ble_mask))
         .map(|(index, flags)| {
             let host = HostId((index + 1) as u8);
@@ -233,6 +236,7 @@ fn registered_destination_rows(
                 host,
                 flags,
                 output.is_some_and(|value| value.selected == ManagementOutputTarget::Ble(host)),
+                served_by_wire == Some(host),
                 host_name(host, &names, locale),
                 timings[index],
                 send.clone(),
@@ -253,6 +257,7 @@ fn destination_row(
     host: HostId,
     flags: ManagementHostStatus,
     selected: bool,
+    served_by_wire: bool,
     title: String,
     timing: Option<hidshift::management::ManagementHostTiming>,
     send: CommandSender,
@@ -268,12 +273,13 @@ fn destination_row(
             <div class="row-copy"><strong>{title}</strong><small>{timing.map(|value| format!("{}s · 0x{:02x}", value.last_connected_seconds, value.last_disconnect_reason)).unwrap_or_else(|| format!("ID {}", host.0))}</small></div>
             <div class="row-meta">{ConnectionState::for_unready_host(flags).badge(locale)}{selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}</div>
             <div class="row-actions">
-                {(flags.bonded && !flags.connected && !flags.reconnect_paused).then(|| {
+                {(!served_by_wire && flags.bonded && !flags.connected && !flags.reconnect_paused).then(|| {
                     let select=send.clone();
                     view! { <button class="secondary compact" disabled=move || busy.get() on:click=move |_| {
                         select(if selected {ManagementCommand::ConnectHost(host)} else {select_route_command(DestinationRoute::Ble(host))});
                     }>{if selected {text(locale,"接続","Connect")} else {text(locale,"選択","Select")}}</button> }
                 })}
+                {served_by_wire.then(|| view! { <span>{text(locale, "有線を使用中", "Using Wired")}</span> })}
                 {connection_button(host, flags, busy, send, locale)}
                 {rename.button(host)}
                 <button class="danger compact" disabled=move || busy.get() on:click=move |_| {

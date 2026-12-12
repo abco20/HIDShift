@@ -85,6 +85,9 @@ pub enum BleTaskCommand {
     SetAutoReconnect {
         enabled: bool,
     },
+    SetWiredSuppression {
+        host: Option<HostId>,
+    },
     ActivateInput {
         host_id: HostId,
     },
@@ -168,6 +171,7 @@ impl BleTaskCommand {
                 | Self::RejectPairing { .. }
                 | Self::ClearBond { .. }
                 | Self::SetHostReconnectPaused { .. }
+                | Self::SetWiredSuppression { .. }
                 | Self::SetAutoReconnect { .. }
         )
     }
@@ -189,6 +193,7 @@ impl BleTaskCommand {
             | Self::RejectPairing { .. }
             | Self::ClearBond { .. }
             | Self::SetHostReconnectPaused { .. }
+            | Self::SetWiredSuppression { .. }
             | Self::SetAutoReconnect { .. }
             | Self::ActivateInput { .. }
             | Self::ManagementResponse { .. }
@@ -210,6 +215,7 @@ impl BleTaskCommand {
             | Self::RejectPairing { .. }
             | Self::ClearBond { .. }
             | Self::SetHostReconnectPaused { .. }
+            | Self::SetWiredSuppression { .. }
             | Self::SetAutoReconnect { .. }
             | Self::ActivateInput { .. }
             | Self::ManagementResponse { .. } => CommandClass::Critical,

@@ -159,6 +159,10 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     paused,
                 }),
             ),
+            BridgeAction::SetWiredSuppression { host } => push_command(
+                commands,
+                RuntimeCommand::BleCommand(BleTaskCommand::SetWiredSuppression { host }),
+            ),
             BridgeAction::ActivateInput { host_id } => push_command(
                 commands,
                 RuntimeCommand::BleCommand(BleTaskCommand::ActivateInput { host_id }),

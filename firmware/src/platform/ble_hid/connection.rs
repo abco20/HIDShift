@@ -149,6 +149,12 @@ impl BleControlState {
                     self.input_gate.block(host_id);
                 }
             }
+            BleTaskCommand::SetWiredSuppression { host } => {
+                self.reconnect.set_wired_suppression(host);
+                if let Some(host) = host {
+                    self.input_gate.block(host);
+                }
+            }
             BleTaskCommand::SetAutoReconnect { enabled } => {
                 self.reconnect.set_auto_reconnect(enabled)
             }

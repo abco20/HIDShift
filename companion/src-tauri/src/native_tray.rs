@@ -122,7 +122,7 @@ pub(crate) fn host_connection_items(
             } else if host.connected {
                 ("disconnect", "切断", "接続済み")
             } else {
-                ("disconnect", "再接続を停止", "待機中")
+                ("disconnect", "再接続を停止", "未接続")
             };
             let fallback = format!("スロット {slot}");
             let name = name
@@ -199,7 +199,7 @@ mod tests {
                 ManagementCommand::ConnectHost(HostId(2)),
             ),
             (
-                "スロット 3 (待機中) · 再接続を停止",
+                "スロット 3 (未接続) · 再接続を停止",
                 ManagementCommand::DisconnectHost(HostId(3)),
             ),
         ]) {

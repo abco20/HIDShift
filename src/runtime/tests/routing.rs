@@ -20,7 +20,7 @@ fn storage(linked: bool) -> StorageState {
     storage
 }
 
-fn usb(configured: bool) -> RuntimeInput<'static> {
+pub(super) fn usb(configured: bool) -> RuntimeInput<'static> {
     usb_with_profile(configured, None)
 }
 
@@ -161,6 +161,7 @@ fn wired_computer_restores_legacy_linked_ble_selection_with_usb_only() {
         .unwrap();
     assert_wired_computer(&runtime, Some(OutputTarget::Wired));
     assert!(runtime.management_output_target_status().wired_ready);
+    assert!(commands.contains(&suppression(Some(LINKED_PC))));
     assert_no_route_persist(&commands);
 }
 
@@ -226,6 +227,7 @@ fn wired_computer_releases_live_ble_on_usb_return_and_suppresses_held_keys() {
         })
         .unwrap();
     assert!(release_ble < release_wired);
+    assert!(commands[release_ble + 1..].contains(&suppression(Some(LINKED_PC))));
 }
 
 #[test]
@@ -458,5 +460,85 @@ fn selecting_another_pc_preserves_expired_usb_grace_when_usb_is_already_in_fallb
             Some(OutputTarget::Ble(host))
         );
     }
+    assert_wired_computer(&runtime, Some(OutputTarget::Ble(LINKED_PC)));
+}
+
+fn suppression(host: Option<HostId>) -> RuntimeCommand {
+    RuntimeCommand::BleCommand(BleTaskCommand::SetWiredSuppression { host })
+}
+
+#[test]
+fn wired_suppression_tracks_ready_link_and_survives_short_usb_interruptions() {
+    let (mut runtime, mut commands) = restore(storage(false));
+    send(&mut runtime, &mut commands, usb(true));
+    assert!(!commands.contains(&suppression(Some(LINKED_PC))));
+    for loss in [
+        WIRED_LOST,
+        RuntimeInput::BridgeEvent(BridgeEvent::SetWiredHostLink { host: None }),
+        RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
+            target: OutputTarget::Ble(OTHER_PC),
+        }),
+    ] {
+        let (mut runtime, mut commands) = restore(storage(true));
+        send(&mut runtime, &mut commands, usb(false));
+        assert!(!commands.contains(&suppression(Some(LINKED_PC))));
+        send(&mut runtime, &mut commands, usb(true));
+        assert!(commands.contains(&suppression(Some(LINKED_PC))));
+        assert!(!runtime.storage_state().unwrap().hosts()[0].reconnect_paused);
+        send(&mut runtime, &mut commands, usb(false));
+        assert!(!commands.contains(&suppression(None)));
+        send(&mut runtime, &mut commands, usb(true));
+        assert!(!commands.contains(&suppression(Some(LINKED_PC))));
+        send(&mut runtime, &mut commands, loss);
+        assert!(commands.contains(&suppression(None)));
+    }
+}
+
+#[test]
+fn linking_over_ble_replies_before_draining_and_reconnects_after_usb_grace() {
+    let (mut runtime, mut commands) = restore(storage(false));
+    send(&mut runtime, &mut commands, usb(true));
+    connect_ble(&mut runtime, &mut commands, LINKED_PC);
+    send(
+        &mut runtime,
+        &mut commands,
+        RuntimeInput::ManagementRequest {
+            destination: ManagementDestination::Ble(LINKED_PC),
+            request: ManagementRequest {
+                request_id: 3,
+                command: ManagementCommand::SetWiredHostLink {
+                    ble_host: Some(LINKED_PC),
+                    expected_generation: None,
+                },
+            },
+            now_ms: 0,
+        },
+    );
+    assert!(commands.windows(2).any(|pair| matches!(
+        pair[0],
+        RuntimeCommand::BleCommand(BleTaskCommand::ManagementResponse {
+            host_id: LINKED_PC,
+            ..
+        })
+    ) && pair[1] == suppression(Some(LINKED_PC))));
+    send(
+        &mut runtime,
+        &mut commands,
+        RuntimeInput::BridgeEvent(BridgeEvent::HostDisconnected { host_id: LINKED_PC }),
+    );
+    let host = runtime.management_status().hosts[0];
+    assert!(host.bonded && !host.connected && !host.reconnect_paused);
+    send(&mut runtime, &mut commands, usb(false));
+    for now_ms in [0, 999] {
+        send(&mut runtime, &mut commands, RuntimeInput::Tick { now_ms });
+        assert!(!commands.contains(&suppression(None)));
+    }
+    send(
+        &mut runtime,
+        &mut commands,
+        RuntimeInput::Tick { now_ms: 1000 },
+    );
+    assert!(commands.contains(&suppression(None)));
+    connect_ble(&mut runtime, &mut commands, LINKED_PC);
     assert_wired_computer(&runtime, Some(OutputTarget::Ble(LINKED_PC)));
 }

@@ -30,9 +30,10 @@ Selecting an offline host or starting pairing when all links are busy frees the
 least recently used inactive link. Its pairing is retained. Only one output
 receives input at a time. When
 Companion links Wired to a BLE slot on the same PC, selecting either route
-selects that PC. HIDShift prefers Wired and can use the linked BLE slot when
-the UART link drops or USB remains unconfigured for one second. It waits for
-USB during Mirror re-enumeration. If the selected PC loses both routes,
+selects that PC. Once Wired is ready and active, HIDShift disconnects that
+PC’s BLE link and keeps its pairing. If UART drops or USB stays unconfigured
+for one second, BLE can reconnect, so fallback may take longer. HIDShift
+waits for USB during Mirror re-enumeration. If the selected PC loses both routes,
 HIDShift tries the next ready PC. Without a link, selecting Wired keeps that
 selection through USB loss.
 

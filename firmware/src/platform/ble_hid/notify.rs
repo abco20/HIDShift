@@ -101,7 +101,8 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
         }
         BleTaskCommand::ActivateInput { .. } | BleTaskCommand::SetAutoReconnect { .. } => {}
         BleTaskCommand::SetHostReconnectPaused { paused: false, .. } => {}
-        BleTaskCommand::SetHostReconnectPaused { paused: true, .. } => {
+        BleTaskCommand::SetWiredSuppression { .. }
+        | BleTaskCommand::SetHostReconnectPaused { paused: true, .. } => {
             // Give the controller a chance to transmit the preceding releases
             // and a possible self-disconnect response before terminating the link.
             if with_timeout(
@@ -260,6 +261,7 @@ fn ble_command_host_id(command: BleTaskCommand) -> Option<HostId> {
         | BleTaskCommand::ActivateInput { host_id }
         | BleTaskCommand::ManagementResponse { host_id, .. }
         | BleTaskCommand::ManagementEvent { host_id, .. } => Some(host_id),
+        BleTaskCommand::SetWiredSuppression { host } => host,
         BleTaskCommand::SetAutoReconnect { .. } => None,
     }
 }

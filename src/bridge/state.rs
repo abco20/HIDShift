@@ -23,6 +23,7 @@ pub struct BridgeState<const HOSTS: usize, const USB: usize = BRIDGE_USB_HID_INT
     pub pairing: Option<PairingSession>,
     pub output_target: OutputTargetState,
     pub wired_availability: OutputTargetAvailability,
+    pub(super) wired_suppression: Option<HostId>,
     pub(super) wired_unconfigured_timed_out: bool,
     pub wired_keyboard_leds: KeyboardLedState,
     pub wired_ble_host: Option<HostId>,
@@ -41,6 +42,7 @@ impl<const HOSTS: usize, const USB: usize> BridgeState<HOSTS, USB> {
             wired_unconfigured_timed_out: false,
             wired_keyboard_leds: KeyboardLedState::empty(),
             wired_ble_host: None,
+            wired_suppression: None,
             mirror_target: None,
         }
     }
@@ -105,13 +107,32 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
         let selected = storage
             .presentation
             .restored_target(storage.last_active_host);
+        let change = self.restored_suppression_change(storage, selected);
+        out.clear();
+        if let Some(host) = change {
+            super::push_action(out, BridgeAction::SetWiredSuppression { host })?;
+        }
         self.restore_storage_with_target(storage, selected)?;
         self.configure_data_route(
             crate::key_mapping::DestinationMappingSettings::DEFAULT,
             None,
         );
-        out.clear();
         Ok(())
+    }
+
+    pub(crate) fn restored_suppression_change(
+        &self,
+        storage: &StorageState,
+        selected: OutputTarget,
+    ) -> Option<Option<HostId>> {
+        RoutingInputs {
+            linked: storage.presentation.wired_ble_host.map(HostId::from),
+            ..self.state.routing_inputs()
+        }
+        .suppression_change(
+            restored_selection(storage, selected),
+            self.state.wired_suppression,
+        )
     }
 
     pub(crate) fn restore_storage_with_target(
@@ -124,20 +145,25 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
         self.state.output_target = OutputTargetState::new();
         self.state.mirror_target = storage.presentation.mirror_target;
         self.state.wired_ble_host = storage.presentation.wired_ble_host.map(HostId::from);
-        let selected = computer_selection(selected, self.state.wired_ble_host);
-        let selected = match selected {
-            OutputTarget::Ble(host)
-                if self
-                    .state
-                    .hosts
-                    .host(host)
-                    .is_none_or(|host| host.reconnect_paused) =>
-            {
-                OutputTarget::Wired
-            }
-            _ => selected,
-        };
+        if let Some(host) = self.restored_suppression_change(storage, selected) {
+            self.state.wired_suppression = host;
+        }
         self.state.pairing = None;
-        self.resolve_restored_target(selected)
+        self.resolve_restored_target(restored_selection(storage, selected))
+    }
+}
+
+fn restored_selection(storage: &StorageState, selected: OutputTarget) -> OutputTarget {
+    let linked = storage.presentation.wired_ble_host.map(HostId::from);
+    match computer_selection(selected, linked) {
+        OutputTarget::Ble(host)
+            if !storage
+                .hosts()
+                .iter()
+                .any(|p| p.host_id == host && !p.reconnect_paused) =>
+        {
+            OutputTarget::Wired
+        }
+        target => target,
     }
 }

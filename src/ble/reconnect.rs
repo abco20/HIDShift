@@ -18,6 +18,7 @@ pub struct BleReconnectPolicy<const HOSTS: usize> {
     recent: [HostId; HOSTS],
     active: Option<HostId>,
     requested: Option<HostId>,
+    wired_suppression: Option<HostId>,
 }
 
 impl<const HOSTS: usize> BleReconnectPolicy<HOSTS> {
@@ -32,6 +33,7 @@ impl<const HOSTS: usize> BleReconnectPolicy<HOSTS> {
                 }
             }),
             requested: None,
+            wired_suppression: None,
             auto_reconnect: storage.is_none_or(|state| state.global_settings.auto_reconnect),
         };
         if let Some(storage) = storage {
@@ -75,6 +77,9 @@ impl<const HOSTS: usize> BleReconnectPolicy<HOSTS> {
         slots: &BleConnectionSlots<SLOTS>,
         host: HostId,
     ) -> Option<usize> {
+        if self.wired_suppression == Some(host) {
+            return None;
+        }
         self.requested = slots.dispatch_slot_for_host(host).is_none().then_some(host);
         if self.requested.is_none() || slots.has_free_slot() {
             return None;
@@ -83,6 +88,13 @@ impl<const HOSTS: usize> BleReconnectPolicy<HOSTS> {
             .iter()
             .filter(|id| Some(**id) != self.active)
             .find_map(|id| slots.dispatch_slot_for_host(*id).map(|slot| slot.index()))
+    }
+
+    pub fn set_wired_suppression(&mut self, host: Option<HostId>) {
+        self.wired_suppression = host;
+        if self.requested == host {
+            self.cancel_request();
+        }
     }
 
     pub fn set_paused(&mut self, host_id: HostId, paused: bool) {
@@ -108,6 +120,9 @@ impl<const HOSTS: usize> BleReconnectPolicy<HOSTS> {
     }
 
     fn allows_reconnect(&self, host_id: HostId, pairing: bool) -> bool {
+        if self.wired_suppression == Some(host_id) {
+            return false;
+        }
         match host_index::<HOSTS>(host_id).map(|index| self.modes[index]) {
             Some(ReconnectMode::Automatic) => self.auto_reconnect || pairing,
             Some(ReconnectMode::Resumed) => true,
@@ -493,5 +508,44 @@ mod tests {
         assert_eq!(backoff.blocked_remaining_ms(peer(2), 1_999), None);
         assert!(backoff.record_rejection(peer(1), 2_000));
         assert_eq!(backoff.blocked_remaining_ms(peer(1), 2_000), Some(5_000));
+    }
+
+    #[test]
+    fn wired_suppression_frees_capacity_without_changing_manual_pause() {
+        let profiles = [stored_host(1, peer(1)), stored_host(5, peer(5))];
+        let mut policy = BleReconnectPolicy::<8>::from_storage(None);
+        let mut slots = BleConnectionSlots::<4>::new();
+        for id in 1..=4 {
+            slots.connect_first_free(HostId(id), peer(id)).unwrap();
+        }
+        policy.set_wired_suppression(Some(HostId(1)));
+        slots.set_disconnected(0).unwrap();
+        assert_eq!(policy.request_link(&slots, HostId(1)), None);
+        assert!(!policy.has_request());
+        let available = policy.evaluate(&profiles, &slots, None);
+        assert!(!available.peers.contains(HostId(1)));
+        assert_eq!(
+            available.admit(&profiles, peer(1)),
+            BlePeerAdmission::RejectBonded(&profiles[0])
+        );
+        assert_eq!(
+            available.admit(&profiles, peer(5)),
+            BlePeerAdmission::Reconnect(&profiles[1])
+        );
+        policy.set_paused(HostId(1), true);
+        policy.set_wired_suppression(None);
+        assert!(
+            !policy
+                .evaluate(&profiles, &slots, None)
+                .peers
+                .contains(HostId(1))
+        );
+        policy.set_paused(HostId(1), false);
+        assert!(
+            policy
+                .evaluate(&profiles, &slots, None)
+                .peers
+                .contains(HostId(1))
+        );
     }
 }

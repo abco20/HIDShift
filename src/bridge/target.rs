@@ -43,6 +43,7 @@ pub(crate) struct TargetUpdate {
     wired_unconfigured_timed_out: bool,
     wired_ble_host: Option<HostId>,
     route: ResolvedRoute,
+    suppression_change: Option<Option<HostId>>,
     suppress_held_input: bool,
     release: Option<Release>,
     activation: Option<Activation>,
@@ -117,6 +118,7 @@ impl TargetUpdate {
         };
 
         Self {
+            suppression_change: inputs.suppression_change(route.selected, state.wired_suppression),
             wired_availability: inputs.wired,
             wired_unconfigured_timed_out: inputs.unconfigured_timed_out,
             wired_ble_host: inputs.linked,
@@ -139,6 +141,7 @@ impl TargetUpdate {
 
     pub(super) fn demand(&self, led_sinks: usize) -> ControlDemand {
         let mut demand = ControlDemand {
+            ble: usize::from(self.suppression_change.is_some()),
             storage: usize::from(self.persist_selection),
             usb: if self.leds.is_some() { led_sinks } else { 0 },
             ..ControlDemand::default()
@@ -236,6 +239,10 @@ impl<const HOSTS: usize, const USB: usize> Bridge<HOSTS, USB> {
         }) = update.release
         {
             push_neutral_reports(target, ready, reason, out)?;
+        }
+        if let Some(host) = update.suppression_change {
+            self.state.wired_suppression = host;
+            push_action(out, BridgeAction::SetWiredSuppression { host })?;
         }
         if update.suppress_held_input {
             self.state.data_plane.suppress_held_input()?;

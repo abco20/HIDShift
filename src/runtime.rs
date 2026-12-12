@@ -55,21 +55,25 @@ pub const RUNTIME_USB_INTERFACES_MAX: usize = crate::bridge::BRIDGE_USB_HID_INTE
 pub const RUNTIME_HISTORY_CAPACITY: usize = 16;
 pub const RELEASE_REPORTS_MAX: usize = 3;
 const USB_LED_ACTIONS_MAX: usize = RUNTIME_USB_INTERFACES_MAX;
-// Switching to Wired can release both endpoints, activate the presentation and persist the PC.
-const TARGET_CONTROL_ACTIONS_MAX: usize = RELEASE_REPORTS_MAX + 2;
+// Forgetting a pairing host can reject pairing, clear its bond, persist profiles,
+// activate Wired, suppress the linked BLE slot and neutralize the new endpoint.
+const TARGET_CONTROL_ACTIONS_MAX: usize = RELEASE_REPORTS_MAX + 5;
 pub const RUNTIME_BRIDGE_ACTION_CAPACITY: usize =
     RELEASE_REPORTS_MAX + USB_LED_ACTIONS_MAX + TARGET_CONTROL_ACTIONS_MAX + 1;
 pub const RUNTIME_COMMAND_CAPACITY: usize = RUNTIME_BRIDGE_ACTION_CAPACITY + 1;
 pub const RUNTIME_BLE_EVENT_CAPACITY: usize = 2;
 pub const RUNTIME_INPUT_QUEUE_CAPACITY: usize = 16;
 pub const RUNTIME_BLE_GATT_WRITE_MAX_LEN: usize = 2;
-pub const RUNTIME_BLE_COMMAND_QUEUE_CAPACITY: usize = RUNTIME_COMMAND_CAPACITY;
-pub const RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY: usize = RUNTIME_COMMAND_CAPACITY;
-pub const RUNTIME_BLE_NOTIFY_COMMAND_QUEUE_CAPACITY: usize = RUNTIME_COMMAND_CAPACITY;
-pub const RUNTIME_USB_COMMAND_QUEUE_CAPACITY: usize = RUNTIME_COMMAND_CAPACITY;
-pub const RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY: usize = RUNTIME_COMMAND_CAPACITY;
-pub const RUNTIME_STORAGE_COMMAND_QUEUE_CAPACITY: usize = RUNTIME_COMMAND_CAPACITY;
-pub const RUNTIME_STATUS_COMMAND_QUEUE_CAPACITY: usize = RUNTIME_COMMAND_CAPACITY;
+// A worst-case handoff spans several queues. Keep per-task buffering independent
+// of the combined command batch so it fits the runtime owner's RAM budget.
+pub const RUNTIME_BLE_COMMAND_QUEUE_CAPACITY: usize = 10;
+const TASK_QUEUE_CAPACITY: usize = 18;
+pub const RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY: usize = TASK_QUEUE_CAPACITY;
+pub const RUNTIME_BLE_NOTIFY_COMMAND_QUEUE_CAPACITY: usize = TASK_QUEUE_CAPACITY;
+pub const RUNTIME_USB_COMMAND_QUEUE_CAPACITY: usize = TASK_QUEUE_CAPACITY;
+pub const RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY: usize = TASK_QUEUE_CAPACITY;
+pub const RUNTIME_STORAGE_COMMAND_QUEUE_CAPACITY: usize = TASK_QUEUE_CAPACITY;
+pub const RUNTIME_STATUS_COMMAND_QUEUE_CAPACITY: usize = TASK_QUEUE_CAPACITY;
 
 pub type DefaultBridgeRuntime = BridgeRuntime<RUNTIME_HOSTS_MAX, RUNTIME_USB_INTERFACES_MAX>;
 #[cfg(test)]

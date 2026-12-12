@@ -102,6 +102,9 @@ pub enum BridgeAction {
         host_id: HostId,
         paused: bool,
     },
+    SetWiredSuppression {
+        host: Option<HostId>,
+    },
     ActivateInput {
         host_id: HostId,
     },

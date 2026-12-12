@@ -146,6 +146,10 @@ impl AppState {
         }
     }
 
+    pub fn wired_host(&self) -> Option<HostId> {
+        self.cache.with(|cache| cache.bond_state()?.wired_host)
+    }
+
     pub fn schema(&self) -> Option<ManagementSchema> {
         self.cache.with(ManagementCache::schema)
     }

@@ -4926,6 +4926,27 @@ fn default_runtime_capacities_cover_worst_case_target_switch_commands() {
             &mut commands,
         )
         .unwrap();
+    // Forgetting a pairing host can also activate Wired and close its linked BLE slot.
+    let mut linked = runtime.clone();
+    for input in [
+        RuntimeInput::BridgeEvent(BridgeEvent::SetWiredHostLink {
+            host: Some(HostId(2)),
+        }),
+        routing::usb(true),
+        RuntimeInput::BridgeEvent(BridgeEvent::ClearHost { host_id: HostId(1) }),
+    ] {
+        linked.handle_default_input(input, &mut commands).unwrap();
+    }
+    assert!(commands.contains(&RuntimeCommand::BleCommand(
+        BleTaskCommand::SetWiredSuppression {
+            host: Some(HostId(2))
+        }
+    )));
+    assert_eq!(commands.len(), 20);
+    DefaultRuntimeCommandQueues::new()
+        .dispatch_from(&commands)
+        .unwrap();
+
     runtime
         .handle_default_input(
             RuntimeInput::BridgeEvent(BridgeEvent::ClearHost { host_id: HostId(1) }),

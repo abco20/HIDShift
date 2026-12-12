@@ -28,11 +28,18 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         commands: &mut heapless::Vec<RuntimeCommand, COMMANDS>,
     ) -> Result<(), RuntimeError> {
         storage.validate()?;
-        if COMMANDS == 0 {
+        let selected = storage.boot_target();
+        let change = self.bridge.restored_suppression_change(storage, selected);
+        if COMMANDS < 1 + usize::from(change.is_some()) {
             return Err(RuntimeError::CommandCapacity);
         }
-        let selected = storage.boot_target();
         self.bridge.restore_storage_with_target(storage, selected)?;
+        if let Some(host) = change {
+            push_command(
+                commands,
+                RuntimeCommand::BleCommand(super::BleTaskCommand::SetWiredSuppression { host }),
+            )?;
+        }
         self.storage_generation = storage.generation;
         self.global_settings = storage.global_settings;
         self.input_profiles = storage.input_profiles.clone();

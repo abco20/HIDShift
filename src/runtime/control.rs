@@ -58,8 +58,12 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 now_ms,
             } => {
                 demand = self.management_demand::<ACTIONS>(request.command, *now_ms)?;
-                if super::management_handler::self_disconnect_host(*destination, request.command)
-                    .is_some()
+                if super::management_handler::self_disconnect_host(
+                    *destination,
+                    request.command,
+                    self.bridge.state().wired_ble_host,
+                )
+                .is_some()
                 {
                     demand.ble += 1;
                 } else if matches!(destination, ManagementDestination::WiredHid) {
@@ -196,6 +200,11 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
             RuntimeInput::RestoreStorage(storage) => {
                 storage.validate()?;
                 demand.effects = 1;
+                demand.ble = usize::from(
+                    self.bridge
+                        .restored_suppression_change(storage, storage.boot_target())
+                        .is_some(),
+                );
             }
             RuntimeInput::Realtime(_)
             | RuntimeInput::HostNameDiscovered { .. }
