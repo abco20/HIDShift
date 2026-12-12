@@ -144,6 +144,17 @@ impl RequestedConnParams {
     }
 }
 
+/// ACL credits and uncompleted packets, saturated at 255.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AclTxState {
+    /// Unreserved controller credits.
+    pub free: u8,
+    /// Submitted fragments awaiting completion on this link.
+    pub pending: u8,
+    /// Submitted fragments awaiting completion on other links.
+    pub other_pending: u8,
+}
+
 /// Current parameters for a connection.
 #[derive(Default, Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -575,6 +586,12 @@ impl<'stack, P: PacketPool> Connection<'stack, P> {
     pub fn disconnect(&self) {
         self.manager
             .request_disconnect(self.index, DisconnectReason::RemoteUserTerminatedConn);
+    }
+
+    /// Sample transmit pressure. After disconnect, return the state immediately
+    /// before this link's outstanding credits were reclaimed.
+    pub fn acl_tx_state(&self) -> AclTxState {
+        self.manager.acl_tx_state(self.index)
     }
 
     /// Wait for the controller to return the credits of submitted ACL packets.

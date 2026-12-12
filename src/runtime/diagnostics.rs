@@ -1,3 +1,4 @@
+use crate::ble::connection::BleDisconnectTx;
 use crate::ble::notify_queue::MouseAccumulatorStats;
 use crate::ids::HostId;
 
@@ -5,7 +6,6 @@ use crate::ids::HostId;
 pub enum RuntimeDiagnosticsEvent {
     ResetReason(u8),
     Brownout,
-    BleDisconnected { host_id: HostId, reason: u8 },
     BleNotifyFailed,
     BleNotifyTimedOut { critical_release: bool },
     BleManagementNotifyTimedOut,
@@ -186,6 +186,33 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         let _ = self.diagnostics_state.history.push_back(event);
     }
 
+    pub(super) fn record_ble_disconnect(
+        &mut self,
+        host_id: HostId,
+        reason: u8,
+        tx: BleDisconnectTx,
+    ) {
+        let state = &mut self.diagnostics_state;
+        let count = &mut state.diagnostics.ble_disconnect_count;
+        *count = count.saturating_add(1);
+        if let Some(index) = host_id.0.checked_sub(1)
+            && let Some(value) = state
+                .host_last_disconnect_reason
+                .get_mut(usize::from(index))
+        {
+            *value = reason;
+        }
+        // The bridge transition and its diagnostics share a single control
+        // message. No other input can interleave before the history is updated.
+        if let Some(entry) = state.history.back_mut()
+            && entry.kind == 2
+            && entry.subject == host_id.0
+        {
+            entry.detail = reason;
+            entry.set_ble_disconnect_tx(tx);
+        }
+    }
+
     pub(super) fn apply_diagnostics_event(&mut self, event: RuntimeDiagnosticsEvent) {
         match event {
             RuntimeDiagnosticsEvent::ResetReason(reason) => {
@@ -197,28 +224,6 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                     .diagnostics
                     .brownout_count
                     .saturating_add(1)
-            }
-            RuntimeDiagnosticsEvent::BleDisconnected { host_id, reason } => {
-                self.diagnostics_state.diagnostics.ble_disconnect_count = self
-                    .diagnostics_state
-                    .diagnostics
-                    .ble_disconnect_count
-                    .saturating_add(1);
-                if let Some(last) = self.diagnostics_state.history.back_mut()
-                    && last.kind == 2
-                    && last.subject == host_id.0
-                {
-                    last.detail = reason;
-                } else {
-                    self.record_history(2, host_id.0, reason, 0, 0);
-                }
-                if let Some(value) = host_id.0.checked_sub(1).and_then(|index| {
-                    self.diagnostics_state
-                        .host_last_disconnect_reason
-                        .get_mut(index as usize)
-                }) {
-                    *value = reason;
-                }
             }
             RuntimeDiagnosticsEvent::BleNotifyFailed => {
                 self.diagnostics_state.diagnostics.ble_notify_failure_count = self

@@ -409,12 +409,22 @@ where
 
         // A later append may have succeeded after a failed write. Also scan
         // past erased records in case a sector erase lost power partway through.
-        if let Ok(state) = decode_storage_image(&image)
-            && newest_generation
-                .is_none_or(|old| generation_is_newer_or_equal(state.generation, old))
-        {
-            *latest_image = image;
-            newest_generation = Some(state.generation);
+        // v1/v2 appended two independent records in the space of one v3 record.
+        // Only accept a legacy second half, never a misaligned v3 record.
+        let legacy = super::schema::LEGACY_IMAGE_LEN;
+        for start in [0, legacy] {
+            let record = &image[start..];
+            if let Ok(state) = decode_storage_image(record)
+                && newest_generation
+                    .is_none_or(|old| generation_is_newer_or_equal(state.generation, old))
+            {
+                latest_image.fill(0xff);
+                latest_image[..record.len()].copy_from_slice(record);
+                newest_generation = Some(state.generation);
+                if record[4..6] == super::schema::STORAGE_SCHEMA_VERSION.to_le_bytes() {
+                    break;
+                }
+            }
         }
     }
 
@@ -948,20 +958,42 @@ pub(super) mod tests {
     fn nor_flash_recovers_records_after_erased_and_corrupt_records() {
         let layout = StorageFlashLayout::new(0);
         let mut flash = TestNorFlash::<{ STORAGE_FLASH_LEN }>::new();
-        let old = encode_storage_image(&StorageState::new(6)).unwrap();
-        let mut corrupt = encode_storage_image(&StorageState::new(9)).unwrap();
-        corrupt[16] ^= 1;
-        let newest = encode_storage_image(&StorageState::new(8)).unwrap();
-        flash.seed(layout.record_offset(StorageSlotIndex::B, 0), &old);
-        flash.seed(layout.record_offset(StorageSlotIndex::B, 2), &corrupt);
-        flash.seed(layout.record_offset(StorageSlotIndex::B, 3), &newest);
+        // v2 could append four 1 KiB records per sector. The fourth may be the only valid one.
+        let base = layout.record_offset(StorageSlotIndex::B, 0);
+        let mut state = StorageState::new(8);
+        state.last_bond_generation = 7;
+        state
+            .push_host(crate::StoredHostProfile {
+                host_id: crate::HostId(4),
+                bonded: true,
+                bond_generation: crate::BondGeneration::new(7),
+                ..crate::StoredHostProfile::empty()
+            })
+            .unwrap();
+        let mut legacy = encode_storage_image(&state).unwrap();
+        legacy[4..6].copy_from_slice(&2u16.to_le_bytes());
+        let end = 16 + usize::from(u16::from_le_bytes([legacy[6], legacy[7]]));
+        let crc = super::super::codec::crc32_without_header_crc(&legacy[..end]);
+        legacy[12..16].copy_from_slice(&crc.to_le_bytes());
+        let len = super::super::schema::LEGACY_IMAGE_LEN;
+        flash.seed(base + 3 * len as u32, &legacy[..len]);
+        legacy[16] ^= 1;
+        flash.seed(base + 2 * len as u32, &legacy[..len]);
 
         let mut backend = NorFlashStorageBackend::new(flash, layout).unwrap();
-        assert_eq!(
-            restore_latest_storage_state(&backend),
-            Some(StorageState::new(8))
-        );
-        let result = persist_storage_state(&mut backend, &StorageState::new(9)).unwrap();
+        assert_eq!(restore_latest_storage_state(&backend), Some(state.clone()));
+        state.generation += 1;
+        for id in [1, 2, 3, 5, 6, 7, 8] {
+            state
+                .push_host(crate::StoredHostProfile {
+                    host_id: crate::HostId(id),
+                    ..crate::StoredHostProfile::empty()
+                })
+                .unwrap();
+        }
+        let result = persist_storage_state(&mut backend, &state).unwrap();
+        let backend = NorFlashStorageBackend::new(backend.release(), layout).unwrap();
+        assert_eq!(restore_latest_storage_state(&backend), Some(state));
         assert_eq!(result.index, StorageSlotIndex::A);
         assert_eq!(backend.flash.erase_calls, 0);
     }

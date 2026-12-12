@@ -38,6 +38,7 @@ pub(crate) fn destinations_page(state: AppState, send: CommandSender) -> impl In
             rename.draft.set(None);
         }
     });
+    let pairing = Memo::new(move |_| pairing_availability(status.get()));
     let cancel_send = send.clone();
     let wired_state = state.clone();
     let route_state = state.clone();
@@ -46,13 +47,18 @@ pub(crate) fn destinations_page(state: AppState, send: CommandSender) -> impl In
     let registered_send = send.clone();
     view! {
         <div class="page-header">
-            <div><h1>{text(locale, "接続先", "Destinations")}</h1><p>{text(locale, "入力を送るPCやスマートフォンを選択・登録します。切断しても登録は保持されます。", "Select and register computers or phones. Registration remains after disconnecting.")}</p></div>
+            <div><h1>{text(locale, "接続先", "Destinations")}</h1><p>{text(locale, "入力を送るPCやスマートフォンを選択・登録します。切断しても登録は保持されます。", "Select and register computers or phones. Registration remains after disconnecting.")}</p>
+                {move || (pairing.get() == PairingAvailability::Full).then(|| view! {
+                    <p role="status">{text(locale, "登録数が上限に達しました。追加するには、不要な接続先の登録を解除してください。", "All slots are full. Forget an unused destination to add another.")}</p>
+                })}
+            </div>
             <div class="page-actions">
-                <button disabled=move || state.busy.get() || state.status.get().and_then(|status| status.pairing_host).is_some() on:click={
+                <button disabled=move || state.busy.get() || !matches!(pairing.get(), PairingAvailability::Available(_)) on:click={
                     let send = send.clone();
                     move |_| {
-                        let next = state.status.get_untracked().and_then(first_empty_host).unwrap_or(HostId(1));
-                        send(ManagementCommand::StartPairing(next));
+                        if let PairingAvailability::Available(host) = pairing.get_untracked() {
+                            send(ManagementCommand::StartPairing(host));
+                        }
                     }
                 }>{text(locale, "接続先を追加", "Add destination")}</button>
                 <button class="secondary" disabled=move || state.busy.get() || state.status.get().and_then(|status| status.pairing_host).is_none() on:click=move |_| cancel_send(ManagementCommand::CancelPairing)>{text(locale, "中止", "Cancel")}</button>
@@ -258,6 +264,12 @@ fn destination_row(
             <div class="row-copy"><strong>{title}</strong><small>{timing.map(|value| format!("{}s · 0x{:02x}", value.last_connected_seconds, value.last_disconnect_reason)).unwrap_or_else(|| format!("ID {}", host.0))}</small></div>
             <div class="row-meta">{ConnectionState::for_unready_host(flags).badge(locale)}{selected.then(|| view! { <span>{text(locale, "選択中", "Selected")}</span> })}</div>
             <div class="row-actions">
+                {(flags.bonded && !flags.connected && !flags.reconnect_paused).then(|| {
+                    let select=send.clone();
+                    view! { <button class="secondary compact" disabled=move || busy.get() on:click=move |_| {
+                        select(if selected {ManagementCommand::ConnectHost(host)} else {select_route_command(DestinationRoute::Ble(host))});
+                    }>{if selected {text(locale,"接続","Connect")} else {text(locale,"選択","Select")}}</button> }
+                })}
                 {connection_button(host, flags, busy, send, locale)}
                 {rename.button(host)}
                 <button class="danger compact" disabled=move || busy.get() on:click=move |_| {
@@ -273,7 +285,7 @@ fn destination_row(
 #[derive(Clone, Copy)]
 struct HostRename {
     draft: RwSignal<Option<RenameDraft>>,
-    names: RwSignal<[String; 4]>,
+    names: RwSignal<[String; hidshift::HOST_SLOT_COUNT]>,
     busy: RwSignal<bool>,
     locale: Locale,
 }
@@ -400,11 +412,28 @@ fn wired_destination_section(state: AppState, locale: Locale) -> impl IntoView {
     }
 }
 
-fn first_empty_host(status: ManagementStatus) -> Option<HostId> {
-    status.hosts[..status.host_count.min(4) as usize]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairingAvailability {
+    Unavailable,
+    Full,
+    Available(HostId),
+}
+
+fn pairing_availability(status: Option<ManagementStatus>) -> PairingAvailability {
+    let Some(status) = status else {
+        return PairingAvailability::Unavailable;
+    };
+    if status.pairing_host.is_some() || status.host_count == 0 {
+        return PairingAvailability::Unavailable;
+    }
+    status
+        .hosts
         .iter()
-        .position(|host| !host.known)
-        .map(|index| HostId((index + 1) as u8))
+        .take(usize::from(status.host_count))
+        .position(|host| !host.bonded)
+        .map_or(PairingAvailability::Full, |index| {
+            PairingAvailability::Available(HostId(index as u8 + 1))
+        })
 }
 
 #[cfg(test)]
@@ -435,10 +464,42 @@ mod tests {
     }
 
     #[test]
+    fn pairing_requires_status_and_no_active_pairing() {
+        assert_eq!(pairing_availability(None), PairingAvailability::Unavailable);
+        let mut status = ManagementStatus::empty(4);
+        status.pairing_host = Some(HostId(2));
+        assert_eq!(
+            pairing_availability(Some(status)),
+            PairingAvailability::Unavailable
+        );
+    }
+
+    #[test]
     fn empty_slot_selection_uses_first_available_slot() {
         let mut status = ManagementStatus::empty(4);
-        status.hosts[0].known = true;
-        status.hosts[1].known = true;
-        assert_eq!(first_empty_host(status), Some(HostId(3)));
+        status.hosts[0].bonded = true;
+        status.hosts[1].bonded = true;
+        assert_eq!(
+            pairing_availability(Some(status)),
+            PairingAvailability::Available(HostId(3))
+        );
+    }
+
+    #[test]
+    fn pairing_can_reuse_a_known_slot_without_a_bond() {
+        let mut status = ManagementStatus::empty(2);
+        for slot in &mut status.hosts[..2] {
+            slot.known = true;
+            slot.bonded = true;
+        }
+        assert_eq!(
+            pairing_availability(Some(status)),
+            PairingAvailability::Full
+        );
+        status.hosts[1].bonded = false;
+        assert_eq!(
+            pairing_availability(Some(status)),
+            PairingAvailability::Available(HostId(2))
+        );
     }
 }

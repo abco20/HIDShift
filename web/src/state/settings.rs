@@ -475,7 +475,16 @@ mod tests {
             let state = AppState::with_preferences(Locale::En, Theme::System);
             let edit = edit();
             let bonds = |generation| hidshift::ManagementBondState {
-                generations: [hidshift::BondGeneration::new(generation), None, None, None],
+                generations: [
+                    hidshift::BondGeneration::new(generation),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ],
                 wired_host: None,
             };
             state.update_bond_state(bonds(1));

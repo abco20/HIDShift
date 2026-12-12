@@ -57,6 +57,27 @@ pub(super) async fn request(
     transport: &mut ManagementTransport,
     command: ManagementCommand,
 ) -> Result<ManagementResponse, Box<dyn Error>> {
+    use hidshift::ManagementResponsePayload as Payload;
+    let mut response = exchange(transport, command).await?;
+    if let Payload::BondState(ref mut state) = response.payload
+        && let Payload::Schema(schema) = exchange(transport, ManagementCommand::GetSchema)
+            .await?
+            .payload
+        && schema.has_upper_bond_page()
+    {
+        let upper = exchange(transport, ManagementCommand::GetUpperBondState).await?;
+        ensure_ok(upper)?;
+        if let Payload::UpperBondState(page) = upper.payload {
+            state.set_upper_page(page);
+        }
+    }
+    Ok(response)
+}
+
+async fn exchange(
+    transport: &mut ManagementTransport,
+    command: ManagementCommand,
+) -> Result<ManagementResponse, Box<dyn Error>> {
     let request_id = SystemTime::now().duration_since(UNIX_EPOCH)?.subsec_nanos() as u8;
     let mut client = ManagementClient::new(request_id);
     let request = client

@@ -19,6 +19,7 @@ pub enum BrowserClientError {
     Disconnected,
     Transport(String),
     Protocol(String),
+    Rejected(hidshift::ManagementResult),
     Timeout,
 }
 

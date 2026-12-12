@@ -210,7 +210,7 @@ impl CompanionActor {
         self.management_revision = self.management_revision.wrapping_add(1);
         self.cache.invalidate_inventory();
         self.computer_sync.refresh(tokio::time::Instant::now());
-        self.host_names.loaded = [false; 4];
+        self.host_names.loaded = [false; hidshift::HOST_SLOT_COUNT];
         self.publish_snapshot();
         self.queue_summary().await;
     }
@@ -480,7 +480,19 @@ mod tests {
         };
         assert!(names.observe(info));
 
-        assert_eq!(names.values, [None, Some("Work PC".into()), None, None]);
+        assert_eq!(
+            names.values,
+            [
+                None,
+                Some("Work PC".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ]
+        );
         let mut computer = LocalComputer {
             identity: LocalComputerIdentity {
                 ble_host: Some(host),

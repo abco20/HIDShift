@@ -173,6 +173,9 @@ impl PendingRequest {
             ManagementCommand::GetClientSession => {
                 matches!(payload, ManagementResponsePayload::ClientSession(_))
             }
+            ManagementCommand::GetUpperBondState => {
+                matches!(payload, ManagementResponsePayload::UpperBondState(_))
+            }
             ManagementCommand::GetBondState => {
                 matches!(payload, ManagementResponsePayload::BondState(_))
             }

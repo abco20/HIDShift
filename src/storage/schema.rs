@@ -7,8 +7,9 @@ use crate::settings::GlobalSettings;
 pub const MAX_HOST_NAME_LEN: usize = 32;
 pub const STORED_HOSTS_MAX: usize = HOST_SLOT_COUNT;
 pub const STORAGE_MAGIC: [u8; 4] = *b"E32B";
-pub const STORAGE_SCHEMA_VERSION: u16 = 2;
-pub const STORAGE_IMAGE_LEN: usize = 1024;
+pub const STORAGE_SCHEMA_VERSION: u16 = 3;
+pub(super) const LEGACY_IMAGE_LEN: usize = 1024;
+pub const STORAGE_IMAGE_LEN: usize = 2048;
 pub const STORAGE_HEADER_LEN: usize = 16;
 pub const STORAGE_BODY_PREFIX_LEN: usize = 480;
 pub const STORED_INPUT_PROFILE_LEN: usize = 48;
@@ -137,6 +138,17 @@ pub struct StorageState {
 }
 
 impl StorageState {
+    pub fn boot_target(&self) -> crate::OutputTarget {
+        use crate::OutputTarget;
+        if self.global_settings.boot_target != 0 {
+            OutputTarget::Ble(HostId(self.global_settings.boot_target))
+        } else if self.global_settings.restore_last_target {
+            self.presentation.restored_target(self.last_active_host)
+        } else {
+            OutputTarget::Wired
+        }
+    }
+
     pub const fn new(generation: u32) -> Self {
         Self {
             generation,

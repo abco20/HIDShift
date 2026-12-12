@@ -27,7 +27,7 @@ pub struct NativeCompanionSnapshot {
     pub status: Option<ManagementStatus>,
     pub bond_state: Option<ManagementBondState>,
     pub output_status: Option<ManagementOutputTargetStatus>,
-    pub host_names: [Option<String>; 4],
+    pub host_names: [Option<String>; hidshift::HOST_SLOT_COUNT],
     pub connected: bool,
     pub connection_label: String,
     pub computer: LocalComputer,
@@ -291,7 +291,14 @@ fn parse_native_snapshot(value: &JsValue) -> Result<NativeCompanionSnapshot, Str
             _ => None,
         },
         bond_state: match payload("bond_state")? {
-            Some(ManagementResponsePayload::BondState(state)) => Some(state),
+            Some(ManagementResponsePayload::BondState(mut state)) => {
+                if let Some(ManagementResponsePayload::UpperBondState(page)) =
+                    payload("upper_bonds")?
+                {
+                    state.set_upper_page(page);
+                }
+                Some(state)
+            }
             _ => None,
         },
         output_status: match payload("output_status")? {

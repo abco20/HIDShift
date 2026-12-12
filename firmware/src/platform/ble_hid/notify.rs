@@ -1,13 +1,13 @@
-use super::connection::{BleConnectionTaskSlot, disconnect_connection_slot};
-use super::gatt::{GattPublications, Server};
+use super::connection::BleConnectionTaskSlot;
+use super::gatt::Server;
 use super::{BLE_CONNECTIONS_MAX, MANAGEMENT_NOTIFY_TIMEOUT_MS};
 use crate::{notification_queue, telemetry};
 use embassy_futures::select::select;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Receiver;
 use embassy_time::{Duration, with_timeout};
+use hidshift::ble::connection::BleDisconnectSource;
 use hidshift::ble::notify::hid_notify_timeout_ms;
-use hidshift::ble::runtime::BleManagementRequests;
 use hidshift::ids::HostId;
 use hidshift::reports::{BleHidReport, CONSUMER_REPORT_LEN, KEYBOARD_REPORT_LEN, MOUSE_REPORT_LEN};
 use hidshift::runtime::message::ControlMessage;
@@ -48,12 +48,10 @@ pub(super) async fn receive_ble_command(control: BleControlReceiver) -> BleTaskC
 pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
     stack: &Stack<'_, C, DefaultPacketPool>,
     server: &Server<'_>,
-    slots: &mut BleConnectionSlots<BLE_CONNECTIONS_MAX>,
+    slots: &BleConnectionSlots<BLE_CONNECTIONS_MAX>,
     connection_slots: &mut [BleConnectionTaskSlot<'_, '_>; BLE_CONNECTIONS_MAX],
     command: BleTaskCommand,
     sender: crate::runtime_task::ControlSender,
-    management_requests: &mut BleManagementRequests,
-    publications: &mut GattPublications,
 ) where
     C: Controller,
 {
@@ -93,14 +91,7 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
             if connection_slots[slot_index].pairing_candidate
                 || matches!(command, BleTaskCommand::ClearBond { .. })
             {
-                disconnect_connection_slot(
-                    slots,
-                    connection_slots,
-                    slot_index,
-                    host_id,
-                    management_requests,
-                    publications,
-                );
+                connection_slots[slot_index].request_disconnect(BleDisconnectSource::LocalRequest);
             }
         }
         BleTaskCommand::AllowPairing { .. } => {
@@ -125,14 +116,7 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
                     host_id.0
                 );
             }
-            disconnect_connection_slot(
-                slots,
-                connection_slots,
-                slot_index,
-                host_id,
-                management_requests,
-                publications,
-            );
+            connection_slots[slot_index].request_disconnect(BleDisconnectSource::LocalRequest);
         }
         BleTaskCommand::Notify { report, reason, .. } => {
             let critical_release = reason != hidshift::NotifyReason::Input;
@@ -141,7 +125,7 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
             } else {
                 1
             };
-            let mut failed = true;
+            let mut failure = None;
             for attempt in 0..max_attempts {
                 let notify_result = with_timeout(
                     ble_notify_timeout(conn),
@@ -151,12 +135,22 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
                 // The direct-send API also writes the shared GATT attribute.
                 // Clear it before processing another ATT request, even on timeout.
                 clear_shared_hid_value(server, report);
+                if !matches!(notify_result, Ok(Ok(()))) && !conn.raw().is_connected() {
+                    connection_slots[slot_index].notify_interrupted();
+                    return;
+                }
                 match notify_result {
                     Ok(Ok(())) => {
-                        failed = false;
+                        failure = None;
                         break;
                     }
                     Ok(Err(error)) => {
+                        failure = Some(match error {
+                            BleHostError::BleHost(Error::OutOfMemory) => {
+                                BleDisconnectSource::NotifyOutOfMemory
+                            }
+                            _ => BleDisconnectSource::NotifyError,
+                        });
                         log::warn!(
                             "firmware: ble notify failed host={} reason={:?} attempt={}/{} err={:?}",
                             host_id.0,
@@ -172,6 +166,7 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
                         }
                     }
                     Err(_) => {
+                        failure = Some(BleDisconnectSource::NotifyTimeout);
                         log::warn!(
                             "firmware: ble notify timeout host={} attempt={}/{}",
                             host_id.0,
@@ -187,11 +182,11 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
                 }
             }
             let connection_slot = &mut connection_slots[slot_index];
-            if !failed {
+            let Some(source) = failure else {
                 connection_slot.hid_readback.store(report);
                 connection_slot.notify_health.record_success();
                 return;
-            }
+            };
             let action = connection_slot.notify_health.record_report_failure(reason);
             let consecutive_failures = connection_slot.notify_health.consecutive_failures();
             if action == BleNotifyFailureAction::Disconnect {
@@ -200,14 +195,7 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
                     host_id.0,
                     consecutive_failures
                 );
-                disconnect_connection_slot(
-                    slots,
-                    connection_slots,
-                    slot_index,
-                    host_id,
-                    management_requests,
-                    publications,
-                );
+                connection_slot.request_disconnect(source);
             }
         }
         BleTaskCommand::ManagementResponse { response, .. } => {

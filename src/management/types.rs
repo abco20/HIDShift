@@ -1,4 +1,5 @@
 use super::{MANAGEMENT_HOST_NAME_LEN, ManagementClientSession, ManagementSettingsBatch};
+use crate::ble::connection::{BleDisconnectSource, BleDisconnectTx};
 use crate::ids::{BondGeneration, HostId};
 use crate::input_profile::InputProfileId;
 use crate::output_target::{OutputTarget, OutputTargetAvailability, UsbPresentation};
@@ -35,6 +36,7 @@ pub enum ManagementCommand {
     GetHostTiming(HostId),
     GetClientSession,
     GetBondState,
+    GetUpperBondState,
     GetHistory {
         index: u8,
     },
@@ -110,6 +112,7 @@ pub enum ManagementResponsePayload {
     HostTiming(ManagementHostTiming),
     ClientSession(ManagementClientSession),
     BondState(super::ManagementBondState),
+    UpperBondState([Option<BondGeneration>; 4]),
     OutputTargetStatus(ManagementOutputTargetStatus),
     MirrorCandidate(ManagementMirrorCandidate),
 }
@@ -135,7 +138,7 @@ pub struct ManagementStatus {
     pub pairing_host: Option<HostId>,
     pub host_count: u8,
     pub usb: ManagementUsbStatus,
-    pub hosts: [ManagementHostStatus; 4],
+    pub hosts: [ManagementHostStatus; crate::ids::HOST_SLOT_COUNT],
     pub storage_health: StorageHealth,
 }
 
@@ -146,7 +149,7 @@ impl ManagementStatus {
             pairing_host: None,
             host_count,
             usb: ManagementUsbStatus::empty(),
-            hosts: [ManagementHostStatus::empty(); 4],
+            hosts: [ManagementHostStatus::empty(); crate::ids::HOST_SLOT_COUNT],
             storage_health: StorageHealth::Persistent,
         }
     }
@@ -259,6 +262,46 @@ pub struct ManagementHistoryEvent {
     pub product_id: u16,
 }
 
+impl ManagementHistoryEvent {
+    // Disconnects use the four bytes occupied by VID/PID on USB events.
+    // Source zero is reserved for older firmware without a TX snapshot.
+    pub(crate) fn set_ble_disconnect_tx(&mut self, tx: BleDisconnectTx) {
+        let source = match tx.source {
+            BleDisconnectSource::Controller => 1,
+            BleDisconnectSource::DuringNotify => 2,
+            BleDisconnectSource::LocalRequest => 3,
+            BleDisconnectSource::NotifyTimeout => 4,
+            BleDisconnectSource::NotifyOutOfMemory => 5,
+            BleDisconnectSource::NotifyError => 6,
+        };
+        self.vendor_id = u16::from_le_bytes([source, tx.free]);
+        self.product_id = u16::from_le_bytes([tx.pending, tx.other_pending]);
+    }
+
+    pub fn ble_disconnect_tx(&self) -> Option<BleDisconnectTx> {
+        if self.kind != 2 {
+            return None;
+        }
+        let [source, free] = self.vendor_id.to_le_bytes();
+        let [pending, other_pending] = self.product_id.to_le_bytes();
+        let source = match source {
+            1 => BleDisconnectSource::Controller,
+            2 => BleDisconnectSource::DuringNotify,
+            3 => BleDisconnectSource::LocalRequest,
+            4 => BleDisconnectSource::NotifyTimeout,
+            5 => BleDisconnectSource::NotifyOutOfMemory,
+            6 => BleDisconnectSource::NotifyError,
+            _ => return None,
+        };
+        Some(BleDisconnectTx {
+            source,
+            free,
+            pending,
+            other_pending,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ManagementSchema {
     pub version: u16,
@@ -273,6 +316,10 @@ pub struct ManagementSchema {
 }
 
 impl ManagementSchema {
+    pub const fn has_upper_bond_page(self) -> bool {
+        self.capabilities & super::MANAGEMENT_CAPABILITY_EIGHT_HOSTS != 0
+    }
+
     pub const fn matches_settings_schema(self) -> bool {
         self.version == SETTINGS_SCHEMA_VERSION
             && self.setting_count as usize == SETTING_COUNT

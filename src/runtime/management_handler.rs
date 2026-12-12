@@ -96,7 +96,8 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
                 | ManagementCommand::GetHistory { .. }
                 | ManagementCommand::GetSchema
                 | ManagementCommand::GetClientSession
-                | ManagementCommand::GetBondState => ManagementResult::Ok,
+                | ManagementCommand::GetBondState
+                | ManagementCommand::GetUpperBondState => ManagementResult::Ok,
                 ManagementCommand::GetHostTiming(host_id) => {
                     if valid_management_host::<HOSTS>(host_id) {
                         ManagementResult::Ok
@@ -364,7 +365,7 @@ pub(super) fn self_disconnect_host(
 }
 
 pub(super) const fn valid_management_host<const HOSTS: usize>(host_id: HostId) -> bool {
-    host_id.0 != 0 && (host_id.0 as usize) <= HOSTS && (host_id.0 as usize) <= 4
+    host_id.0 != 0 && (host_id.0 as usize) <= HOSTS && host_id.0 <= crate::ids::HOST_SLOT_MAX
 }
 
 pub(super) const fn management_command_requires_storage(command: &ManagementCommand) -> bool {

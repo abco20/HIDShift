@@ -66,9 +66,9 @@ pub(crate) struct AppState {
     pub status: RwSignal<Option<ManagementStatus>>,
     pub summary_failed: RwSignal<bool>,
     schema_failed: RwSignal<bool>,
-    pub names: RwSignal<[String; 4]>,
-    hosts_loaded: RwSignal<[bool; 4]>,
-    pub timings: RwSignal<[Option<ManagementHostTiming>; 4]>,
+    pub names: RwSignal<[String; hidshift::HOST_SLOT_COUNT]>,
+    hosts_loaded: RwSignal<[bool; hidshift::HOST_SLOT_COUNT]>,
+    pub timings: RwSignal<[Option<ManagementHostTiming>; hidshift::HOST_SLOT_COUNT]>,
     pub usb_devices: RwSignal<Vec<UsbDeviceView>>,
     pub diagnostics: RwSignal<Option<ManagementDiagnostics>>,
     pub history: RwSignal<Vec<ManagementHistoryEvent>>,
@@ -112,8 +112,8 @@ impl AppState {
             summary_failed: RwSignal::new(false),
             schema_failed: RwSignal::new(false),
             names: RwSignal::new(core::array::from_fn(|_| String::new())),
-            hosts_loaded: RwSignal::new([false; 4]),
-            timings: RwSignal::new([None; 4]),
+            hosts_loaded: RwSignal::new([false; hidshift::HOST_SLOT_COUNT]),
+            timings: RwSignal::new([None; hidshift::HOST_SLOT_COUNT]),
             usb_devices: RwSignal::new(Vec::new()),
             diagnostics: RwSignal::new(None),
             history: RwSignal::new(Vec::new()),
@@ -167,6 +167,11 @@ impl AppState {
         spawn_local(async move {
             let result = async {
                 let response = state.client.request(connection, command, false).await?;
+                if response.result == ManagementResult::HostAlreadyBonded
+                    && let ManagementResponsePayload::Status(status) = response.payload
+                {
+                    state.update_status(status);
+                }
                 ensure_ok(response)?;
                 match response.payload {
                     ManagementResponsePayload::Status(status) => state.update_status(status),
@@ -219,8 +224,8 @@ impl AppState {
         self.output_status.set(None);
         self.cache.set(ManagementCache::default());
         self.names.set(Default::default());
-        self.hosts_loaded.set([false; 4]);
-        self.timings.set([None; 4]);
+        self.hosts_loaded.set([false; hidshift::HOST_SLOT_COUNT]);
+        self.timings.set([None; hidshift::HOST_SLOT_COUNT]);
         self.usb_devices.set(Vec::new());
         self.mirror_candidates.set(Vec::new());
         self.diagnostics.set(None);
@@ -472,7 +477,8 @@ impl AppState {
             }
             Err(error) => {
                 self.is_error.set(true);
-                self.message.set(client_error_message(error));
+                self.message
+                    .set(client_error_message(error, self.locale.get_untracked()));
             }
         }
     }
@@ -482,10 +488,7 @@ pub(crate) fn ensure_ok(response: ManagementResponse) -> Result<(), BrowserClien
     if response.result == ManagementResult::Ok {
         Ok(())
     } else {
-        Err(BrowserClientError::Protocol(format!(
-            "{:?}",
-            response.result
-        )))
+        Err(BrowserClientError::Rejected(response.result))
     }
 }
 
@@ -524,12 +527,19 @@ fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
-fn client_error_message(error: BrowserClientError) -> String {
+fn client_error_message(error: BrowserClientError, locale: Locale) -> String {
     match error {
         BrowserClientError::Busy => "Another request is still running".into(),
         BrowserClientError::Disconnected => "HIDShift disconnected".into(),
         BrowserClientError::Transport(error) => error,
         BrowserClientError::Protocol(error) => format!("Invalid device response: {error}"),
+        BrowserClientError::Rejected(ManagementResult::HostAlreadyBonded) => match locale {
+            Locale::Ja => {
+                "この接続先はすでに登録されています。接続先一覧を確認してください。".into()
+            }
+            Locale::En => "This destination is already paired. Check the destination list.".into(),
+        },
+        BrowserClientError::Rejected(result) => format!("Command rejected: {result:?}"),
         BrowserClientError::Timeout => "HIDShift did not respond in time".into(),
     }
 }

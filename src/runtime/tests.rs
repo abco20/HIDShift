@@ -5183,6 +5183,57 @@ fn wired_management_reply(
 }
 
 #[test]
+fn eighth_host_round_trips_through_management_and_storage() {
+    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let host_id = HostId(8);
+    owner
+        .process_input(RuntimeInput::BridgeEvent(
+            BridgeEvent::HostSecurityChanged {
+                host_id,
+                encrypted: true,
+                bonded: true,
+                bond: None,
+            },
+        ))
+        .unwrap();
+    let mut saved = owner.runtime().storage_state().unwrap();
+    saved.global_settings.boot_target = 8;
+    let saved = decode_storage_image(&encode_storage_image(&saved).unwrap()).unwrap();
+    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    owner
+        .process_input(RuntimeInput::RestoreStorage(&saved))
+        .unwrap();
+    let status = owner.runtime().management_status();
+    assert!(status.hosts[7].bonded);
+    assert_eq!(status.host_count, 8);
+    assert_eq!(status.active_host, Some(host_id));
+    let upper = wired_management_reply(&mut owner, ManagementCommand::GetUpperBondState);
+    let ManagementResponsePayload::UpperBondState(page) =
+        crate::ManagementResponse::decode(&upper.encode())
+            .unwrap()
+            .payload
+    else {
+        panic!("missing slot 8");
+    };
+    assert!(page[3].is_some());
+    assert_eq!(
+        wired_management_reply(
+            &mut owner,
+            ManagementCommand::SetWiredHostLink {
+                ble_host: Some(host_id),
+                expected_generation: page[3]
+            }
+        )
+        .result,
+        ManagementResult::Ok
+    );
+    assert_eq!(
+        wired_management_reply(&mut owner, ManagementCommand::StartPairing(host_id)).result,
+        ManagementResult::HostAlreadyBonded
+    );
+}
+
+#[test]
 fn automatic_slot_writes_reject_a_replaced_bond_even_after_storage_restore() {
     let host_id = HostId(2);
     let mut owner = crate::DefaultRuntimeOwner::new(0);
@@ -5376,4 +5427,56 @@ fn automatic_host_names_are_refreshable_and_preserve_a_manual_rename() {
     let manual = read_name(&mut owner);
     assert_eq!(manual.name.as_bytes(), b"Work PC");
     assert_eq!(manual.name_source, 2);
+}
+
+#[test]
+fn disconnect_history_retains_controller_reason_and_tx_after_reconnect() {
+    use crate::ble::connection::{BleDisconnectSource, BleDisconnectTx};
+    let mut runtime = BridgeRuntime::<4, 0>::new(0);
+    let mut commands = heapless::Vec::<RuntimeCommand, 16>::new();
+    let host_id = HostId(3);
+    let tx = BleDisconnectTx {
+        source: BleDisconnectSource::DuringNotify,
+        free: 0,
+        pending: 10,
+        other_pending: 2,
+    };
+    runtime
+        .handle_event::<16, 16>(BridgeEvent::HostConnected { host_id }, &mut commands)
+        .unwrap();
+    let message = crate::ble::runtime::disconnected_message(host_id, 0x08, tx);
+    runtime
+        .handle_input::<16, 16, 2>(message.as_runtime_input(), &mut commands)
+        .unwrap();
+    runtime
+        .handle_event::<16, 16>(BridgeEvent::HostConnected { host_id }, &mut commands)
+        .unwrap();
+    assert_eq!(runtime.diagnostics_state.history.len(), 3);
+    assert_eq!(
+        runtime.diagnostics_state.host_last_disconnect_reason[2],
+        0x08
+    );
+    assert_eq!(
+        runtime.diagnostics_state.diagnostics.ble_disconnect_count,
+        1
+    );
+    commands.clear();
+    runtime
+        .handle_input::<16, 16, 2>(
+            management_request(ManagementCommand::GetHistory { index: 1 }, 42),
+            &mut commands,
+        )
+        .unwrap();
+    let response = ManagementResponse::decode(&management_response(&commands).encode()).unwrap();
+    let ManagementResponsePayload::History(mut event) = response.payload else {
+        panic!()
+    };
+    assert_eq!((event.kind, event.subject, event.detail), (2, 3, 0x08));
+    assert_eq!(event.ble_disconnect_tx(), Some(tx));
+    event.kind = 3;
+    assert_eq!(event.ble_disconnect_tx(), None);
+    event.kind = 2;
+    event.vendor_id = 0;
+    event.product_id = 0;
+    assert_eq!(event.ble_disconnect_tx(), None);
 }

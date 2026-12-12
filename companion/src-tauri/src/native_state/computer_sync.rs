@@ -43,6 +43,8 @@ pub struct ComputerSync {
     device: Option<[u8; 6]>,
     candidate: Option<ComputerBond>,
     bonds: Option<ManagementBondState>,
+    extended: bool,
+    lower_page: Option<ManagementBondState>,
     supported: bool,
     settings_schema_matches: bool,
     pending: VecDeque<ManagementCommand>,
@@ -58,6 +60,8 @@ impl Default for ComputerSync {
             device: None,
             candidate: None,
             bonds: None,
+            extended: false,
+            lower_page: None,
             supported: false,
             settings_schema_matches: false,
             pending: VecDeque::new(),
@@ -218,6 +222,24 @@ impl ComputerSync {
         self.refresh_requested = false;
     }
 
+    fn sync_destinations(&mut self, bonds: ManagementBondState, context: ComputerSyncContext) {
+        use ManagementCommand::*;
+        self.observe_bonds(bonds);
+        self.pending.extend(self.link_command(context.wired));
+        if let Some(bond) = self.identity() {
+            if context.name.is_some() {
+                self.pending.push_back(GetHostInfo(bond.host));
+            }
+            if self.settings_schema_matches {
+                self.pending
+                    .push_back(platform_read(OutputTarget::Ble(bond.host)));
+            }
+        }
+        if self.settings_schema_matches && context.wired {
+            self.pending.push_back(platform_read(OutputTarget::Wired));
+        }
+    }
+
     fn observe_success(
         &mut self,
         command: ManagementCommand,
@@ -227,6 +249,7 @@ impl ComputerSync {
         use ManagementCommand::*;
         match (command, payload) {
             (GetSchema, Payload::Schema(schema)) => {
+                self.extended = schema.has_upper_bond_page();
                 self.supported = schema.capabilities
                     & hidshift::MANAGEMENT_CAPABILITY_GUARDED_COMPUTER_SYNC
                     != 0;
@@ -247,21 +270,18 @@ impl ComputerSync {
                     self.cycle_failed = true;
                 }
             }
-            (GetBondState, Payload::BondState(bonds)) => {
-                self.observe_bonds(bonds);
-                self.pending.extend(self.link_command(context.wired));
-                if let Some(bond) = self.identity() {
-                    if context.name.is_some() {
-                        self.pending.push_back(GetHostInfo(bond.host));
-                    }
-                    if self.settings_schema_matches {
-                        self.pending
-                            .push_back(platform_read(OutputTarget::Ble(bond.host)));
-                    }
-                }
-                if self.settings_schema_matches && context.wired {
-                    self.pending.push_back(platform_read(OutputTarget::Wired));
-                }
+            (GetBondState, Payload::BondState(bonds)) if self.extended => {
+                self.lower_page = Some(bonds);
+                self.pending.push_back(GetUpperBondState);
+            }
+            (GetBondState, Payload::BondState(bonds)) => self.sync_destinations(bonds, context),
+            (GetUpperBondState, Payload::UpperBondState(page)) => {
+                let Some(mut bonds) = self.lower_page.take() else {
+                    self.cycle_failed = true;
+                    return;
+                };
+                bonds.set_upper_page(page);
+                self.sync_destinations(bonds, context);
             }
             (GetHostInfo(host), Payload::HostInfo(info)) if host == info.host_id => {
                 if let Some(bond) = self.identity().filter(|bond| bond.host == host)
@@ -371,9 +391,48 @@ mod tests {
 
     fn bonds(generation: u32, linked: bool) -> ManagementBondState {
         ManagementBondState {
-            generations: [None, BondGeneration::new(generation), None, None],
+            generations: [
+                None,
+                BondGeneration::new(generation),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
             wired_host: linked.then_some(SLOT),
         }
+    }
+
+    #[test]
+    fn slot_eight_is_validated_only_after_receiving_the_second_page() {
+        let mut sync = ComputerSync {
+            extended: true,
+            next_cycle: None,
+            ..Default::default()
+        };
+        sync.observe_session(
+            ManagementClientSession {
+                host_id: Some(HostId(8)),
+                ..session(DEVICE, 7)
+            },
+            false,
+        );
+        sync.observe_success(
+            ManagementCommand::GetBondState,
+            Payload::BondState(bonds(1, false)),
+            WIRED,
+        );
+        assert_eq!(sync.identity(), None);
+        complete_ok(
+            &mut sync,
+            ManagementCommand::GetUpperBondState,
+            Payload::UpperBondState([None, None, None, BondGeneration::new(7)]),
+            WIRED,
+            Instant::now(),
+        );
+        assert_eq!(sync.identity().map(|b| b.host), Some(HostId(8)));
     }
 
     #[test]

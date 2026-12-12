@@ -1,6 +1,4 @@
 use super::{BridgeRuntime, RuntimeCommand, RuntimeEffect, RuntimeError, push_command};
-use crate::ids::HostId;
-use crate::output_target::OutputTarget;
 use crate::storage::{STORED_HOSTS_MAX, StorageError, StoragePersistPriority, StorageState};
 
 impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_INTERFACES> {
@@ -33,15 +31,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
         if COMMANDS == 0 {
             return Err(RuntimeError::CommandCapacity);
         }
-        let selected = if storage.global_settings.boot_target != 0 {
-            OutputTarget::Ble(HostId(storage.global_settings.boot_target))
-        } else if storage.global_settings.restore_last_target {
-            storage
-                .presentation
-                .restored_target(storage.last_active_host)
-        } else {
-            OutputTarget::Wired
-        };
+        let selected = storage.boot_target();
         self.bridge.restore_storage_with_target(storage, selected)?;
         self.storage_generation = storage.generation;
         self.global_settings = storage.global_settings;

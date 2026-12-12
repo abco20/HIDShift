@@ -102,6 +102,22 @@ const TARGET_CHOICES: &[SettingChoice] = &[
         value: 4,
         label: "スロット 4",
     },
+    SettingChoice {
+        value: 5,
+        label: "スロット 5",
+    },
+    SettingChoice {
+        value: 6,
+        label: "スロット 6",
+    },
+    SettingChoice {
+        value: 7,
+        label: "スロット 7",
+    },
+    SettingChoice {
+        value: 8,
+        label: "スロット 8",
+    },
 ];
 const BUTTON_ACTION_CHOICES: &[SettingChoice] = &[
     SettingChoice {
@@ -267,8 +283,8 @@ macro_rules! settings_schema {
 
 settings_schema! {
     BootTarget = 1 => {
-        key: "boot_target", label: "起動時の接続先", description: "0は最後の接続先、1〜4は固定スロットです",
-        kind: Choice, scope: Global, default: 0, min: 0, max: 4, step: 1, unit: "", choices: TARGET_CHOICES, restart: false, batch_bits: 8
+        key: "boot_target", label: "起動時の接続先", description: "0は最後の接続先、1〜8は固定スロットです",
+        kind: Choice, scope: Global, default: 0, min: 0, max: 8, step: 1, unit: "", choices: TARGET_CHOICES, restart: false, batch_bits: 8
     },
     RestoreLastTarget = 2 => {
         key: "restore_last_target", label: "最後の接続先を復元", description: "再起動時に最後に選択した接続先を復元します",

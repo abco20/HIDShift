@@ -16,16 +16,14 @@ use embassy_time::Timer;
 use esp_hal::rng::{Trng, TrngSource};
 use esp_radio::ble::Config as BleControllerConfig;
 use esp_radio::ble::controller::BleConnector;
-use hidshift::runtime::{
-    BleTaskCommand, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY, RUNTIME_HOSTS_MAX,
-};
+use hidshift::runtime::{BleTaskCommand, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY};
 use hidshift::storage::StorageState;
 use trouble_host::prelude::*;
 
 pub(crate) use gatt::{Server, init_gatt_server};
 
 const BLE_DEVICE_NAME: &str = "HIDShift";
-const BLE_CONNECTIONS_MAX: usize = RUNTIME_HOSTS_MAX;
+const BLE_CONNECTIONS_MAX: usize = 4;
 // ESP32-S3 counts advertising in the controller activity limit. Four
 // simultaneous peripheral links therefore require one additional activity.
 const BLE_CONTROLLER_ACTIVITIES_MAX: u8 = BLE_CONNECTIONS_MAX as u8 + 1;
@@ -33,7 +31,6 @@ const BLE_CONTROLLER_ACTIVITIES_MAX: u8 = BLE_CONNECTIONS_MAX as u8 + 1;
 const BLE_L2CAP_CHANNELS_MAX: usize = BLE_CONNECTIONS_MAX * 2;
 const BLE_ATTRIBUTE_TABLE_SIZE: usize = 76;
 const BLE_CONNECTION_PARAMETER_REQUEST_TIMEOUT_MS: u64 = 100;
-const HCI_CONNECTION_TERMINATED_BY_LOCAL_HOST: u8 = 0x16;
 const MANAGEMENT_NOTIFY_TIMEOUT_MS: u64 = 1_000;
 const MANAGEMENT_SERVICE_UUID_LE: [u8; 16] = [
     0x01, 0x00, 0x3a, 0x4f, 0x6d, 0x5b, 0x4b, 0x9f, 0x0d, 0x4f, 0x15, 0x1b, 0x00, 0x00, 0x51, 0x7f,
