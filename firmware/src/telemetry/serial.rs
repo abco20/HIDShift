@@ -24,10 +24,14 @@ use hidshift::output_target::MirrorCandidateId;
 use hidshift::runtime::DeviceTaskCommand;
 use static_cell::ConstStaticCell;
 
-// Taking the preinitialized storage avoids a 16 KiB temporary in the poll
-// frame of the ProCpu executor task.
-static MIRROR_E2E_STAGING: ConstStaticCell<[u8; HSMI_MAX_SIZE]> =
-    ConstStaticCell::new([0; HSMI_MAX_SIZE]);
+// A zero-length staging slice rejects profile uploads in the latency image.
+const STAGING_LEN: usize = if cfg!(feature = "wired-performance") {
+    0
+} else {
+    HSMI_MAX_SIZE
+};
+static MIRROR_E2E_STAGING: ConstStaticCell<[u8; STAGING_LEN]> =
+    ConstStaticCell::new([0; STAGING_LEN]);
 
 #[inline(never)]
 fn start_wired_packet(packet: E2ePacket, ingress_us: u64) -> Option<(u16, u16)> {

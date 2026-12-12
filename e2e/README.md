@@ -137,8 +137,10 @@ prompt.
 HIDSHIFT_HOST_PORT=/dev/serial/by-id/<host-s3> mise run e2e:dual-wired
 ```
 
-The task flashes Device first and then Host, both with `hardware-e2e`, and
-checks that the Device re-enumerates as Wired HID. Set
+The task flashes Device with `hardware-e2e` and Host with `wired-performance`,
+then checks that the Device re-enumerates as Wired HID. Use this Host image
+only for latency measurements. Reflash with the Mirror runner before uploading
+synthetic profiles. Set
 `HIDSHIFT_DEVICE_UPDATE_MODE=force-download` to use the ROM handoff path
 (`--device-update-mode force-download` in the runner).
 Update both images together for the USB completion
