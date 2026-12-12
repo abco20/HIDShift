@@ -19,9 +19,9 @@ use embassy_usb_driver::Speed;
 use embassy_usb_driver::host::{DeviceEvent, PipeError};
 use embassy_usb_host::class::hid::{HidError, PROTOCOL_REPORT};
 use embassy_usb_synopsys_otg::host::OtgHost;
-use hidshift::MirrorCandidateId;
 use hidshift::ids::{DeviceId, InterfaceId};
 use hidshift::input::KeyboardLedState;
+use hidshift::output_target::MirrorCandidateId;
 use hidshift::runtime::RuntimeDiagnosticsEvent;
 use hidshift::runtime::message::ControlMessage;
 use hidshift::storage::FixedName;
@@ -216,19 +216,21 @@ where
         match read_usb_string_units(bus_handle, enum_info, enum_info.device_desc.serial_number)
             .await
         {
-            Some(serial) if !serial.is_empty() => hidshift::InputIdentity::from_serial_utf16(
-                enum_info.device_desc.vendor_id,
-                enum_info.device_desc.product_id,
-                &serial,
-            )
-            .unwrap_or_else(|| {
-                hidshift::InputIdentity::from_port_path(
+            Some(serial) if !serial.is_empty() => {
+                hidshift::input_profile::InputIdentity::from_serial_utf16(
                     enum_info.device_desc.vendor_id,
                     enum_info.device_desc.product_id,
-                    physical_port_path,
+                    &serial,
                 )
-            }),
-            _ => hidshift::InputIdentity::from_port_path(
+                .unwrap_or_else(|| {
+                    hidshift::input_profile::InputIdentity::from_port_path(
+                        enum_info.device_desc.vendor_id,
+                        enum_info.device_desc.product_id,
+                        physical_port_path,
+                    )
+                })
+            }
+            _ => hidshift::input_profile::InputIdentity::from_port_path(
                 enum_info.device_desc.vendor_id,
                 enum_info.device_desc.product_id,
                 physical_port_path,
@@ -539,7 +541,7 @@ async fn read_hid_session<'d>(
                 error
             );
         })?;
-    let source = hidshift::UsbHidInterfaceSnapshot::new(
+    let source = hidshift::usb_hid::source::UsbHidInterfaceSnapshot::new(
         device_id,
         interface_id,
         hid_info.interface_number,

@@ -5,7 +5,7 @@ use btleplug::api::{Central, CharPropFlags, Manager as _, Peripheral as _, ScanF
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use futures_util::StreamExt;
 use hidapi::{BusType, HidApi, HidDevice};
-use hidshift::{
+use hidshift::management::{
     MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_LEN, MANAGEMENT_RESPONSE_UUID,
     MANAGEMENT_SERVICE_UUID, ManagementCommand, ManagementResponse, ManagementResult,
 };
@@ -57,7 +57,7 @@ pub(super) async fn request(
     transport: &mut ManagementTransport,
     command: ManagementCommand,
 ) -> Result<ManagementResponse, Box<dyn Error>> {
-    use hidshift::ManagementResponsePayload as Payload;
+    use hidshift::management::ManagementResponsePayload as Payload;
     let mut response = exchange(transport, command).await?;
     if let Payload::BondState(ref mut state) = response.payload
         && let Payload::Schema(schema) = exchange(transport, ManagementCommand::GetSchema)

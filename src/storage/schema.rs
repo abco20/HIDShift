@@ -138,8 +138,8 @@ pub struct StorageState {
 }
 
 impl StorageState {
-    pub fn boot_target(&self) -> crate::OutputTarget {
-        use crate::OutputTarget;
+    pub fn boot_target(&self) -> crate::output_target::OutputTarget {
+        use crate::output_target::OutputTarget;
         if self.global_settings.boot_target != 0 {
             OutputTarget::Ble(HostId(self.global_settings.boot_target))
         } else if self.global_settings.restore_last_target {

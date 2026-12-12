@@ -1,5 +1,5 @@
 use super::*;
-use crate::StoredOutputTarget;
+use crate::output_target::StoredOutputTarget;
 
 const LINKED_PC: HostId = HostId(1);
 const OTHER_PC: HostId = HostId(2);

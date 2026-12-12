@@ -9,7 +9,7 @@ use btleplug::api::{
 };
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use futures_util::Stream;
-use hidshift::{
+use hidshift::management::{
     MANAGEMENT_EVENT_UUID, MANAGEMENT_REQUEST_UUID, MANAGEMENT_RESPONSE_UUID,
     MANAGEMENT_SERVICE_UUID, ManagementClientSession, ManagementCommand, ManagementResponsePayload,
     ManagementResult,

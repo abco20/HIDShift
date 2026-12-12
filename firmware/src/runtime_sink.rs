@@ -2,9 +2,9 @@ use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::{Channel, Sender, TrySendError};
 use embassy_sync::signal::Signal;
-use hidshift::DefaultRuntimeOwner;
 use hidshift::ble::notify_queue::BleInputNotification;
 use hidshift::reports::BleHidReport;
+use hidshift::runtime::owner::DefaultRuntimeOwner;
 use hidshift::runtime::{
     BleCommandLane, BleTaskCommand, DefaultRuntimeCommandQueues, DeviceTaskCommand,
     ManagementTaskResponse, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY,
@@ -74,14 +74,14 @@ pub(crate) async fn status_command_task(
     loop {
         match select(REPLIES.receive(), STATUS.wait()).await {
             Either::First(management) => match management.destination {
-                hidshift::ManagementDestination::DebugSerial => {
+                hidshift::management::ManagementDestination::DebugSerial => {
                     wired_management::print_response(management.response);
                 }
-                hidshift::ManagementDestination::WiredHid => {
+                hidshift::management::ManagementDestination::WiredHid => {
                     // Device commands carry the reply in presentation order.
                     log::warn!("firmware: wired HID response reached status lane");
                 }
-                hidshift::ManagementDestination::Ble(host_id) => {
+                hidshift::management::ManagementDestination::Ble(host_id) => {
                     ble_sender
                         .send(BleTaskCommand::ManagementResponse {
                             host_id,
@@ -91,7 +91,7 @@ pub(crate) async fn status_command_task(
                 }
             },
             Either::Second(snapshot) => {
-                let event = hidshift::ManagementEvent::StatusChanged {
+                let event = hidshift::management::ManagementEvent::StatusChanged {
                     sequence: snapshot.sequence as u16,
                 };
                 wired_management::print_event(event);
@@ -242,7 +242,7 @@ impl ChannelTaskSink {
                 reason,
             };
             return if matches!(report, BleHidReport::Mouse(_))
-                || command.class() == hidshift::CommandClass::Critical
+                || command.class() == hidshift::runtime::CommandClass::Critical
             {
                 notification_queue::send(notification).await;
                 Ok(())
@@ -252,7 +252,7 @@ impl ChannelTaskSink {
                 Err(ChannelTaskSendError::BleQueueFull)
             };
         }
-        if command.class() == hidshift::CommandClass::Critical {
+        if command.class() == hidshift::runtime::CommandClass::Critical {
             self.ble_control.send(command).await;
         } else {
             let _ = self.ble_control.try_send(command);
@@ -264,7 +264,7 @@ impl ChannelTaskSink {
         &mut self,
         command: UsbHostTaskCommand,
     ) -> Result<(), ChannelTaskSendError> {
-        if command.class() == hidshift::CommandClass::Critical {
+        if command.class() == hidshift::runtime::CommandClass::Critical {
             self.usb.send(command).await;
             return Ok(());
         }

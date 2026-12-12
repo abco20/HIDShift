@@ -15,7 +15,10 @@ use hidshift::mirror::{HSMI_MAX_SIZE, HidReportRecord, MirrorCaptureSource, Stri
 use hidshift::runtime::message::ControlMessage;
 use hidshift::storage::FixedName;
 use hidshift::usb_hid::topology::{DefaultUsbTopologyManager, UsbDeviceRoute};
-use hidshift::{MirrorCandidateId, MirrorCaptureError, capture_mirror_profile};
+use hidshift::{
+    mirror::{MirrorCaptureError, capture_mirror_profile},
+    output_target::MirrorCandidateId,
+};
 use static_cell::ConstStaticCell;
 
 const MIRROR_BOS_MAX_LEN: usize = 256;

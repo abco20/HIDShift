@@ -8,8 +8,10 @@ use hidshift::usb_hid::host_runtime::UsbHidInterfaceRuntimeSession;
 use hidshift::usb_hid::output::{KeyboardLedOutputError, KeyboardLedOutputReport};
 use hidshift::usb_hid::report::{HidReportDescriptor, HidReportError};
 use hidshift::{
-    ConsumerUsage, DestinationMappingSettings, DeviceId, InputSettings, InterfaceId, KeyRemap,
-    KeyUsage, ModifierState, MouseButtons, transform_for_destination,
+    ids::{DeviceId, InterfaceId},
+    input::{ConsumerUsage, KeyUsage, ModifierState, MouseButtons},
+    key_mapping::{DestinationMappingSettings, KeyRemap, transform_for_destination},
+    settings::InputSettings,
 };
 
 #[path = "../firmware/src/platform/usb_host/report_descriptor.rs"]
@@ -138,7 +140,7 @@ fn lightspeed_style_receiver_keeps_standard_input_alongside_realforce_and_hidpp(
         let parsed = EmbassyReportDescriptor::<32>::try_parse(bytes).unwrap();
         let descriptor = to_core_descriptor::<32, CORE_FIELDS_MAX>(&parsed);
         let id = InterfaceId(index as u8);
-        let source = hidshift::UsbHidInterfaceSnapshot::new(
+        let source = hidshift::usb_hid::source::UsbHidInterfaceSnapshot::new(
             DeviceId(2),
             id,
             interface.interface_number,

@@ -271,7 +271,7 @@ impl<const HOSTS: usize, const USB_INTERFACES: usize> BridgeRuntime<HOSTS, USB_I
     fn host_name_event(
         &self,
         host_id: HostId,
-        name: crate::ManagementHostName,
+        name: crate::management::ManagementHostName,
         automatic: bool,
     ) -> Result<BridgeEvent, ManagementResult> {
         let status = self.management_host_result(host_id);

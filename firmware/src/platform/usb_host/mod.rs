@@ -28,8 +28,8 @@ use enumeration::{
 use esp_hal::otg_fs::Usb;
 use esp_hal::peripherals::Interrupt;
 use esp_synopsys_usb_otg::UsbPeripheral;
-use hidshift::MirrorCandidateId;
 use hidshift::ids::InterfaceId;
+use hidshift::output_target::MirrorCandidateId;
 use hidshift::runtime::message::ControlMessage;
 use hidshift::runtime::{
     RUNTIME_USB_COMMAND_QUEUE_CAPACITY, RuntimeDiagnosticsEvent, UsbHostTaskCommand,
@@ -46,8 +46,9 @@ pub(crate) type ReaderGeneration = reader_generation::ReaderGeneration<'static>;
 
 const HOST_CHANNELS: usize = 8;
 const CONFIG_DESCRIPTOR_BUF_LEN: usize = 512;
-const REPORT_DESCRIPTOR_BUF_LEN: usize = hidshift::USB_HID_REPORT_DESCRIPTOR_MAX_LEN;
-const REPORT_BUF_LEN: usize = hidshift::USB_HID_REPORT_MAX_LEN;
+const REPORT_DESCRIPTOR_BUF_LEN: usize =
+    hidshift::usb_hid::source::USB_HID_REPORT_DESCRIPTOR_MAX_LEN;
+const REPORT_BUF_LEN: usize = hidshift::usb_hid::source::USB_HID_REPORT_MAX_LEN;
 const MAX_REPORT_FIELDS: usize = 48;
 const MAX_REPORT_EVENTS: usize = 32;
 // ESP32-S3 exposes eight host channels. The hub permanently owns its

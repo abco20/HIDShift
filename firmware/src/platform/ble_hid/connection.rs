@@ -19,6 +19,10 @@ use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::{Receiver, TrySendError};
 use embassy_time::{Duration, Instant, with_timeout};
+use hidshift::ble::connection::{
+    BleConnectionSlots, BleConnectionTimingGate, BleInputGate, BleNotifyHealth, BlePairingBackoff,
+    BlePeerIdentity,
+};
 use hidshift::ble::connection::{BleDisconnectSource, BleDisconnectTx};
 use hidshift::ble::reconnect::{BleConnectionPolicy, BleReconnectPolicy};
 use hidshift::ble::runtime::{
@@ -31,10 +35,6 @@ use hidshift::runtime::{
     BleTaskCommand, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY, RUNTIME_HOSTS_MAX,
 };
 use hidshift::storage::{FixedName, StorageState, StoredBond, StoredHostProfile};
-use hidshift::{
-    BleConnectionSlots, BleConnectionTimingGate, BleInputGate, BleNotifyHealth, BlePairingBackoff,
-    BlePeerIdentity,
-};
 use trouble_host::prelude::*;
 
 pub(super) struct BleControlState {
@@ -115,7 +115,8 @@ impl BleControlState {
             BleTaskCommand::Notify {
                 host_id,
                 reason:
-                    hidshift::NotifyReason::TargetSwitchRelease | hidshift::NotifyReason::SafetyRelease,
+                    hidshift::bridge::NotifyReason::TargetSwitchRelease
+                    | hidshift::bridge::NotifyReason::SafetyRelease,
                 ..
             } => self.input_gate.block(host_id),
             BleTaskCommand::Notify { .. }
@@ -778,13 +779,13 @@ async fn request_low_latency_ble_connection_parameters<C, P>(
     C: Controller,
 {
     let current_params = conn.raw().params();
-    let timing = hidshift::low_latency_ble_connection_timing();
-    let current = hidshift::BleConnectionParameters {
+    let timing = hidshift::ble::connection::low_latency_ble_connection_timing();
+    let current = hidshift::ble::connection::BleConnectionParameters {
         interval_us: current_params.conn_interval.as_micros() as u32,
         peripheral_latency: current_params.peripheral_latency,
         supervision_timeout_ms: current_params.supervision_timeout.as_millis() as u32,
     };
-    if !hidshift::connection_timing_update_required(current, timing) {
+    if !hidshift::ble::connection::connection_timing_update_required(current, timing) {
         log::info!(
             "firmware: ble slot {} keeping responsive interval={}us latency={} timeout={}ms",
             slot,

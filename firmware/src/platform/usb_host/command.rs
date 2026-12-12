@@ -20,11 +20,11 @@ pub(super) async fn handle_usb_command<'d>(
 ) {
     match command {
         UsbHostTaskCommand::SetBusState(state) => match state {
-            hidshift::UsbHostBusState::Running => {
+            hidshift::usb_hid::power::UsbHostBusState::Running => {
                 log::info!("firmware: resuming USB input bus");
                 port_control.resume().await;
             }
-            hidshift::UsbHostBusState::Suspended => {
+            hidshift::usb_hid::power::UsbHostBusState::Suspended => {
                 log::info!("firmware: suspending USB input bus");
                 port_control.suspend().await;
             }

@@ -1,6 +1,6 @@
 use crate::input::MouseMovement;
 use crate::reports::{BleHidReport, BleMouseReport};
-use crate::{HostId, NotifyReason};
+use crate::{bridge::NotifyReason, ids::HostId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BleInputNotification {

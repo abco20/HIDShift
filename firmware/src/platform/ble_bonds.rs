@@ -1,5 +1,5 @@
 use bt_hci::param::{AddrKind, BdAddr};
-use hidshift::BlePeerIdentity;
+use hidshift::ble::connection::BlePeerIdentity;
 use hidshift::storage::{StorageState, StoredAddressKind, StoredBond, StoredSecurityLevel};
 use trouble_host::prelude::{
     BondInformation, Controller, Identity, IdentityResolvingKey, LongTermKey, PacketPool,

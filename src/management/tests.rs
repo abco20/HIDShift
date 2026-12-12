@@ -423,7 +423,7 @@ fn guarded_computer_commands_and_bond_state_fit_one_att_packet() {
             ble_host: Some(host_id),
             expected_generation: Some(generation),
         },
-        ManagementCommand::SetBondHostName(crate::ManagementBondHostName::new(
+        ManagementCommand::SetBondHostName(crate::management::ManagementBondHostName::new(
             generation,
             ManagementHostName::from_ascii("0123456789ab").unwrap(),
         )),

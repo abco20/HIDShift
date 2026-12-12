@@ -1,6 +1,9 @@
 use hidshift::{
-    HostId, ManagementCommand, ManagementHostStatus, ManagementOutputTarget,
-    ManagementOutputTargetStatus, ManagementStatus,
+    ids::HostId,
+    management::{
+        ManagementCommand, ManagementHostStatus, ManagementOutputTarget,
+        ManagementOutputTargetStatus, ManagementStatus,
+    },
 };
 use hidshift_client::host_index;
 use leptos::prelude::*;
@@ -122,7 +125,9 @@ pub(super) fn connection_button(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hidshift::{ManagementUsbPresentationKind, OutputTargetAvailability};
+    use hidshift::{
+        management::ManagementUsbPresentationKind, output_target::OutputTargetAvailability,
+    };
 
     #[test]
     fn host_badges_are_localized_for_each_connection_state() {

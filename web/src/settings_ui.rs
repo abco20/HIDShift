@@ -1,6 +1,8 @@
 use std::rc::Rc;
 
-use hidshift::{SettingDescriptor, SettingId, SettingTarget, SettingValueKind, setting_descriptor};
+use hidshift::settings::{
+    SettingDescriptor, SettingId, SettingTarget, SettingValueKind, setting_descriptor,
+};
 use leptos::prelude::*;
 use send_wrapper::SendWrapper;
 

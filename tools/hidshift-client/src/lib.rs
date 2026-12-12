@@ -13,12 +13,15 @@ pub use inventory::{
 };
 
 use hidshift::{
-    HostId, MANAGEMENT_EVENT_LEN, MANAGEMENT_HID_EVENT_PACKET_LEN, MANAGEMENT_HID_EVENT_REPORT_ID,
-    MANAGEMENT_HID_REQUEST_PACKET_LEN, MANAGEMENT_HID_REQUEST_REPORT_ID,
-    MANAGEMENT_HID_RESPONSE_PACKET_LEN, MANAGEMENT_HID_RESPONSE_REPORT_ID, MANAGEMENT_REQUEST_LEN,
-    MANAGEMENT_RESPONSE_LEN, ManagementCommand, ManagementEvent, ManagementOutputTarget,
-    ManagementOutputTargetStatus, ManagementProtocolError, ManagementRequest, ManagementResponse,
-    ManagementResponsePayload, ManagementResult,
+    ids::HostId,
+    management::{
+        MANAGEMENT_EVENT_LEN, MANAGEMENT_HID_EVENT_PACKET_LEN, MANAGEMENT_HID_EVENT_REPORT_ID,
+        MANAGEMENT_HID_REQUEST_PACKET_LEN, MANAGEMENT_HID_REQUEST_REPORT_ID,
+        MANAGEMENT_HID_RESPONSE_PACKET_LEN, MANAGEMENT_HID_RESPONSE_REPORT_ID,
+        MANAGEMENT_REQUEST_LEN, MANAGEMENT_RESPONSE_LEN, ManagementCommand, ManagementEvent,
+        ManagementOutputTarget, ManagementOutputTargetStatus, ManagementProtocolError,
+        ManagementRequest, ManagementResponse, ManagementResponsePayload, ManagementResult,
+    },
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,8 +38,8 @@ pub const fn is_management_hid_identity(
 ) -> bool {
     vendor_id == hidshift::fallback::FALLBACK_USB_VENDOR_ID
         && product_id == hidshift::fallback::FALLBACK_USB_PRODUCT_ID
-        && usage_page == hidshift::MANAGEMENT_HID_USAGE_PAGE
-        && usage == hidshift::MANAGEMENT_HID_USAGE
+        && usage_page == hidshift::management::MANAGEMENT_HID_USAGE_PAGE
+        && usage == hidshift::management::MANAGEMENT_HID_USAGE
 }
 
 pub fn encode_hid_request(request: PendingRequest) -> [u8; MANAGEMENT_HID_REQUEST_PACKET_LEN] {
@@ -276,13 +279,14 @@ impl ManagementClient {
 #[cfg(feature = "debug-serial")]
 pub mod debug_serial {
     use super::PendingRequest;
-    use hidshift::{MANAGEMENT_REQUEST_LEN, MANAGEMENT_RESPONSE_LEN};
+    use hidshift::management::{MANAGEMENT_REQUEST_LEN, MANAGEMENT_RESPONSE_LEN};
 
     pub const SERIAL_PREFIX: &[u8] = b"@HIDSHIFT:";
     pub const SERIAL_RESPONSE_LINE_LEN: usize = SERIAL_PREFIX.len() + MANAGEMENT_RESPONSE_LEN * 2;
-    pub const SERIAL_EVENT_PREFIX: &[u8] = hidshift::MANAGEMENT_SERIAL_EVENT_PREFIX.as_bytes();
+    pub const SERIAL_EVENT_PREFIX: &[u8] =
+        hidshift::management::MANAGEMENT_SERIAL_EVENT_PREFIX.as_bytes();
     pub const SERIAL_EVENT_LINE_LEN: usize =
-        SERIAL_EVENT_PREFIX.len() + hidshift::MANAGEMENT_EVENT_LEN * 2;
+        SERIAL_EVENT_PREFIX.len() + hidshift::management::MANAGEMENT_EVENT_LEN * 2;
     const SERIAL_MANAGEMENT_LINE_LEN: usize = if SERIAL_RESPONSE_LINE_LEN > SERIAL_EVENT_LINE_LEN {
         SERIAL_RESPONSE_LINE_LEN
     } else {
@@ -310,7 +314,7 @@ pub mod debug_serial {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum SerialManagementFrame {
         Response([u8; MANAGEMENT_RESPONSE_LEN]),
-        Event([u8; hidshift::MANAGEMENT_EVENT_LEN]),
+        Event([u8; hidshift::management::MANAGEMENT_EVENT_LEN]),
     }
 
     #[derive(Debug, Default)]
@@ -370,13 +374,15 @@ pub mod debug_serial {
         Some(response)
     }
 
-    pub fn decode_serial_event_line(line: &[u8]) -> Option<[u8; hidshift::MANAGEMENT_EVENT_LEN]> {
+    pub fn decode_serial_event_line(
+        line: &[u8],
+    ) -> Option<[u8; hidshift::management::MANAGEMENT_EVENT_LEN]> {
         let line = trim_ascii(line);
         let encoded = line.strip_prefix(SERIAL_EVENT_PREFIX)?;
-        if encoded.len() != hidshift::MANAGEMENT_EVENT_LEN * 2 {
+        if encoded.len() != hidshift::management::MANAGEMENT_EVENT_LEN * 2 {
             return None;
         }
-        let mut event = [0u8; hidshift::MANAGEMENT_EVENT_LEN];
+        let mut event = [0u8; hidshift::management::MANAGEMENT_EVENT_LEN];
         for (index, output) in event.iter_mut().enumerate() {
             *output = (hex_nibble(encoded[index * 2])? << 4) | hex_nibble(encoded[index * 2 + 1])?;
         }
@@ -418,7 +424,10 @@ mod tests {
     #[cfg(feature = "debug-serial")]
     use super::debug_serial::*;
     use super::*;
-    use hidshift::{ManagementSettingsBatch, ManagementStatus, SettingTarget};
+    use hidshift::{
+        management::{ManagementSettingsBatch, ManagementStatus},
+        settings::SettingTarget,
+    };
 
     #[test]
     fn host_connection_helpers_use_the_pending_request_exchange() {
@@ -534,15 +543,17 @@ mod tests {
         let payloads = [
             (
                 ManagementCommand::GetClientSession,
-                ManagementResponsePayload::ClientSession(hidshift::ManagementClientSession {
-                    device_id: [1, 2, 3, 4, 5, 6],
-                    bond_generation: None,
-                    host_id: Some(HostId(2)),
-                }),
+                ManagementResponsePayload::ClientSession(
+                    hidshift::management::ManagementClientSession {
+                        device_id: [1, 2, 3, 4, 5, 6],
+                        bond_generation: None,
+                        host_id: Some(HostId(2)),
+                    },
+                ),
             ),
             (
                 ManagementCommand::GetSchema,
-                ManagementResponsePayload::Schema(hidshift::ManagementSchema {
+                ManagementResponsePayload::Schema(hidshift::management::ManagementSchema {
                     version: 1,
                     setting_count: 0,
                     history_capacity: 16,
@@ -591,7 +602,10 @@ mod tests {
             })
             .unwrap();
         for (page_target, start_index) in [
-            (SettingTarget::Destination(hidshift::OutputTarget::Wired), 0),
+            (
+                SettingTarget::Destination(hidshift::output_target::OutputTarget::Wired),
+                0,
+            ),
             (target, 1),
         ] {
             let page = ManagementSettingsBatch::from_values(page_target, start_index, |_| Some(0))
@@ -707,7 +721,7 @@ mod tests {
             line.starts_with(
                 format!(
                     "@HIDSHIFT:{:02x}2a030103",
-                    hidshift::MANAGEMENT_PROTOCOL_VERSION
+                    hidshift::management::MANAGEMENT_PROTOCOL_VERSION
                 )
                 .as_bytes()
             )
@@ -749,8 +763,8 @@ mod tests {
         assert!(is_management_hid_identity(
             hidshift::fallback::FALLBACK_USB_VENDOR_ID,
             hidshift::fallback::FALLBACK_USB_PRODUCT_ID,
-            hidshift::MANAGEMENT_HID_USAGE_PAGE,
-            hidshift::MANAGEMENT_HID_USAGE,
+            hidshift::management::MANAGEMENT_HID_USAGE_PAGE,
+            hidshift::management::MANAGEMENT_HID_USAGE,
         ));
         assert!(!is_management_hid_identity(
             hidshift::fallback::FALLBACK_USB_VENDOR_ID,
@@ -816,10 +830,10 @@ mod tests {
         ManagementOutputTargetStatus {
             selected: target,
             active: Some(target),
-            availability: hidshift::OutputTargetAvailability::Ready,
+            availability: hidshift::output_target::OutputTargetAvailability::Ready,
             wired_ready: true,
             ready_ble_mask: 1 << (host.0 - 1),
-            effective_presentation: hidshift::ManagementUsbPresentationKind::Fallback,
+            effective_presentation: hidshift::management::ManagementUsbPresentationKind::Fallback,
             mirror_configured: false,
             operation_id: 0,
         }
@@ -830,13 +844,13 @@ mod tests {
         let mut tracker = ClientSessionTracker::default();
         let mut status = ble_output(HostId(1));
         assert_eq!(tracker.observe_output_status(status), None);
-        status.selected = hidshift::ManagementOutputTarget::Wired;
+        status.selected = hidshift::management::ManagementOutputTarget::Wired;
         status.active = None;
-        status.availability = hidshift::OutputTargetAvailability::ConnectedNotReady;
+        status.availability = hidshift::output_target::OutputTargetAvailability::ConnectedNotReady;
         status.wired_ready = false;
         assert_eq!(tracker.observe_output_status(status), None);
-        status.active = Some(hidshift::ManagementOutputTarget::Wired);
-        status.availability = hidshift::OutputTargetAvailability::Ready;
+        status.active = Some(hidshift::management::ManagementOutputTarget::Wired);
+        status.availability = hidshift::output_target::OutputTargetAvailability::Ready;
         status.wired_ready = true;
         assert_eq!(
             tracker.observe_output_status(status),

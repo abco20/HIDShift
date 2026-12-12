@@ -1,4 +1,4 @@
-use hidshift::{ManagementCommand, SettingTarget};
+use hidshift::{management::ManagementCommand, settings::SettingTarget};
 use leptos::prelude::*;
 
 use crate::app::{CommandSender, InputIcon, RouteIcon, page_header, section_status, text};

@@ -1,4 +1,4 @@
-use hidshift::SettingTarget;
+use hidshift::settings::SettingTarget;
 use leptos::prelude::*;
 
 use crate::app::{page_header, text};

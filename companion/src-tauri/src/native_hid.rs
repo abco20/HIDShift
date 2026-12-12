@@ -5,7 +5,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hidapi::{BusType, DeviceInfo, HidApi, HidDevice};
-use hidshift::{MANAGEMENT_EVENT_LEN, MANAGEMENT_RESPONSE_LEN, ManagementCommand};
+use hidshift::management::{MANAGEMENT_EVENT_LEN, MANAGEMENT_RESPONSE_LEN, ManagementCommand};
 use hidshift_client::{
     HidManagementFrame, ManagementClient, PendingRequest, decode_hid_input_packet,
     encode_hid_request, is_management_hid_identity,
@@ -187,7 +187,7 @@ fn hid_worker(
 mod tests {
     #[test]
     fn management_interface_identity_is_distinct_from_keyboard_and_mouse_collections() {
-        assert_ne!(hidshift::MANAGEMENT_HID_USAGE_PAGE, 0x01);
-        assert_ne!(hidshift::MANAGEMENT_HID_USAGE, 0x06);
+        assert_ne!(hidshift::management::MANAGEMENT_HID_USAGE_PAGE, 0x01);
+        assert_ne!(hidshift::management::MANAGEMENT_HID_USAGE, 0x06);
     }
 }

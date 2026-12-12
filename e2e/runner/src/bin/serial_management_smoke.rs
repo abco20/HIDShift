@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use hidshift::{
+use hidshift::management::{
     ManagementCommand, ManagementResponse, ManagementResponsePayload, ManagementResult,
 };
 use hidshift_client::{

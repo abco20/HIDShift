@@ -91,7 +91,7 @@ impl UsbInputDecoder {
         >(device_id, interface_id, &self.descriptor, bytes)
         .ok();
         let report_id = if self.descriptor.has_report_ids {
-            bytes.first().copied().map(hidshift::ReportId)
+            bytes.first().copied().map(hidshift::ids::ReportId)
         } else {
             None
         };

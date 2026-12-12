@@ -41,8 +41,8 @@ path = "examples/generate_mirror_fixtures.rs"
 
 [features]
 default = []
-# Test-only synthetic Mirror transport. Firmware propagates this exclusively
-# from its hardware-e2e build so production binaries contain no fixture API.
+# Hardware E2E protocol and synthetic Mirror transport. Firmware enables this
+# only in its hardware-e2e build, so production binaries contain no test API.
 hardware-e2e = []
 
 [dependencies]

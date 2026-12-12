@@ -336,7 +336,7 @@ mod tests {
             &mut owner,
             &RuntimeInputMessage::Control(ControlMessage::BridgeEvent(
                 BridgeEvent::SelectOutputTarget {
-                    target: crate::OutputTarget::Ble(HostId(2)),
+                    target: crate::output_target::OutputTarget::Ble(HostId(2)),
                 },
             )),
             &mut failing_sink,
@@ -505,7 +505,7 @@ mod tests {
         for message in [
             RuntimeInputMessage::Control(ControlMessage::BridgeEvent(
                 BridgeEvent::SelectOutputTarget {
-                    target: crate::OutputTarget::Ble(HostId(1)),
+                    target: crate::output_target::OutputTarget::Ble(HostId(1)),
                 },
             )),
             RuntimeInputMessage::Control(ControlMessage::BridgeEvent(BridgeEvent::HostConnected {

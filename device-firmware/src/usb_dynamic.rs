@@ -7,11 +7,11 @@ use hidshift::interchip::{
     StandardInputReport, StandardOutputReport,
 };
 use hidshift::management::hid;
+use hidshift::management::{MANAGEMENT_EVENT_LEN, MANAGEMENT_REQUEST_LEN, MANAGEMENT_RESPONSE_LEN};
 use hidshift::mirror::{MIRROR_ENDPOINTS_MAX, MirrorControlForwarder, UsbDevicePlan};
 use hidshift::reports::{
     ConsumerReport, Keyboard6KroReport, MOUSE_REPORT_LEN, MouseReport, StandardHidReport,
 };
-use hidshift::{MANAGEMENT_EVENT_LEN, MANAGEMENT_REQUEST_LEN, MANAGEMENT_RESPONSE_LEN};
 use usb_device::UsbDirection;
 use usb_device::class_prelude::*;
 use usb_device::control::{Recipient, Request, RequestType};

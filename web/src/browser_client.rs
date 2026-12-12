@@ -5,7 +5,7 @@ use futures_channel::oneshot;
 use futures_util::future::{Either, select};
 use futures_util::lock::Mutex;
 use gloo_timers::future::TimeoutFuture;
-use hidshift::{ManagementCommand, ManagementResponse};
+use hidshift::management::{ManagementCommand, ManagementResponse};
 use hidshift_client::{ManagementClient, PendingRequest};
 
 use crate::transport::BrowserTransport;
@@ -19,7 +19,7 @@ pub enum BrowserClientError {
     Disconnected,
     Transport(String),
     Protocol(String),
-    Rejected(hidshift::ManagementResult),
+    Rejected(hidshift::management::ManagementResult),
     Timeout,
 }
 
@@ -221,7 +221,7 @@ impl Drop for PendingExchange<'_> {
 #[cfg(test)]
 mod tests {
     use futures_util::FutureExt;
-    use hidshift::{
+    use hidshift::management::{
         MANAGEMENT_RESPONSE_LEN, ManagementCommand, ManagementResponsePayload, ManagementResult,
         ManagementStatus,
     };

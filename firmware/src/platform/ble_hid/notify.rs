@@ -7,6 +7,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Receiver;
 use embassy_time::{Duration, with_timeout};
 use hidshift::ble::connection::BleDisconnectSource;
+use hidshift::ble::connection::{BleConnectionSlots, BleNotifyFailureAction};
 use hidshift::ble::notify::hid_notify_timeout_ms;
 use hidshift::ids::HostId;
 use hidshift::reports::{BleHidReport, CONSUMER_REPORT_LEN, KEYBOARD_REPORT_LEN, MOUSE_REPORT_LEN};
@@ -14,7 +15,6 @@ use hidshift::runtime::message::ControlMessage;
 use hidshift::runtime::{
     BleTaskCommand, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY, RuntimeDiagnosticsEvent,
 };
-use hidshift::{BleConnectionSlots, BleNotifyFailureAction};
 use trouble_host::prelude::*;
 
 pub(super) type BleControlReceiver = Receiver<
@@ -119,9 +119,9 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
             connection_slots[slot_index].request_disconnect(BleDisconnectSource::LocalRequest);
         }
         BleTaskCommand::Notify { report, reason, .. } => {
-            let critical_release = reason != hidshift::NotifyReason::Input;
+            let critical_release = reason != hidshift::bridge::NotifyReason::Input;
             let max_attempts = if critical_release {
-                usize::from(hidshift::BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD)
+                usize::from(hidshift::ble::connection::BLE_NOTIFY_FAILURE_DISCONNECT_THRESHOLD)
             } else {
                 1
             };

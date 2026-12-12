@@ -2,9 +2,13 @@ use std::error::Error;
 use std::io::{self, Write};
 
 use hidshift::{
-    HostId, ManagementCommand, ManagementHostStatus, ManagementOutputTarget, ManagementResponse,
-    ManagementResponsePayload, ManagementResult, ManagementSetting, ManagementUsbDevice,
-    MirrorCandidateId, SettingTarget, SettingValueKind, setting_by_key,
+    ids::HostId,
+    management::{
+        ManagementCommand, ManagementHostStatus, ManagementOutputTarget, ManagementResponse,
+        ManagementResponsePayload, ManagementResult, ManagementSetting, ManagementUsbDevice,
+    },
+    output_target::MirrorCandidateId,
+    settings::{SettingTarget, SettingValueKind, setting_by_key},
 };
 
 use crate::settings::{
@@ -41,7 +45,7 @@ pub(super) async fn print_destinations(
         display_host(status.active_host.map(|host| host.0))
     );
     println!("destinations:");
-    for index in 0..status.host_count.min(hidshift::HOST_SLOT_MAX) as usize {
+    for index in 0..status.host_count.min(hidshift::ids::HOST_SLOT_MAX) as usize {
         let flags = status.hosts[index];
         if !flags.known {
             continue;
@@ -217,7 +221,9 @@ pub(super) fn print_response(response: ManagementResponse) {
                     .map(|host| host.0.to_string())
                     .unwrap_or_else(|| "wired".into()),
                 session.device_id,
-                session.bond_generation.map(hidshift::BondGeneration::get),
+                session
+                    .bond_generation
+                    .map(hidshift::ids::BondGeneration::get),
             );
         }
         ManagementResponsePayload::BondState(state) => {
@@ -370,7 +376,7 @@ pub(super) async fn print_settings(
 }
 
 fn print_setting(setting: ManagementSetting) {
-    let descriptor = hidshift::setting_descriptor(setting.id);
+    let descriptor = hidshift::settings::setting_descriptor(setting.id);
     println!(
         "{:<20} {}  ({}, {})",
         descriptor.label,
@@ -417,7 +423,7 @@ pub(super) fn print_setting_description(key: &str) -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
-fn display_setting_value(descriptor: &hidshift::SettingDescriptor, value: i32) -> String {
+fn display_setting_value(descriptor: &hidshift::settings::SettingDescriptor, value: i32) -> String {
     if descriptor.kind == SettingValueKind::Bool {
         return if value == 0 { "オフ" } else { "オン" }.into();
     }
@@ -435,8 +441,10 @@ fn display_target(target: SettingTarget) -> String {
     match target {
         SettingTarget::Global => "global".into(),
         SettingTarget::Input(profile) => format!("input {}", profile.get()),
-        SettingTarget::Destination(hidshift::OutputTarget::Wired) => "destination wired".into(),
-        SettingTarget::Destination(hidshift::OutputTarget::Ble(host)) => {
+        SettingTarget::Destination(hidshift::output_target::OutputTarget::Wired) => {
+            "destination wired".into()
+        }
+        SettingTarget::Destination(hidshift::output_target::OutputTarget::Ble(host)) => {
             format!("destination ble {}", host.0)
         }
     }
@@ -512,7 +520,7 @@ mod tests {
             flags: 0x0b,
             vendor_id: 0x0853,
             product_id: 0x0151,
-            input_profile_id: hidshift::InputProfileId::new(5).unwrap(),
+            input_profile_id: hidshift::input_profile::InputProfileId::new(5).unwrap(),
             name_len: 4,
             name_offset: 0,
             name_chunk_len: 4,

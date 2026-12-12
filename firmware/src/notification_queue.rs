@@ -4,10 +4,10 @@ use core::future::poll_fn;
 use core::task::Poll;
 
 use embassy_sync::waitqueue::WakerRegistration;
-use hidshift::HostId;
 use hidshift::ble::notify_queue::{
     BleInputNotification, BleNotificationQueue, MouseAccumulatorStats,
 };
+use hidshift::ids::HostId;
 use hidshift::runtime::{
     BleTaskCommand, RUNTIME_BLE_NOTIFY_COMMAND_QUEUE_CAPACITY, RUNTIME_HOSTS_MAX,
 };

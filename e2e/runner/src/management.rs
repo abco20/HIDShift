@@ -2,7 +2,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
-use hidshift::HostId;
+use hidshift::ids::HostId;
 use hidshift::management::{
     ManagementCommand, ManagementOutputTarget, ManagementResponse, ManagementResponsePayload,
     ManagementResult,
@@ -97,7 +97,9 @@ pub(super) fn start_pairing<H: ManagementHarness>(harness: &mut H, host_id: Host
     )
 }
 
-pub(super) fn read_management_status(harness: &mut Harness) -> Result<hidshift::ManagementStatus> {
+pub(super) fn read_management_status(
+    harness: &mut Harness,
+) -> Result<hidshift::management::ManagementStatus> {
     let request_id = harness.send_management(ManagementCommand::GetStatus)?;
     let response = harness.wait_management_response(request_id, Duration::from_secs(3))?;
     ensure!(
@@ -148,7 +150,7 @@ mod tests {
 
     #[test]
     fn pairing_retries_transient_storage_initialization() {
-        let mut ready = hidshift::ManagementStatus::empty(4);
+        let mut ready = hidshift::management::ManagementStatus::empty(4);
         ready.pairing_host = Some(HostId(1));
         let mut dut = PairingRetryHarness {
             responses: Mutex::new(
