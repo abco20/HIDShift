@@ -1,5 +1,3 @@
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::Sender;
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::gpio::{Input, InputConfig, Pull};
 use hidshift::runtime::RuntimeTickPending;
@@ -15,8 +13,8 @@ pub const BOOT_FACTORY_RESET_HOLD_MS: u64 = 5_000;
 
 #[embassy_executor::task]
 pub async fn control_task(
-    sender: crate::runtime_task::ControlSender,
-    factory_reset: Sender<'static, CriticalSectionRawMutex, (), 1>,
+    sender: crate::channels::ControlSender,
+    factory_reset: crate::channels::FactoryResetSender,
     tick_pending: &'static RuntimeTickPending,
     button_pin: esp_hal::peripherals::GPIO0<'static>,
 ) {

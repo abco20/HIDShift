@@ -1,24 +1,13 @@
+use crate::channels::{CONTROL, REALTIME};
 use core::sync::atomic::Ordering;
 
 use embassy_futures::select::{Either, select};
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::{Channel, Sender};
 use hidshift::runtime::message::{ControlMessage, RealtimeInput, RuntimeBleHostEvent};
 use hidshift::runtime::owner::DefaultRuntimeOwner;
 
 use crate::platform::usb_host::ReaderGeneration;
 use crate::runtime_sink::ChannelTaskSink;
 use crate::telemetry::{self, InputTrace};
-
-const CONTROL_CAPACITY: usize = 16;
-const REALTIME_CAPACITY: usize = hidshift::runtime::RUNTIME_INPUT_QUEUE_CAPACITY;
-
-pub(crate) type ControlSender =
-    Sender<'static, CriticalSectionRawMutex, ControlMessage, CONTROL_CAPACITY>;
-pub(crate) static CONTROL: Channel<CriticalSectionRawMutex, ControlMessage, CONTROL_CAPACITY> =
-    Channel::new();
-pub(crate) static REALTIME: Channel<CriticalSectionRawMutex, Input, REALTIME_CAPACITY> =
-    Channel::new();
 
 #[derive(Clone, Copy)]
 pub(crate) struct Input {

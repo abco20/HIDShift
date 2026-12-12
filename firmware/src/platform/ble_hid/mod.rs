@@ -9,14 +9,10 @@ use connection::accept_ble_connections;
 use controller_lists::PrivacyController;
 use core::sync::atomic::AtomicUsize;
 use embassy_futures::join::join;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::Receiver;
-use embassy_sync::signal::Signal;
 use embassy_time::Timer;
 use esp_hal::rng::{Trng, TrngSource};
 use esp_radio::ble::Config as BleControllerConfig;
 use esp_radio::ble::controller::BleConnector;
-use hidshift::runtime::{BleTaskCommand, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY};
 use hidshift::storage::StorageState;
 use trouble_host::prelude::*;
 
@@ -46,11 +42,6 @@ pub fn ble_controller_config() -> BleControllerConfig {
 }
 
 static BLE_ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
-static BLE_CONTROLLER_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-
-pub async fn wait_for_controller_ready() {
-    BLE_CONTROLLER_READY.wait().await;
-}
 
 pub(crate) struct BleTaskResources {
     pub bt: esp_hal::peripherals::BT<'static>,
@@ -60,14 +51,9 @@ pub(crate) struct BleTaskResources {
 
 #[embassy_executor::task]
 pub async fn ble_host_event_task(
-    sender: crate::runtime_task::ControlSender,
-    control_receiver: Receiver<
-        'static,
-        CriticalSectionRawMutex,
-        BleTaskCommand,
-        RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY,
-    >,
-    restore_receiver: Receiver<'static, CriticalSectionRawMutex, Option<&'static StorageState>, 1>,
+    sender: crate::channels::ControlSender,
+    control_receiver: crate::channels::BleControlReceiver,
+    restore_receiver: crate::channels::BleRestoreReceiver,
     resources: BleTaskResources,
     server: &'static Server<'static>,
 ) {
@@ -113,13 +99,8 @@ pub async fn ble_host_event_task(
 async fn run_ble_host_events<'server, C>(
     controller: C,
     rng: &mut Trng,
-    sender: crate::runtime_task::ControlSender,
-    control_receiver: Receiver<
-        'static,
-        CriticalSectionRawMutex,
-        BleTaskCommand,
-        RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY,
-    >,
+    sender: crate::channels::ControlSender,
+    control_receiver: crate::channels::BleControlReceiver,
     server: &'server Server<'server>,
     restored_state: Option<&StorageState>,
 ) where

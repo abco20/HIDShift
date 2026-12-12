@@ -12,7 +12,7 @@ use hidshift::runtime::message::ControlMessage;
 use hidshift::runtime::{RuntimeDiagnosticsEvent, UsbHostTaskCommand};
 
 pub(super) async fn handle_usb_command<'d>(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     bus_handle: &FirmwareBusHandle<'d>,
     port_control: &OtgHostPortControl<'d>,
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
@@ -188,7 +188,7 @@ pub(super) async fn handle_usb_command<'d>(
 }
 
 async fn send_mirror_control_response(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     response: Result<MirrorControlResponse, hidshift::interchip::MessageError>,
 ) {
     if let Ok(response) = response {

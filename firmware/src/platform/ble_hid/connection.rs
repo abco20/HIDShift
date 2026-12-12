@@ -9,15 +9,14 @@ use super::notify::try_receive_ble_command;
 use super::notify::{dispatch_ble_command_to_connected_slot, receive_ble_command};
 use super::{
     BLE_ACTIVE_CONNECTIONS, BLE_CONNECTION_PARAMETER_REQUEST_TIMEOUT_MS, BLE_CONNECTIONS_MAX,
-    BLE_CONTROLLER_READY,
 };
+use crate::channels::BLE_CONTROLLER_READY;
 use crate::{notification_queue, platform::ble_bonds, telemetry};
 use core::fmt::Write;
 use core::future::{pending, poll_fn};
 use core::sync::atomic::Ordering;
 use embassy_futures::select::{Either, Either4, select, select4};
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::{Receiver, TrySendError};
+use embassy_sync::channel::TrySendError;
 use embassy_time::{Duration, Instant, with_timeout};
 use hidshift::ble::connection::{
     BleConnectionSlots, BleConnectionTimingGate, BleInputGate, BleNotifyHealth, BlePairingBackoff,
@@ -31,9 +30,7 @@ use hidshift::ble::runtime::{
 };
 use hidshift::ids::HostId;
 use hidshift::runtime::message::ControlMessage;
-use hidshift::runtime::{
-    BleTaskCommand, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY, RUNTIME_HOSTS_MAX,
-};
+use hidshift::runtime::{BleTaskCommand, RUNTIME_HOSTS_MAX};
 use hidshift::storage::{FixedName, StorageState, StoredBond, StoredHostProfile};
 use trouble_host::prelude::*;
 
@@ -235,13 +232,8 @@ pub(super) async fn accept_ble_connections<'values, 'server, C: PrivacyControlle
     stack: &Stack<'values, C, DefaultPacketPool>,
     peripheral: &mut Peripheral<'values, C, DefaultPacketPool>,
     server: &'server Server<'server>,
-    sender: crate::runtime_task::ControlSender,
-    control_receiver: Receiver<
-        'static,
-        CriticalSectionRawMutex,
-        BleTaskCommand,
-        RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY,
-    >,
+    sender: crate::channels::ControlSender,
+    control_receiver: crate::channels::BleControlReceiver,
     restored_state: Option<&StorageState>,
 ) {
     let mut controller_lists = ControllerLists::read(stack).await;
@@ -562,7 +554,7 @@ async fn handle_ble_command<C: Controller>(
     control: &mut BleControlState,
     management_requests: &mut BleManagementRequests,
     mut command: BleTaskCommand,
-    sender: crate::runtime_task::ControlSender,
+    sender: crate::channels::ControlSender,
 ) {
     telemetry::ble_received(command);
     if let Some(victim) = control.request_link(command, slots)
@@ -649,7 +641,7 @@ impl<'values, 'server> BleConnectionTaskSlot<'values, 'server> {
 
 async fn flush_gatt_publications(
     publications: &mut GattPublications,
-    sender: crate::runtime_task::ControlSender,
+    sender: crate::channels::ControlSender,
 ) {
     // Keep the head until the send completes. If the runtime is blocked on
     // outbound BLE work, command dispatch can still drain that work.

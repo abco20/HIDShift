@@ -1,9 +1,9 @@
 use super::protocol::HostLink;
 use super::{
-    DEVICE_LINK_SESSION, DeviceCommandReceiver, MAX_RETRANSMIT_ATTEMPTS, MirrorUart,
-    RETRANSMIT_TIMEOUT_MS, RuntimeSender, UPDATE_REQUEST, WiredInput, WiredInputReceiver,
+    DEVICE_LINK_SESSION, MAX_RETRANSMIT_ATTEMPTS, MirrorUart, RETRANSMIT_TIMEOUT_MS, WiredInput,
     WiredInputReport, open_uart,
 };
+use crate::channels::{ControlSender, DeviceCommandReceiver, UPDATE_REQUEST, WiredInputReceiver};
 use crate::telemetry;
 use crate::telemetry::UartWriteTrace;
 use embassy_futures::select::{Either, Either3, select, select3, select4};
@@ -22,7 +22,7 @@ use hidshift::interchip::{
 pub async fn mirror_uart_task(
     inputs: WiredInputReceiver,
     commands: DeviceCommandReceiver,
-    runtime: RuntimeSender,
+    runtime: ControlSender,
     uart: MirrorUart,
 ) {
     let MirrorUart { resources, link } = uart;

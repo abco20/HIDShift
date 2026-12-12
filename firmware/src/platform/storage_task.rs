@@ -1,9 +1,7 @@
+use crate::channels::PERSIST_READY;
 use core::future::pending;
 
 use embassy_futures::select::{Either3, select3};
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::{Receiver, Sender};
-use embassy_sync::signal::Signal;
 use embassy_time::{Instant, Timer};
 use esp_hal::peripherals::FLASH;
 use hidshift::runtime::RuntimeDiagnosticsEvent;
@@ -21,7 +19,6 @@ static RESTORED_STORAGE: static_cell::StaticCell<StorageState> = static_cell::St
 static PERSIST_SLOT: critical_section::Mutex<
     core::cell::RefCell<Option<(StorageState, StoragePersistPriority)>>,
 > = critical_section::Mutex::new(core::cell::RefCell::new(None));
-static PERSIST_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 pub fn publish_storage_snapshot(state: StorageState, priority: StoragePersistPriority) {
     critical_section::with(|cs| {
@@ -50,9 +47,9 @@ async fn next_snapshot() -> (StorageState, StoragePersistPriority) {
 
 #[embassy_executor::task]
 pub async fn storage_command_task(
-    factory_reset: Receiver<'static, CriticalSectionRawMutex, (), 1>,
-    runtime_input: crate::runtime_task::ControlSender,
-    ble_restore: Sender<'static, CriticalSectionRawMutex, Option<&'static StorageState>, 1>,
+    factory_reset: crate::channels::FactoryResetReceiver,
+    runtime_input: crate::channels::ControlSender,
+    ble_restore: crate::channels::BleRestoreSender,
     flash: FLASH<'static>,
 ) {
     let mut backend = new_storage_backend(flash);
@@ -137,7 +134,7 @@ pub async fn storage_command_task(
     }
 }
 
-async fn report_flash_write(runtime_input: crate::runtime_task::ControlSender, success: bool) {
+async fn report_flash_write(runtime_input: crate::channels::ControlSender, success: bool) {
     runtime_input
         .send(ControlMessage::DiagnosticsEvent(
             RuntimeDiagnosticsEvent::FlashWrite { success },

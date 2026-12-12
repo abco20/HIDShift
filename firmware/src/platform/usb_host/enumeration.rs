@@ -8,12 +8,11 @@ use super::{
     MAX_ACTIVE_USB_INTERFACES, MAX_HUB_PORTS, MAX_REPORT_EVENTS, MAX_REPORT_FIELDS,
     REPORT_DESCRIPTOR_BUF_LEN, USB_LED_WRITE_TIMEOUT_MS,
 };
-use crate::platform::mirror_uart::{DeviceCommandSender, device_link_session};
+use crate::channels::DeviceCommandSender;
+use crate::platform::mirror_uart::device_link_session;
 use crate::platform::usb_output_transport::UsbKeyboardLedWriter;
 use crate::platform::usb_transport::{UsbHidControl, UsbHidReader};
 use core::marker::PhantomData;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::{Channel, Sender};
 use embassy_time::{Duration, Timer, with_timeout};
 use embassy_usb_driver::Speed;
 use embassy_usb_driver::host::{DeviceEvent, PipeError};
@@ -32,18 +31,15 @@ use hidshift::usb_hid::host_runtime::UsbHidInterfaceRuntimeSession;
 use hidshift::usb_hid::topology::{DefaultUsbTopologyManager, UsbDeviceRoute};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum UsbRootTaskEvent {
+pub(crate) enum UsbRootTaskEvent {
     Connected(Speed),
     Disconnected,
 }
 
-pub(super) static USB_ROOT_EVENT_QUEUE: Channel<CriticalSectionRawMutex, UsbRootTaskEvent, 4> =
-    Channel::new();
-
 #[embassy_executor::task]
 pub(super) async fn usb_root_event_task(
     mut controller: embassy_usb_host::BusController<'static, OtgHost<'static>>,
-    events: Sender<'static, CriticalSectionRawMutex, UsbRootTaskEvent, 4>,
+    events: crate::channels::UsbRootEventSender,
 ) {
     loop {
         match controller.wait_for_device_event().await {
@@ -68,7 +64,7 @@ pub(super) enum HubAttachmentError {
 }
 
 pub(super) async fn handle_hub_device_enumerated<'d>(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     bus_handle: &FirmwareBusHandle<'d>,
     topology: &mut DefaultUsbTopologyManager,
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
@@ -126,7 +122,7 @@ where
 }
 
 pub(super) async fn remove_hub_child<'d>(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     bus_handle: &FirmwareBusHandle<'d>,
     topology: &mut DefaultUsbTopologyManager,
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
@@ -149,7 +145,7 @@ pub(super) async fn remove_hub_child<'d>(
 }
 
 pub(super) async fn handle_usb_reader_failure<'d>(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     topology: &mut DefaultUsbTopologyManager,
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
     UsbReaderFailure {
@@ -185,7 +181,7 @@ pub(super) async fn handle_usb_reader_failure<'d>(
 }
 
 pub(super) async fn attach_hid_interfaces_for_device<'d>(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     bus_handle: &FirmwareBusHandle<'d>,
     topology: &mut DefaultUsbTopologyManager,
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
@@ -604,7 +600,7 @@ async fn fetch_report_descriptor_with_retries<'d>(
 }
 
 pub(super) async fn remove_device_and_notify<'d>(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     bus_handle: &FirmwareBusHandle<'d>,
     topology: &mut DefaultUsbTopologyManager,
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
@@ -655,7 +651,7 @@ pub(super) async fn remove_device_and_notify<'d>(
 }
 
 async fn remove_interface_and_notify<'d>(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     topology: &mut DefaultUsbTopologyManager,
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
     interface_id: InterfaceId,

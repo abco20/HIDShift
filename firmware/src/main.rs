@@ -3,33 +3,28 @@
 
 extern crate alloc;
 
-use core::sync::atomic::{AtomicU32, Ordering};
-use embassy_executor::SendSpawner;
-use embassy_executor::{SpawnError, SpawnToken, Spawner};
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::Channel;
-use esp_backtrace as _;
-use hidshift::runtime::message::ControlMessage;
+mod channels;
 mod notification_queue;
 mod platform;
 mod runtime_sink;
 mod runtime_task;
 mod telemetry;
 mod wired_management;
+
+use core::sync::atomic::{AtomicU32, Ordering};
+use embassy_executor::SendSpawner;
+use embassy_executor::{SpawnError, SpawnToken, Spawner};
+use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 use esp_hal::interrupt::software::SoftwareInterruptControl;
 use esp_hal::ram;
 use esp_hal::system::Stack;
 use esp_hal::timer::timg::{MwdtStage, TimerGroup, Wdt};
-use hidshift::runtime::{
-    BleTaskCommand, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY, RUNTIME_USB_COMMAND_QUEUE_CAPACITY,
-    RuntimeDiagnosticsEvent, UsbHostTaskCommand,
-};
-use hidshift::runtime::{DeviceTaskCommand, RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY};
-use hidshift::storage::StorageState;
+use hidshift::runtime::RuntimeDiagnosticsEvent;
+use hidshift::runtime::message::ControlMessage;
 use platform::ble_hid::BleTaskResources;
 use platform::button_task::control_task;
-use platform::mirror_uart::{MirrorUartResources, WIRED_INPUT_QUEUE_CAPACITY, WiredInput};
+use platform::mirror_uart::MirrorUartResources;
 use platform::storage_task::storage_command_task;
 use platform::usb_host::usb_input_task;
 use static_cell::StaticCell;
@@ -39,29 +34,6 @@ esp_bootloader_esp_idf::esp_app_desc!();
 static RUNTIME_TICK_PENDING: hidshift::runtime::RuntimeTickPending =
     hidshift::runtime::RuntimeTickPending::new();
 static RUNTIME_HEARTBEAT: AtomicU32 = AtomicU32::new(0);
-static BLE_CONTROL_COMMAND_CHANNEL: Channel<
-    CriticalSectionRawMutex,
-    BleTaskCommand,
-    RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY,
-> = Channel::new();
-static USB_COMMAND_CHANNEL: Channel<
-    CriticalSectionRawMutex,
-    UsbHostTaskCommand,
-    RUNTIME_USB_COMMAND_QUEUE_CAPACITY,
-> = Channel::new();
-static WIRED_INPUT_CHANNEL: Channel<
-    CriticalSectionRawMutex,
-    WiredInput,
-    WIRED_INPUT_QUEUE_CAPACITY,
-> = Channel::new();
-static DEVICE_COMMAND_CHANNEL: Channel<
-    CriticalSectionRawMutex,
-    DeviceTaskCommand,
-    RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY,
-> = Channel::new();
-static FACTORY_RESET_CHANNEL: Channel<CriticalSectionRawMutex, (), 1> = Channel::new();
-static BLE_RESTORE_CHANNEL: Channel<CriticalSectionRawMutex, Option<&'static StorageState>, 1> =
-    Channel::new();
 static EXECUTOR: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
 // Thread mode and interrupt execution share the 24 KiB AppCpu stack.
 // Allocate it outside the DRAM shared with the IRAM code and radio.
@@ -217,9 +189,9 @@ fn spawn_ble(spawner: &Spawner, resources: BleTaskResources) {
     spawn_or_reset(
         spawner,
         platform::ble_hid::ble_host_event_task(
-            runtime_task::CONTROL.sender(),
-            BLE_CONTROL_COMMAND_CHANNEL.receiver(),
-            BLE_RESTORE_CHANNEL.receiver(),
+            channels::CONTROL.sender(),
+            channels::BLE_CONTROL_COMMAND_CHANNEL.receiver(),
+            channels::BLE_RESTORE_CHANNEL.receiver(),
             resources,
             server,
         ),
@@ -263,9 +235,9 @@ fn start_wired_core(resources: WiredCoreResources) {
                 &spawner,
                 usb_input_task(
                     spawner,
-                    runtime_task::CONTROL.sender(),
-                    USB_COMMAND_CHANNEL.receiver(),
-                    DEVICE_COMMAND_CHANNEL.sender(),
+                    channels::CONTROL.sender(),
+                    channels::USB_COMMAND_CHANNEL.receiver(),
+                    channels::DEVICE_COMMAND_CHANNEL.sender(),
                     usb0,
                     gpio20,
                     gpio19,
@@ -274,9 +246,9 @@ fn start_wired_core(resources: WiredCoreResources) {
             );
             spawn_wired_io(
                 platform::mirror_uart::mirror_uart_task(
-                    WIRED_INPUT_CHANNEL.receiver(),
-                    DEVICE_COMMAND_CHANNEL.receiver(),
-                    runtime_task::CONTROL.sender(),
+                    channels::WIRED_INPUT_CHANNEL.receiver(),
+                    channels::DEVICE_COMMAND_CHANNEL.receiver(),
+                    channels::CONTROL.sender(),
                     uart,
                 ),
                 "mirror-uart",
@@ -303,33 +275,33 @@ async fn startup_task(
     {
         spawn_ble(&spawner, ble_resources);
     }
-    let storage_sender = runtime_task::CONTROL.sender();
-    let _ = runtime_task::CONTROL.try_send(ControlMessage::DiagnosticsEvent(
+    let storage_sender = channels::CONTROL.sender();
+    let _ = channels::CONTROL.try_send(ControlMessage::DiagnosticsEvent(
         RuntimeDiagnosticsEvent::ResetReason(reset_reason_code),
     ));
-    let _ = runtime_task::CONTROL.try_send(ControlMessage::StorageHealthChanged(
+    let _ = channels::CONTROL.try_send(ControlMessage::StorageHealthChanged(
         hidshift::storage::StorageHealth::Initializing,
     ));
     if was_brownout {
-        let _ = runtime_task::CONTROL.try_send(ControlMessage::DiagnosticsEvent(
+        let _ = channels::CONTROL.try_send(ControlMessage::DiagnosticsEvent(
             RuntimeDiagnosticsEvent::Brownout,
         ));
     }
     spawn_or_reset(
         &spawner,
         control_task(
-            runtime_task::CONTROL.sender(),
-            FACTORY_RESET_CHANNEL.sender(),
+            channels::CONTROL.sender(),
+            channels::FACTORY_RESET_CHANNEL.sender(),
             &RUNTIME_TICK_PENDING,
             gpio0,
         ),
         "control",
     );
-    telemetry::spawn_serial(&spawner, DEVICE_COMMAND_CHANNEL.sender());
+    telemetry::spawn_serial(&spawner, channels::DEVICE_COMMAND_CHANNEL.sender());
     spawn_or_reset(
         &spawner,
         platform::serial_management_task::serial_management_task(
-            runtime_task::CONTROL.sender(),
+            channels::CONTROL.sender(),
             uart0,
             gpio44,
             boot_session_id,
@@ -339,9 +311,9 @@ async fn startup_task(
     spawn_or_reset(
         &spawner,
         storage_command_task(
-            FACTORY_RESET_CHANNEL.receiver(),
+            channels::FACTORY_RESET_CHANNEL.receiver(),
             storage_sender,
-            BLE_RESTORE_CHANNEL.sender(),
+            channels::BLE_RESTORE_CHANNEL.sender(),
             flash,
         ),
         "storage-command",
@@ -349,13 +321,13 @@ async fn startup_task(
     spawn_or_reset(
         &spawner,
         runtime_sink::status_command_task(
-            BLE_CONTROL_COMMAND_CHANNEL.sender(),
-            DEVICE_COMMAND_CHANNEL.sender(),
+            channels::BLE_CONTROL_COMMAND_CHANNEL.sender(),
+            channels::DEVICE_COMMAND_CHANNEL.sender(),
         ),
         "status-command",
     );
     {
-        platform::ble_hid::wait_for_controller_ready().await;
+        channels::BLE_CONTROLLER_READY.wait().await;
         start_wired_core(wired_core);
     }
     core::future::pending::<()>().await;

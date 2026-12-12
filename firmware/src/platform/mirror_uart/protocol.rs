@@ -1,8 +1,8 @@
 use super::tx_hot::queue_record;
 use super::{
-    DEVICE_LINK_SESSION, DeviceCommandReceiver, HOST_CAPABILITIES, REQUIRED_DEVICE_CAPABILITIES,
-    RETRANSMIT_TIMEOUT_MS, RuntimeSender, UPDATE_REQUEST, UPDATE_RESULT,
+    DEVICE_LINK_SESSION, HOST_CAPABILITIES, REQUIRED_DEVICE_CAPABILITIES, RETRANSMIT_TIMEOUT_MS,
 };
+use crate::channels::{ControlSender, DeviceCommandReceiver, UPDATE_REQUEST, UPDATE_RESULT};
 use crate::telemetry::{self, LinkTrace};
 use embassy_time::Instant;
 use hidshift::bridge::BridgeEvent;
@@ -162,7 +162,7 @@ impl HostLink {
         }
     }
 
-    pub(super) fn report_to_runtime(&mut self, runtime: &RuntimeSender, now_ms: u64) -> bool {
+    pub(super) fn report_to_runtime(&mut self, runtime: &ControlSender, now_ms: u64) -> bool {
         let observation = match (self.last_peer_ms, self.hello_confirmed, self.usb_state) {
             (None, _, _) => DeviceUsbObservation::LinkLost,
             (Some(_), true, Some(state)) => DeviceUsbObservation::State(state),
@@ -178,7 +178,7 @@ impl HostLink {
     #[inline(never)]
     fn send_runtime_reports(
         &mut self,
-        runtime: &RuntimeSender,
+        runtime: &ControlSender,
         observation: DeviceUsbObservation,
         now_ms: u64,
     ) {
@@ -504,7 +504,7 @@ impl DeviceUsbObservation {
 }
 
 fn report_wired_leds(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     pending: &mut Option<KeyboardLedState>,
 ) {
     let Some(leds) = *pending else {
@@ -522,7 +522,7 @@ fn report_wired_leds(
 }
 
 fn report_profile_result(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     pending: &mut Option<ProfileResult>,
 ) {
     let Some(result) = *pending else {
@@ -537,7 +537,7 @@ fn report_profile_result(
 }
 
 fn report_raw_endpoint_out(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     pending: &mut Option<RawEndpointReport>,
 ) {
     let Some(report) = *pending else {
@@ -553,7 +553,7 @@ fn report_raw_endpoint_out(
 }
 
 fn report_control_request(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     pending: &mut Option<MirrorControlRequest>,
 ) {
     let Some(request) = *pending else {
@@ -569,7 +569,7 @@ fn report_control_request(
 }
 
 fn report_management_request(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     pending: &mut Option<ManagementRequest>,
     now_ms: u64,
 ) {

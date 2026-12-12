@@ -1,9 +1,10 @@
 mod protocol;
 mod tx_hot;
 
+use crate::channels::{UPDATE_REQUEST, UPDATE_RESULT};
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::{Receiver, Sender};
+use embassy_sync::channel::Sender;
 use embassy_sync::watch::Watch;
 use embassy_time::{Duration, Instant};
 use esp_hal::uart::{Config, RxConfig, TxConfig, Uart};
@@ -15,7 +16,7 @@ use hidshift::interchip::message::{
 use hidshift::interchip::{DeviceUpdateMode, LINK_BAUD, RawEndpointReport};
 use hidshift::management::ManagementResult;
 use hidshift::reports::StandardHidReport;
-use hidshift::runtime::{DeviceTaskCommand, RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY};
+use hidshift::runtime::DeviceTaskCommand;
 use protocol::HostLink;
 
 pub(crate) use tx_hot::mirror_uart_task;
@@ -38,24 +39,6 @@ pub struct MirrorUartResources {
     pub tx: esp_hal::peripherals::GPIO40<'static>,
     pub rx: esp_hal::peripherals::GPIO42<'static>,
 }
-
-pub const WIRED_INPUT_QUEUE_CAPACITY: usize = 32;
-pub type WiredInputSender =
-    Sender<'static, CriticalSectionRawMutex, WiredInput, WIRED_INPUT_QUEUE_CAPACITY>;
-type WiredInputReceiver =
-    Receiver<'static, CriticalSectionRawMutex, WiredInput, WIRED_INPUT_QUEUE_CAPACITY>;
-pub type DeviceCommandSender = Sender<
-    'static,
-    CriticalSectionRawMutex,
-    DeviceTaskCommand,
-    RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY,
->;
-type DeviceCommandReceiver = Receiver<
-    'static,
-    CriticalSectionRawMutex,
-    DeviceTaskCommand,
-    RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY,
->;
 
 // USB watches for new sessions. The USB upload and runtime dispatch each
 // use a receiver to cancel a blocked send when their session ends.
@@ -84,17 +67,10 @@ pub(crate) async fn send_in_device_session<T, const N: usize>(
     )
 }
 
-struct UpdateRequest {
+pub(crate) struct UpdateRequest {
     mode: DeviceUpdateMode,
     deadline: Instant,
 }
-
-static UPDATE_REQUEST: embassy_sync::channel::Channel<CriticalSectionRawMutex, UpdateRequest, 1> =
-    embassy_sync::channel::Channel::new();
-static UPDATE_RESULT: embassy_sync::signal::Signal<
-    CriticalSectionRawMutex,
-    (Instant, ManagementResult),
-> = embassy_sync::signal::Signal::new();
 
 pub async fn request_device_update(mode: DeviceUpdateMode) -> ManagementResult {
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -115,7 +91,6 @@ pub async fn request_device_update(mode: DeviceUpdateMode) -> ManagementResult {
     .await
     .unwrap_or(ManagementResult::Unavailable)
 }
-pub(super) type RuntimeSender = crate::runtime_task::ControlSender;
 
 #[derive(Clone, Copy)]
 pub struct WiredInput {

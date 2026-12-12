@@ -1,7 +1,6 @@
+use crate::channels::e2e::LINK_MUTE_CHANGED;
 use core::cell::Cell;
 
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::signal::Signal;
 use portable_atomic::{AtomicU32, Ordering};
 
 static TX_CRC_FAILURES_REMAINING: AtomicU32 = AtomicU32::new(0);
@@ -11,7 +10,6 @@ static TX_CRC_RETRANSMISSIONS_OBSERVED: AtomicU32 = AtomicU32::new(0);
 // Xtensa's emulated 64-bit atomics pull in a shared 4 KiB lock table.
 static LINK_MUTE_UNTIL_MS: critical_section::Mutex<Cell<u64>> =
     critical_section::Mutex::new(Cell::new(0));
-static LINK_MUTE_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LinkFaultSnapshot {

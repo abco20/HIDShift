@@ -1,7 +1,7 @@
-use crate::runtime_task::{Input, REALTIME};
+use crate::channels::REALTIME;
+use crate::channels::e2e::MIRROR_REQUESTS;
+use crate::runtime_task::Input;
 use crate::telemetry::InputTrace;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::Sender;
 use embassy_time::Instant;
 use embassy_time::{Duration, Timer};
 use hidshift::runtime::message::ControlMessage;
@@ -21,7 +21,7 @@ use hidshift::interchip::{
 };
 use hidshift::mirror::HSMI_MAX_SIZE;
 use hidshift::output_target::MirrorCandidateId;
-use hidshift::runtime::{DeviceTaskCommand, RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY};
+use hidshift::runtime::DeviceTaskCommand;
 use static_cell::ConstStaticCell;
 
 // Taking the preinitialized storage avoids a 16 KiB temporary in the poll
@@ -109,21 +109,10 @@ async fn enqueue_mouse_stream(
 // Mirror fixtures include flash transfer and large RuntimeInputMessage sends.
 // Poll them in a sibling task so their stack frames cannot accumulate with
 // the high-rate normalized stream producer on ProCpu.
-static MIRROR_REQUESTS: embassy_sync::channel::Channel<
-    CriticalSectionRawMutex,
-    MirrorE2ePacket,
-    1,
-> = embassy_sync::channel::Channel::new();
-
 #[embassy_executor::task]
 pub async fn mirror_e2e_task(
-    sender: crate::runtime_task::ControlSender,
-    device_sender: Sender<
-        'static,
-        CriticalSectionRawMutex,
-        DeviceTaskCommand,
-        RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY,
-    >,
+    sender: crate::channels::ControlSender,
+    device_sender: crate::channels::DeviceCommandSender,
 ) {
     let mut mirror_receiver = ProfileTransferReceiver::new(MIRROR_E2E_STAGING.take());
     let mut raw_injection_receiver = MirrorRawInjectionReceiver::new();
@@ -481,11 +470,11 @@ pub(super) async fn serial_line(line: &[u8], boot_session_id: u32) {
 
 pub(super) fn spawn(
     spawner: &embassy_executor::Spawner,
-    device: crate::platform::mirror_uart::DeviceCommandSender,
+    device: crate::channels::DeviceCommandSender,
 ) {
     crate::spawn_or_reset(
         spawner,
-        mirror_e2e_task(crate::runtime_task::CONTROL.sender(), device),
+        mirror_e2e_task(crate::channels::CONTROL.sender(), device),
         "mirror-e2e",
     );
 }
