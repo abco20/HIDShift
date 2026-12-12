@@ -48,7 +48,7 @@ impl<const LINE_CAPACITY: usize, const READ_CAPACITY: usize>
 
 #[embassy_executor::task]
 pub async fn serial_management_task(
-    sender: crate::runtime_task::ControlSender,
+    sender: crate::channels::ControlSender,
     uart: UART0<'static>,
     rx: GPIO44<'static>,
     boot_session_id: u32,

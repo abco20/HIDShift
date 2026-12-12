@@ -66,7 +66,7 @@ mod mirror_fault;
 #[cfg(feature = "hardware-e2e")]
 mod serial;
 #[cfg(feature = "hardware-e2e")]
-mod wired;
+pub(crate) mod wired;
 
 pub(crate) const ENABLED: bool = cfg!(feature = "hardware-e2e");
 pub(crate) const WIRED_TEST_MODE: bool = ENABLED && option_env!("HIDSHIFT_E2E_WIRED").is_some();
@@ -104,7 +104,7 @@ pub(crate) fn spawn_wired() {
 #[inline(always)]
 pub(crate) fn spawn_serial(
     _spawner: &embassy_executor::Spawner,
-    _device: crate::platform::mirror_uart::DeviceCommandSender,
+    _device: crate::channels::DeviceCommandSender,
 ) {
     #[cfg(feature = "hardware-e2e")]
     serial::spawn(_spawner, _device);

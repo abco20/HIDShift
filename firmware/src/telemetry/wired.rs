@@ -1,10 +1,9 @@
 //! Host-clock correlation for normalized Wired injections and Device USB ACKs.
+use crate::channels::e2e::{INJECTION, INJECTION_DONE};
 use core::cell::RefCell;
 use core::sync::atomic::AtomicBool;
 
 use critical_section::Mutex;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use hidshift::e2e::{
     WIRED_LATENCY_REPORTS_MAX, WIRED_STAGE_SATURATED, WiredInputTrace, WiredLatencySample,
@@ -14,7 +13,8 @@ use hidshift::interchip::usb_input::UsbCompletionTiming;
 
 use hidshift::runtime::message::RealtimeInput;
 
-use crate::runtime_task::{Input, REALTIME};
+use crate::channels::REALTIME;
+use crate::runtime_task::Input;
 use crate::telemetry::InputTrace;
 
 const PENDING_TRACES: usize = 64;
@@ -30,17 +30,13 @@ const EMPTY_SAMPLE: WiredLatencySample = WiredLatencySample {
 
 pub static FORCE_ASYNC_WRITE: AtomicBool = AtomicBool::new(false);
 
-type ProbeSignal<T> = Signal<CriticalSectionRawMutex, T>;
-struct Injection {
+pub(crate) struct Injection {
     sequence: u32,
     reports: u16,
     interval_us: u16,
     frame: InputFrame,
     ingress_us: u64,
 }
-
-static INJECTION: ProbeSignal<Injection> = Signal::new();
-static INJECTION_DONE: ProbeSignal<SourceTiming> = Signal::new();
 
 #[derive(Default)]
 pub struct SourceTiming {

@@ -3,26 +3,19 @@ use super::{
     FirmwareBusHandle, HOST_STATE, MAX_ACTIVE_USB_INTERFACES, MAX_REPORT_EVENTS, MAX_REPORT_FIELDS,
     REPORT_BUF_LEN,
 };
+use crate::channels::USB_READER_FAILURES;
 use crate::platform::usb_transport::UsbHidReader;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::Channel;
 use embassy_usb_host::class::hid::HidError;
 use embassy_usb_synopsys_otg::host::on_host_interrupt;
 use esp_hal::otg_fs::Usb;
 use esp_synopsys_usb_otg::UsbPeripheral;
 use hidshift::ids::{DeviceId, InterfaceId};
 
-pub(super) struct UsbReaderFailure {
+pub(crate) struct UsbReaderFailure {
     pub(super) device_id: DeviceId,
     pub(super) interface_id: InterfaceId,
     pub(super) error: HidError,
 }
-
-pub(super) static USB_READER_FAILURES: Channel<
-    CriticalSectionRawMutex,
-    UsbReaderFailure,
-    MAX_ACTIVE_USB_INTERFACES,
-> = Channel::new();
 
 pub(super) static READER_SLOTS: [ReaderSlot; MAX_ACTIVE_USB_INTERFACES] =
     [const { ReaderSlot::new() }; MAX_ACTIVE_USB_INTERFACES];
@@ -68,7 +61,7 @@ pub(super) async fn usb_interface_reader_task(
                 if let Some(input) =
                     decoder.decode(device_id, interface_id, sequence, &bytes[..len])
                 {
-                    crate::runtime_task::REALTIME.send(input).await;
+                    crate::channels::REALTIME.send(input).await;
                 }
             }
         })

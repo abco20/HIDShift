@@ -2,9 +2,8 @@ use super::{
     ActiveUsbInterfaceSlot, FirmwareBusHandle, MAX_ACTIVE_USB_INTERFACES,
     USB_CONTROL_REQUEST_TIMEOUT_MS,
 };
-use crate::platform::mirror_uart::{
-    DeviceCommandSender, device_link_session, send_in_device_session,
-};
+use crate::channels::DeviceCommandSender;
+use crate::platform::mirror_uart::{device_link_session, send_in_device_session};
 use embassy_time::{Duration, with_timeout};
 use embassy_usb_driver::host::{UsbHostAllocator, UsbPipe, pipe};
 use embassy_usb_driver::{Direction, EndpointAddress, EndpointInfo, EndpointType, Speed};
@@ -65,7 +64,7 @@ pub(super) static MIRROR_CAPTURE_STORAGE: ConstStaticCell<MirrorCaptureScratch> 
 // devices. Reuse the active HID sessions and fetch the configuration again.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn refresh_mirror_profiles<'d>(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     bus_handle: &FirmwareBusHandle<'d>,
     topology: &DefaultUsbTopologyManager,
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
@@ -139,7 +138,7 @@ pub(super) async fn refresh_mirror_profiles<'d>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn publish_mirror_profile<'d>(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     bus_handle: &FirmwareBusHandle<'d>,
     active_slots: &mut [Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
     device_id: DeviceId,
@@ -184,7 +183,7 @@ pub(super) async fn publish_mirror_profile<'d>(
 
 #[allow(clippy::too_many_arguments)]
 async fn capture_and_forward_mirror_profile<'d>(
-    sender: &crate::runtime_task::ControlSender,
+    sender: &crate::channels::ControlSender,
     bus_handle: &FirmwareBusHandle<'d>,
     active_slots: &[Option<ActiveUsbInterfaceSlot<'d>>; MAX_ACTIVE_USB_INTERFACES],
     device_id: DeviceId,

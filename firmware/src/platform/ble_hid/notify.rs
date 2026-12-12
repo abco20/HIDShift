@@ -1,10 +1,9 @@
 use super::connection::BleConnectionTaskSlot;
 use super::gatt::Server;
 use super::{BLE_CONNECTIONS_MAX, MANAGEMENT_NOTIFY_TIMEOUT_MS};
+use crate::channels::BleControlReceiver;
 use crate::{notification_queue, telemetry};
 use embassy_futures::select::select;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::Receiver;
 use embassy_time::{Duration, with_timeout};
 use hidshift::ble::connection::BleDisconnectSource;
 use hidshift::ble::connection::{BleConnectionSlots, BleNotifyFailureAction};
@@ -12,17 +11,8 @@ use hidshift::ble::notify::hid_notify_timeout_ms;
 use hidshift::ids::HostId;
 use hidshift::reports::{BleHidReport, CONSUMER_REPORT_LEN, KEYBOARD_REPORT_LEN, MOUSE_REPORT_LEN};
 use hidshift::runtime::message::ControlMessage;
-use hidshift::runtime::{
-    BleTaskCommand, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY, RuntimeDiagnosticsEvent,
-};
+use hidshift::runtime::{BleTaskCommand, RuntimeDiagnosticsEvent};
 use trouble_host::prelude::*;
-
-pub(super) type BleControlReceiver = Receiver<
-    'static,
-    CriticalSectionRawMutex,
-    BleTaskCommand,
-    RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY,
->;
 
 pub(super) fn try_receive_ble_command(control: BleControlReceiver) -> Option<BleTaskCommand> {
     // The producer publishes activation before its first notification. The
@@ -51,7 +41,7 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
     slots: &BleConnectionSlots<BLE_CONNECTIONS_MAX>,
     connection_slots: &mut [BleConnectionTaskSlot<'_, '_>; BLE_CONNECTIONS_MAX],
     command: BleTaskCommand,
-    sender: crate::runtime_task::ControlSender,
+    sender: crate::channels::ControlSender,
 ) where
     C: Controller,
 {

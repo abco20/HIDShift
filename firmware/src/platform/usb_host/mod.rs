@@ -1,19 +1,19 @@
 mod command;
-mod enumeration;
+pub(crate) mod enumeration;
 mod hub;
 mod mirror_profile;
-mod reader;
+pub(crate) mod reader;
 mod reader_generation;
 mod report_descriptor;
 
-use crate::platform::mirror_uart::{DEVICE_LINK_SESSION, DeviceCommandSender};
+use crate::channels::DeviceCommandSender;
+use crate::channels::{USB_READER_FAILURES, USB_ROOT_EVENT_QUEUE};
+use crate::platform::mirror_uart::DEVICE_LINK_SESSION;
 use command::handle_usb_command;
 use core::marker::PhantomData;
 use core::pin::pin;
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::Receiver;
 use embassy_time::{Duration, Timer, with_timeout};
 use embassy_usb_host::{BusRoute, BusState};
 use embassy_usb_synopsys_otg::PhyType;
@@ -21,7 +21,7 @@ use embassy_usb_synopsys_otg::host::{
     HostStateStorage, OtgHost, OtgHostAllocator, OtgHostInstance,
 };
 use enumeration::{
-    HubAttachmentError, USB_ROOT_EVENT_QUEUE, UsbRootTaskEvent, attach_hid_interfaces_for_device,
+    HubAttachmentError, UsbRootTaskEvent, attach_hid_interfaces_for_device,
     handle_hub_device_enumerated, handle_usb_reader_failure, remove_device_and_notify,
     remove_hub_child, usb_root_event_task,
 };
@@ -30,16 +30,14 @@ use esp_hal::peripherals::Interrupt;
 use esp_synopsys_usb_otg::UsbPeripheral;
 use hidshift::ids::InterfaceId;
 use hidshift::output_target::MirrorCandidateId;
+use hidshift::runtime::RuntimeDiagnosticsEvent;
 use hidshift::runtime::message::ControlMessage;
-use hidshift::runtime::{
-    RUNTIME_USB_COMMAND_QUEUE_CAPACITY, RuntimeDiagnosticsEvent, UsbHostTaskCommand,
-};
 use hidshift::usb_hid::host_interface::{HidInterfaceInfo, config_descriptor_has_interface_class};
 use hidshift::usb_hid::host_runtime::UsbHidInterfaceRuntimeSession;
 use hidshift::usb_hid::topology::{DefaultUsbTopologyManager, UsbDeviceRoute};
 use hub::{Hub, HubChildError, HubEvent, HubPollError};
 use mirror_profile::{MIRROR_CAPTURE_STORAGE, refresh_mirror_profiles};
-use reader::{USB_READER_FAILURES, usb_interrupt_handler};
+use reader::usb_interrupt_handler;
 use static_cell::ConstStaticCell;
 
 pub(crate) type ReaderGeneration = reader_generation::ReaderGeneration<'static>;
@@ -54,7 +52,7 @@ const MAX_REPORT_EVENTS: usize = 32;
 // ESP32-S3 exposes eight host channels. The hub permanently owns its
 // interrupt and control pipes, so at most five HID readers are kept active and
 // the final channel remains available for LED, control, and optional OUT work.
-const MAX_ACTIVE_USB_INTERFACES: usize = 5;
+pub(crate) const MAX_ACTIVE_USB_INTERFACES: usize = 5;
 const MAX_HUB_PORTS: usize = 4;
 const USB_ROOT_ENUMERATION_TIMEOUT_MS: u64 = 5_000;
 const HID_REPORT_DESCRIPTOR_TIMEOUT_MS: u64 = 2_000;
@@ -95,13 +93,8 @@ static ACTIVE_SLOTS_STORAGE: ConstStaticCell<
 #[embassy_executor::task]
 pub async fn usb_input_task(
     spawner: Spawner,
-    sender: crate::runtime_task::ControlSender,
-    receiver: Receiver<
-        'static,
-        CriticalSectionRawMutex,
-        UsbHostTaskCommand,
-        RUNTIME_USB_COMMAND_QUEUE_CAPACITY,
-    >,
+    sender: crate::channels::ControlSender,
+    receiver: crate::channels::UsbCommandReceiver,
     device_commands: DeviceCommandSender,
     usb0: esp_hal::peripherals::USB0<'static>,
     usb_dp: esp_hal::peripherals::GPIO20<'static>,

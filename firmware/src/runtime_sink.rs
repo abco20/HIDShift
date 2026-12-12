@@ -1,33 +1,21 @@
+use crate::channels::{self, REPLIES, STATUS, WiredInputSender};
 use embassy_futures::select::{Either, select};
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::{Channel, Sender, TrySendError};
-use embassy_sync::signal::Signal;
+use embassy_sync::channel::TrySendError;
 use hidshift::ble::notify_queue::BleInputNotification;
 use hidshift::reports::BleHidReport;
 use hidshift::runtime::owner::DefaultRuntimeOwner;
 use hidshift::runtime::{
     BleCommandLane, BleTaskCommand, DefaultRuntimeCommandQueues, DeviceTaskCommand,
-    ManagementTaskResponse, RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY,
-    RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY, RUNTIME_STATUS_COMMAND_QUEUE_CAPACITY,
-    RUNTIME_USB_COMMAND_QUEUE_CAPACITY, RuntimeTransportMetrics, StatusSnapshot,
-    UsbHostTaskCommand,
+    RUNTIME_USB_COMMAND_QUEUE_CAPACITY, RuntimeTransportMetrics, UsbHostTaskCommand,
 };
 use static_cell::{ConstStaticCell, StaticCell};
 
 use crate::notification_queue;
-use crate::platform::mirror_uart::{
-    WiredInput, WiredInputSender, device_link_session, send_in_device_session,
-};
+use crate::platform::mirror_uart::{WiredInput, device_link_session, send_in_device_session};
 use crate::platform::storage_task;
 use crate::telemetry::{self, InputTrace};
 use crate::wired_management;
 
-static STATUS: Signal<CriticalSectionRawMutex, StatusSnapshot> = Signal::new();
-static REPLIES: Channel<
-    CriticalSectionRawMutex,
-    ManagementTaskResponse,
-    RUNTIME_STATUS_COMMAND_QUEUE_CAPACITY,
-> = Channel::new();
 static SINK: StaticCell<ChannelTaskSink> = StaticCell::new();
 static PENDING_USB_COMMANDS: ConstStaticCell<
     [Option<UsbHostTaskCommand>; RUNTIME_USB_COMMAND_QUEUE_CAPACITY],
@@ -35,10 +23,10 @@ static PENDING_USB_COMMANDS: ConstStaticCell<
 
 pub(crate) fn init() -> &'static mut ChannelTaskSink {
     SINK.init_with(|| ChannelTaskSink {
-        ble_control: crate::BLE_CONTROL_COMMAND_CHANNEL.sender(),
-        usb: crate::USB_COMMAND_CHANNEL.sender(),
-        device: crate::DEVICE_COMMAND_CHANNEL.sender(),
-        wired_input: crate::WIRED_INPUT_CHANNEL.sender(),
+        ble_control: channels::BLE_CONTROL_COMMAND_CHANNEL.sender(),
+        usb: channels::USB_COMMAND_CHANNEL.sender(),
+        device: channels::DEVICE_COMMAND_CHANNEL.sender(),
+        wired_input: channels::WIRED_INPUT_CHANNEL.sender(),
         pending_usb: PENDING_USB_COMMANDS.take(),
         status_updates_dropped: 0,
     })
@@ -57,18 +45,8 @@ fn publish_storage_snapshot(owner: &DefaultRuntimeOwner) {
 
 #[embassy_executor::task]
 pub(crate) async fn status_command_task(
-    ble_sender: Sender<
-        'static,
-        CriticalSectionRawMutex,
-        BleTaskCommand,
-        RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY,
-    >,
-    device_sender: Sender<
-        'static,
-        CriticalSectionRawMutex,
-        DeviceTaskCommand,
-        RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY,
-    >,
+    ble_sender: crate::channels::BleControlSender,
+    device_sender: crate::channels::DeviceCommandSender,
 ) {
     log::info!("firmware: status command task boot");
     loop {
@@ -108,25 +86,10 @@ pub(crate) async fn status_command_task(
 }
 
 pub(crate) struct ChannelTaskSink {
-    ble_control: Sender<
-        'static,
-        CriticalSectionRawMutex,
-        BleTaskCommand,
-        RUNTIME_BLE_CONTROL_COMMAND_QUEUE_CAPACITY,
-    >,
-    usb: Sender<
-        'static,
-        CriticalSectionRawMutex,
-        UsbHostTaskCommand,
-        RUNTIME_USB_COMMAND_QUEUE_CAPACITY,
-    >,
+    ble_control: crate::channels::BleControlSender,
+    usb: crate::channels::UsbCommandSender,
     wired_input: WiredInputSender,
-    device: Sender<
-        'static,
-        CriticalSectionRawMutex,
-        DeviceTaskCommand,
-        RUNTIME_DEVICE_COMMAND_QUEUE_CAPACITY,
-    >,
+    device: crate::channels::DeviceCommandSender,
     pending_usb: &'static mut [Option<UsbHostTaskCommand>; RUNTIME_USB_COMMAND_QUEUE_CAPACITY],
     status_updates_dropped: u32,
 }
