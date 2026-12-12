@@ -1,4 +1,7 @@
-use hidshift::{ManagementDiagnostics, ManagementHistoryEvent, StorageHealth};
+use hidshift::{
+    management::{ManagementDiagnostics, ManagementHistoryEvent},
+    storage::StorageHealth,
+};
 use leptos::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
@@ -39,7 +42,7 @@ pub(crate) fn support_page(state: AppState) -> impl IntoView {
         </section>
         <section class="section">
             <div class="section-heading"><h2>{text(locale, "バージョン", "Version")}</h2></div>
-            <div class="row-list"><div class="row"><span class="row-icon"><SupportIcon/></span><div class="row-copy"><strong>"HIDShift firmware"</strong><small>{move || state.schema().map(|schema| format!("{}.{}.{} · protocol v{} · schema {}", schema.firmware_major, schema.firmware_minor, schema.firmware_patch, hidshift::MANAGEMENT_PROTOCOL_VERSION, schema.version)).unwrap_or_else(|| "—".into())}</small></div></div></div>
+            <div class="row-list"><div class="row"><span class="row-icon"><SupportIcon/></span><div class="row-copy"><strong>"HIDShift firmware"</strong><small>{move || state.schema().map(|schema| format!("{}.{}.{} · protocol v{} · schema {}", schema.firmware_major, schema.firmware_minor, schema.firmware_patch, hidshift::management::MANAGEMENT_PROTOCOL_VERSION, schema.version)).unwrap_or_else(|| "—".into())}</small></div></div></div>
         </section>
         <section class="section danger-zone">
             <h2>{text(locale, "復旧操作", "Recovery actions")}</h2>

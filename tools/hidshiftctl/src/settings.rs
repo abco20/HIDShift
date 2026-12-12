@@ -1,25 +1,30 @@
 use std::error::Error;
 
 use hidshift::{
-    HostId, ManagementCommand, ManagementResponsePayload, ManagementSchema, ManagementSetting,
-    OutputTarget, SETTING_DESCRIPTORS, SettingDescriptor, SettingScope, SettingTarget,
-    setting_by_key,
+    ids::HostId,
+    management::{
+        ManagementCommand, ManagementResponsePayload, ManagementSchema, ManagementSetting,
+    },
+    output_target::OutputTarget,
+    settings::{
+        SETTING_DESCRIPTORS, SettingDescriptor, SettingScope, SettingTarget, setting_by_key,
+    },
 };
 
 use crate::transport::{ManagementTransport, ensure_ok, request};
 
 pub(super) fn parse_cli_setting_value(
-    descriptor: &hidshift::SettingDescriptor,
+    descriptor: &hidshift::settings::SettingDescriptor,
     input: &str,
 ) -> Result<i32, Box<dyn Error>> {
     let normalized = input.trim();
-    let value = if descriptor.kind == hidshift::SettingValueKind::Bool {
+    let value = if descriptor.kind == hidshift::settings::SettingValueKind::Bool {
         match normalized.to_ascii_lowercase().as_str() {
             "on" | "true" | "yes" | "enable" => Some(1),
             "off" | "false" | "no" | "disable" => Some(0),
             _ => normalized.parse().ok(),
         }
-    } else if descriptor.kind == hidshift::SettingValueKind::Choice {
+    } else if descriptor.kind == hidshift::settings::SettingValueKind::Choice {
         choice_alias(descriptor.id, normalized).or_else(|| normalized.parse().ok())
     } else {
         normalized
@@ -34,8 +39,8 @@ pub(super) fn parse_cli_setting_value(
     })
 }
 
-fn choice_alias(id: hidshift::SettingId, input: &str) -> Option<i32> {
-    use hidshift::SettingId;
+fn choice_alias(id: hidshift::settings::SettingId, input: &str) -> Option<i32> {
+    use hidshift::settings::SettingId;
     let input = input.to_ascii_lowercase();
     Some(match (id, input.as_str()) {
         (SettingId::BootTarget, "last") => 0,
@@ -93,8 +98,8 @@ fn choice_alias(id: hidshift::SettingId, input: &str) -> Option<i32> {
     })
 }
 
-pub(super) fn choice_cli_name(id: hidshift::SettingId, value: i32) -> &'static str {
-    use hidshift::SettingId;
+pub(super) fn choice_cli_name(id: hidshift::settings::SettingId, value: i32) -> &'static str {
+    use hidshift::settings::SettingId;
     match (id, value) {
         (SettingId::BootTarget, 0) => "last",
         (SettingId::BootTarget, 1) => "slot-1",
@@ -177,20 +182,22 @@ pub(super) fn setting_command(
     let descriptor = setting_by_key(key).ok_or("unknown setting key")?;
     let target = match (descriptor.scope, input, destination) {
         (SettingScope::Global, None, None) => SettingTarget::Global,
-        (SettingScope::Input, Some(id @ 1..=8), None) => {
-            SettingTarget::Input(hidshift::InputProfileId::new(id).ok_or("invalid input profile")?)
-        }
+        (SettingScope::Input, Some(id @ 1..=8), None) => SettingTarget::Input(
+            hidshift::input_profile::InputProfileId::new(id).ok_or("invalid input profile")?,
+        ),
         (SettingScope::Destination, None, Some("wired" | "usb")) => {
-            SettingTarget::Destination(hidshift::OutputTarget::Wired)
+            SettingTarget::Destination(hidshift::output_target::OutputTarget::Wired)
         }
         (SettingScope::Destination, None, Some(value)) => {
             let id: u8 = value
                 .parse()
                 .map_err(|_| "destination must be wired or 1..8")?;
-            if !(1..=hidshift::HOST_SLOT_MAX).contains(&id) {
+            if !(1..=hidshift::ids::HOST_SLOT_MAX).contains(&id) {
                 return Err("destination must be wired or 1..8".into());
             }
-            SettingTarget::Destination(hidshift::OutputTarget::Ble(hidshift::HostId(id)))
+            SettingTarget::Destination(hidshift::output_target::OutputTarget::Ble(
+                hidshift::ids::HostId(id),
+            ))
         }
         (SettingScope::Global, _, _) => return Err("global setting does not take a target".into()),
         (SettingScope::Input, None, None) => return Err("input setting requires --input".into()),
@@ -250,7 +257,8 @@ pub(super) async fn list_settings(
         }
     }
     targets.push(SettingTarget::Destination(OutputTarget::Wired));
-    for (index, host) in status.hosts[..status.host_count.min(hidshift::HOST_SLOT_MAX) as usize]
+    for (index, host) in status.hosts
+        [..status.host_count.min(hidshift::ids::HOST_SLOT_MAX) as usize]
         .iter()
         .enumerate()
     {

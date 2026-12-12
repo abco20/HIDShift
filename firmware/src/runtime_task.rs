@@ -3,8 +3,8 @@ use core::sync::atomic::Ordering;
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::{Channel, Sender};
-use hidshift::DefaultRuntimeOwner;
 use hidshift::runtime::message::{ControlMessage, RealtimeInput, RuntimeBleHostEvent};
+use hidshift::runtime::owner::DefaultRuntimeOwner;
 
 use crate::platform::usb_host::ReaderGeneration;
 use crate::runtime_sink::ChannelTaskSink;

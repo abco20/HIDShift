@@ -5,7 +5,7 @@ use trouble_host::prelude::*;
 #[inline(always)]
 pub(crate) fn pairing_peer_allowed(
     _host: hidshift::ids::HostId,
-    _peer: hidshift::BlePeerIdentity,
+    _peer: hidshift::ble::connection::BlePeerIdentity,
 ) -> bool {
     #[cfg(feature = "hardware-e2e")]
     return hidshift::e2e::pairing_peer_allowed(

@@ -1,7 +1,7 @@
 use aes::Aes128;
 use aes::cipher::{Block, BlockEncrypt, KeyInit};
 
-use crate::NotifyReason;
+use crate::bridge::NotifyReason;
 use crate::ids::HostId;
 use crate::storage::{StorageState, StoredAddressKind, StoredBond, StoredHostProfile};
 

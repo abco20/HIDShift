@@ -43,7 +43,7 @@ esp-println = { version = "0.17.0", default-features = false, features = ["log-0
 esp-radio = { version = "1.0.0-beta.0", default-features = false, features = ["ble", "esp-alloc", "log-04", "unstable"] }
 esp-rtos = { version = "0.3.0", features = ["embassy", "esp-alloc", "esp-radio"] }
 log = "0.4.33"
-hidshift = { path = "../.." }
+hidshift = { path = "../..", features = ["hardware-e2e"] }
 static_cell = "2.1.1"
 trouble-host = { version = "0.6.0", default-features = false, features = ["central", "default-packet-pool", "gatt", "gatt-client-notification-max-subscribers-4", "gatt-client-notification-queue-size-32", "log", "security"] }
 

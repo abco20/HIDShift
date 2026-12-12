@@ -26,8 +26,10 @@ impl<const HOSTS: usize> BleReconnectPolicy<HOSTS> {
             modes: [ReconnectMode::Automatic; HOSTS],
             recent: core::array::from_fn(|i| HostId(i as u8 + 1)),
             active: storage.and_then(|s| match s.boot_target() {
-                crate::OutputTarget::Ble(id) => Some(id),
-                crate::OutputTarget::Wired => s.presentation.wired_ble_host.map(Into::into),
+                crate::output_target::OutputTarget::Ble(id) => Some(id),
+                crate::output_target::OutputTarget::Wired => {
+                    s.presentation.wired_ble_host.map(Into::into)
+                }
             }),
             requested: None,
             auto_reconnect: storage.is_none_or(|state| state.global_settings.auto_reconnect),

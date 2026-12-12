@@ -3,7 +3,7 @@ use super::{BLE_DEVICE_NAME, MANAGEMENT_SERVICE_UUID_LE};
 use crate::{platform::ble_bonds, telemetry};
 use core::future::pending;
 use embassy_time::{Instant, Timer};
-use hidshift::BlePeerIdentity;
+use hidshift::ble::connection::BlePeerIdentity;
 use hidshift::ble::reconnect::{BleAdvertisingMode, BleConnectionPolicy, BlePeerAdmission};
 use hidshift::ids::HostId;
 use trouble_host::prelude::*;

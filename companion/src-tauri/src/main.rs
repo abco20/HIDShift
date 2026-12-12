@@ -8,7 +8,10 @@ mod native_state;
 mod native_tray;
 
 use companion_actor::{ActorCommand, CompanionActor, ConnectedTransport};
-use hidshift::{HostId, ManagementCommand, ManagementResponse, ManagementResult};
+use hidshift::{
+    ids::HostId,
+    management::{ManagementCommand, ManagementResponse, ManagementResult},
+};
 use hidshift_manager_ui::DestinationRoute;
 use native_state::CompanionSnapshot;
 use tauri::menu::{Menu, MenuItem};
@@ -73,8 +76,8 @@ async fn management_request(
     fresh: Option<bool>,
     connection_revision: u64,
 ) -> Result<Vec<u8>, String> {
-    let request =
-        hidshift::ManagementRequest::decode(&request).map_err(|error| format!("{error:?}"))?;
+    let request = hidshift::management::ManagementRequest::decode(&request)
+        .map_err(|error| format!("{error:?}"))?;
     let mut response = state
         .request(request.command, fresh.unwrap_or(true), connection_revision)
         .await?;
@@ -314,7 +317,7 @@ mod tests {
                         .send(Ok(ManagementResponse {
                             request_id: 0,
                             result,
-                            payload: hidshift::ManagementResponsePayload::None,
+                            payload: hidshift::management::ManagementResponsePayload::None,
                         }))
                         .unwrap();
                 });

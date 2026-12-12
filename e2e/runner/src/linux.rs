@@ -4,8 +4,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
-use hidshift::HostId;
 use hidshift::e2e::E2eCommand;
+use hidshift::ids::HostId;
 use serde::Serialize;
 
 use crate::bluetooth::{

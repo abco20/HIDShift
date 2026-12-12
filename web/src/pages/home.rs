@@ -1,4 +1,4 @@
-use hidshift::{HostId, ManagementOutputTarget};
+use hidshift::{ids::HostId, management::ManagementOutputTarget};
 use hidshift_client::host_index;
 use hidshift_manager_ui::{
     DestinationRoute, ready_destinations, select_destination_command as select_route_command,

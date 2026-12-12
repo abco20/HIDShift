@@ -4,7 +4,7 @@ use super::refresh::missing_payload;
 use super::*;
 use crate::setting_catalog::descriptors;
 
-pub(crate) use hidshift::ManagementSetting as SettingEdit;
+pub(crate) use hidshift::management::ManagementSetting as SettingEdit;
 
 fn setting_write(edit: SettingEdit) -> ManagementCommand {
     ManagementCommand::SetSetting {
@@ -151,7 +151,7 @@ impl AppState {
     fn load_setting_target(&self, target: SettingTarget, fresh: bool) {
         let loaded = || {
             self.cache.with_untracked(|values| {
-                hidshift::SETTING_DESCRIPTORS
+                hidshift::settings::SETTING_DESCRIPTORS
                     .iter()
                     .filter(|descriptor| descriptor.applies_to(target))
                     .all(|descriptor| values.setting(descriptor.id, target).is_some())
@@ -444,7 +444,9 @@ mod tests {
     fn edit() -> SettingEdit {
         SettingEdit {
             id: SettingId::DestinationPlatform,
-            target: SettingTarget::Destination(hidshift::OutputTarget::Ble(HostId(1))),
+            target: SettingTarget::Destination(hidshift::output_target::OutputTarget::Ble(HostId(
+                1,
+            ))),
             value: 2,
         }
     }
@@ -474,9 +476,9 @@ mod tests {
         Owner::new().with(|| {
             let state = AppState::with_preferences(Locale::En, Theme::System);
             let edit = edit();
-            let bonds = |generation| hidshift::ManagementBondState {
+            let bonds = |generation| hidshift::management::ManagementBondState {
                 generations: [
-                    hidshift::BondGeneration::new(generation),
+                    hidshift::ids::BondGeneration::new(generation),
                     None,
                     None,
                     None,

@@ -1,7 +1,11 @@
 use hidshift::{
-    HostId, MANAGEMENT_HOST_NAME_LEN, ManagementCommand, ManagementHostName, ManagementHostStatus,
-    ManagementOutputTarget, ManagementProtocolError, ManagementStatus, OutputTarget,
-    OutputTargetAvailability, SettingTarget,
+    ids::HostId,
+    management::{
+        MANAGEMENT_HOST_NAME_LEN, ManagementCommand, ManagementHostName, ManagementHostStatus,
+        ManagementOutputTarget, ManagementProtocolError, ManagementStatus,
+    },
+    output_target::{OutputTarget, OutputTargetAvailability},
+    settings::SettingTarget,
 };
 use hidshift_client::host_index;
 use hidshift_manager_ui::{
@@ -250,7 +254,7 @@ fn destination_row(
     flags: ManagementHostStatus,
     selected: bool,
     title: String,
-    timing: Option<hidshift::ManagementHostTiming>,
+    timing: Option<hidshift::management::ManagementHostTiming>,
     send: CommandSender,
     rename: HostRename,
     locale: Locale,
@@ -285,7 +289,7 @@ fn destination_row(
 #[derive(Clone, Copy)]
 struct HostRename {
     draft: RwSignal<Option<RenameDraft>>,
-    names: RwSignal<[String; hidshift::HOST_SLOT_COUNT]>,
+    names: RwSignal<[String; hidshift::ids::HOST_SLOT_COUNT]>,
     busy: RwSignal<bool>,
     locale: Locale,
 }

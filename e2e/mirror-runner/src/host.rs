@@ -54,7 +54,7 @@ pub(super) fn wait_for_management_ready(
 pub(super) fn output_target_status(
     serial: &mut dyn SerialPort,
     client: &mut ManagementClient,
-) -> Result<hidshift::ManagementOutputTargetStatus, Box<dyn Error>> {
+) -> Result<hidshift::management::ManagementOutputTargetStatus, Box<dyn Error>> {
     let pending = client
         .begin(ManagementCommand::GetOutputTargetStatus)
         .map_err(|error| format!("GET_OUTPUT_TARGET_STATUS request: {error:?}"))?;
@@ -209,7 +209,7 @@ pub(super) fn wait_management_response(
     serial: &mut dyn SerialPort,
     client: &mut ManagementClient,
     timeout: Duration,
-) -> Result<hidshift::ManagementResponse, Box<dyn Error>> {
+) -> Result<hidshift::management::ManagementResponse, Box<dyn Error>> {
     let deadline = Instant::now() + timeout;
     let mut decoder = SerialResponseDecoder::default();
     let mut bytes = [0; 128];

@@ -963,11 +963,11 @@ pub(super) mod tests {
         let mut state = StorageState::new(8);
         state.last_bond_generation = 7;
         state
-            .push_host(crate::StoredHostProfile {
-                host_id: crate::HostId(4),
+            .push_host(crate::storage::StoredHostProfile {
+                host_id: crate::ids::HostId(4),
                 bonded: true,
-                bond_generation: crate::BondGeneration::new(7),
-                ..crate::StoredHostProfile::empty()
+                bond_generation: crate::ids::BondGeneration::new(7),
+                ..crate::storage::StoredHostProfile::empty()
             })
             .unwrap();
         let mut legacy = encode_storage_image(&state).unwrap();
@@ -985,9 +985,9 @@ pub(super) mod tests {
         state.generation += 1;
         for id in [1, 2, 3, 5, 6, 7, 8] {
             state
-                .push_host(crate::StoredHostProfile {
-                    host_id: crate::HostId(id),
-                    ..crate::StoredHostProfile::empty()
+                .push_host(crate::storage::StoredHostProfile {
+                    host_id: crate::ids::HostId(id),
+                    ..crate::storage::StoredHostProfile::empty()
                 })
                 .unwrap();
         }

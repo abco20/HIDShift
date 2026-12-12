@@ -1,4 +1,7 @@
-use hidshift::{ManagementBondState, ManagementHostInfo, MirrorCandidateId, OutputTarget};
+use hidshift::{
+    management::{ManagementBondState, ManagementHostInfo},
+    output_target::{MirrorCandidateId, OutputTarget},
+};
 use hidshift_client::{
     UsbNamePageError, changed_host_slots, host_index, mirror_inventory_changed, usb_name_page_end,
 };
@@ -160,7 +163,9 @@ impl AppState {
         if !crate::transport::is_tauri()
             && self.cache.with_untracked(|cache| {
                 cache.schema().is_some_and(|schema| {
-                    schema.capabilities & hidshift::MANAGEMENT_CAPABILITY_GUARDED_COMPUTER_SYNC != 0
+                    schema.capabilities
+                        & hidshift::management::MANAGEMENT_CAPABILITY_GUARDED_COMPUTER_SYNC
+                        != 0
                 })
             })
             && (fresh

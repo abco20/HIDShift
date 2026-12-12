@@ -1,5 +1,5 @@
 use btleplug::api::{Peripheral as _, WriteType};
-use hidshift::{MANAGEMENT_EVENT_UUID, MANAGEMENT_RESPONSE_UUID, ManagementHostInfo};
+use hidshift::management::{MANAGEMENT_EVENT_UUID, MANAGEMENT_RESPONSE_UUID, ManagementHostInfo};
 use uuid::Uuid;
 
 use super::*;
@@ -210,7 +210,7 @@ impl CompanionActor {
         self.management_revision = self.management_revision.wrapping_add(1);
         self.cache.invalidate_inventory();
         self.computer_sync.refresh(tokio::time::Instant::now());
-        self.host_names.loaded = [false; hidshift::HOST_SLOT_COUNT];
+        self.host_names.loaded = [false; hidshift::ids::HOST_SLOT_COUNT];
         self.publish_snapshot();
         self.queue_summary().await;
     }
@@ -450,7 +450,10 @@ pub(super) fn parse_uuid(value: &str) -> Result<Uuid, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hidshift::{ManagementHostName, ManagementUsbPresentationKind, OutputTargetAvailability};
+    use hidshift::{
+        management::{ManagementHostName, ManagementUsbPresentationKind},
+        output_target::OutputTargetAvailability,
+    };
 
     #[test]
     fn rename_acknowledgement_updates_tray_names() {

@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use hidshift::ManagementCommand;
+use hidshift::management::ManagementCommand;
 
 use crate::cli::{Arguments, CliCommand};
 use crate::format::{

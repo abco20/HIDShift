@@ -3,8 +3,8 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use hidshift::HostId;
 use hidshift::e2e::E2eCommand;
+use hidshift::ids::HostId;
 use hidshift::management::{ManagementCommand, ManagementResponsePayload};
 
 use crate::bluetooth::{

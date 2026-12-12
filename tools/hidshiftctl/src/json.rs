@@ -1,9 +1,13 @@
 use std::error::Error;
 
 use hidshift::{
-    HostId, ManagementCommand, ManagementOutputTarget, ManagementResponse,
-    ManagementResponsePayload, ManagementResult, ManagementSetting, MirrorCandidateId,
-    SettingTarget, setting_by_key,
+    ids::HostId,
+    management::{
+        ManagementCommand, ManagementOutputTarget, ManagementResponse, ManagementResponsePayload,
+        ManagementResult, ManagementSetting,
+    },
+    output_target::MirrorCandidateId,
+    settings::{SettingTarget, setting_by_key},
 };
 
 use crate::cli::{Arguments, CliCommand};
@@ -95,7 +99,7 @@ async fn destinations_json(
         return Err("status payload missing".into());
     };
     let mut destinations = Vec::new();
-    for index in 0..status.host_count.min(hidshift::HOST_SLOT_MAX) as usize {
+    for index in 0..status.host_count.min(hidshift::ids::HOST_SLOT_MAX) as usize {
         if !status.hosts[index].known {
             continue;
         }
@@ -191,7 +195,7 @@ fn response_json(response: ManagementResponse) -> serde_json::Value {
                 "keyboards": status.usb.keyboard_count,
             },
             "storage": format!("{:?}", status.storage_health),
-            "destinations": status.hosts[..status.host_count.min(hidshift::HOST_SLOT_MAX) as usize]
+            "destinations": status.hosts[..status.host_count.min(hidshift::ids::HOST_SLOT_MAX) as usize]
                 .iter()
                 .enumerate()
                 .map(|(index, host)| serde_json::json!({
@@ -258,7 +262,7 @@ fn response_json(response: ManagementResponse) -> serde_json::Value {
         }
         ManagementResponsePayload::Schema(schema) => serde_json::json!({
             "firmware": [schema.firmware_major, schema.firmware_minor, schema.firmware_patch],
-            "protocol_version": hidshift::MANAGEMENT_PROTOCOL_VERSION,
+            "protocol_version": hidshift::management::MANAGEMENT_PROTOCOL_VERSION,
             "settings_schema_version": schema.version,
             "settings_schema_hash": schema.hash,
             "capabilities": schema.capabilities,
@@ -276,14 +280,14 @@ fn response_json(response: ManagementResponse) -> serde_json::Value {
         ManagementResponsePayload::ClientSession(value) => serde_json::json!({
             "host_id": value.host_id.map(|host| host.0),
             "device_id": value.device_id,
-            "bond_generation": value.bond_generation.map(hidshift::BondGeneration::get),
+            "bond_generation": value.bond_generation.map(hidshift::ids::BondGeneration::get),
         }),
         ManagementResponsePayload::UpperBondState(page) => {
-            serde_json::json!({"upper_bonds":page.map(|g|g.map(hidshift::BondGeneration::get))})
+            serde_json::json!({"upper_bonds":page.map(|g|g.map(hidshift::ids::BondGeneration::get))})
         }
         ManagementResponsePayload::BondState(value) => serde_json::json!({
             "wired_host_id": value.wired_host.map(|host| host.0),
-            "slot_bond_generations": value.generations.map(|generation| generation.map(hidshift::BondGeneration::get)),
+            "slot_bond_generations": value.generations.map(|generation| generation.map(hidshift::ids::BondGeneration::get)),
         }),
         ManagementResponsePayload::OutputTargetStatus(value) => serde_json::json!({
             "selected": output_target_json(value.selected),
@@ -309,12 +313,12 @@ fn response_json(response: ManagementResponse) -> serde_json::Value {
 fn setting_json(setting: ManagementSetting) -> serde_json::Value {
     serde_json::json!({
         "id": setting.id as u16,
-        "key": hidshift::setting_descriptor(setting.id).key,
+        "key": hidshift::settings::setting_descriptor(setting.id).key,
         "target": match setting.target {
             SettingTarget::Global => serde_json::json!({"kind": "system"}),
             SettingTarget::Input(profile) => serde_json::json!({"kind": "input", "id": profile.get()}),
-            SettingTarget::Destination(hidshift::OutputTarget::Wired) => serde_json::json!({"kind": "destination", "route": "wired"}),
-            SettingTarget::Destination(hidshift::OutputTarget::Ble(host)) => serde_json::json!({"kind": "destination", "route": "ble", "id": host.0}),
+            SettingTarget::Destination(hidshift::output_target::OutputTarget::Wired) => serde_json::json!({"kind": "destination", "route": "wired"}),
+            SettingTarget::Destination(hidshift::output_target::OutputTarget::Ble(host)) => serde_json::json!({"kind": "destination", "route": "ble", "id": host.0}),
         },
         "value": setting.value,
     })
@@ -331,7 +335,7 @@ fn output_target_json(target: ManagementOutputTarget) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use hidshift::{
+    use hidshift::management::{
         ManagementHostInfo, ManagementHostName, ManagementHostStatus, ManagementStatus,
     };
 
@@ -339,7 +343,7 @@ mod tests {
 
     #[test]
     fn disconnect_reports_acl_pressure_separately_from_usb_ids() {
-        let mut event = hidshift::ManagementHistoryEvent {
+        let mut event = hidshift::management::ManagementHistoryEvent {
             kind: 2,
             sequence: 4,
             timestamp_seconds: 22,

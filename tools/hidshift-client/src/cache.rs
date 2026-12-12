@@ -1,8 +1,12 @@
 use hidshift::{
-    HostId, ManagementBondState, ManagementCommand, ManagementCommand::*, ManagementResponse,
-    ManagementResponsePayload as Payload, ManagementResult, ManagementSchema, ManagementSetting,
-    ManagementSettingsBatch, ManagementStatus, ManagementUsbDevice, OutputTarget, SettingId,
-    SettingTarget,
+    ids::HostId,
+    management::{
+        ManagementBondState, ManagementCommand, ManagementCommand::*, ManagementResponse,
+        ManagementResponsePayload as Payload, ManagementResult, ManagementSchema,
+        ManagementSetting, ManagementSettingsBatch, ManagementStatus, ManagementUsbDevice,
+    },
+    output_target::OutputTarget,
+    settings::{SettingId, SettingTarget},
 };
 
 use crate::inventory::{
@@ -53,9 +57,9 @@ impl ManagementCache {
     pub fn store_bond_state(
         &mut self,
         state: ManagementBondState,
-    ) -> [bool; hidshift::HOST_SLOT_COUNT] {
+    ) -> [bool; hidshift::ids::HOST_SLOT_COUNT] {
         let Some(previous) = self.bond_state.replace(state) else {
-            return [false; hidshift::HOST_SLOT_COUNT];
+            return [false; hidshift::ids::HOST_SLOT_COUNT];
         };
         if previous.wired_host != state.wired_host {
             self.remove(GetOutputTargetStatus);
@@ -346,7 +350,7 @@ pub fn setting_from_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hidshift::MirrorCandidateId;
+    use hidshift::output_target::MirrorCandidateId;
 
     fn response(payload: Payload) -> ManagementResponse {
         ok(0, payload)
@@ -362,7 +366,7 @@ mod tests {
         let state = |generation| ManagementBondState {
             generations: [
                 None,
-                hidshift::BondGeneration::new(generation),
+                hidshift::ids::BondGeneration::new(generation),
                 None,
                 None,
                 None,
@@ -379,12 +383,15 @@ mod tests {
         }
         cache.observe(
             GetHostInfo(host),
-            response(Payload::HostInfo(hidshift::ManagementHostInfo {
-                host_id: host,
-                status: hidshift::ManagementHostStatus::empty(),
-                name: hidshift::ManagementHostName::from_ascii("Previous PC").unwrap(),
-                name_source: 1,
-            })),
+            response(Payload::HostInfo(
+                hidshift::management::ManagementHostInfo {
+                    host_id: host,
+                    status: hidshift::management::ManagementHostStatus::empty(),
+                    name: hidshift::management::ManagementHostName::from_ascii("Previous PC")
+                        .unwrap(),
+                    name_source: 1,
+                },
+            )),
         );
 
         cache.observe(GetBondState, response(Payload::BondState(state(2))));
@@ -436,7 +443,7 @@ mod tests {
     #[test]
     fn cached_batches_follow_writes_and_profile_invalidation() {
         let mut cache = ManagementCache::default();
-        let profile = hidshift::InputProfileId::new(1).unwrap();
+        let profile = hidshift::input_profile::InputProfileId::new(1).unwrap();
         let target = SettingTarget::Input(profile);
         let read = GetSettingsBatch {
             target,
@@ -498,7 +505,7 @@ mod tests {
             flags: 1,
             vendor_id: 1,
             product_id: 2,
-            input_profile_id: hidshift::InputProfileId::new(1).unwrap(),
+            input_profile_id: hidshift::input_profile::InputProfileId::new(1).unwrap(),
             name_len: 8,
             name_offset,
             name_chunk_len: 4,
@@ -542,12 +549,14 @@ mod tests {
         let timing = GetHostTiming(HostId(1));
         cache.observe(
             timing,
-            response(Payload::HostTiming(hidshift::ManagementHostTiming {
-                host_id: HostId(1),
-                last_connected_seconds: 1,
-                last_disconnected_seconds: 2,
-                last_disconnect_reason: 0,
-            })),
+            response(Payload::HostTiming(
+                hidshift::management::ManagementHostTiming {
+                    host_id: HostId(1),
+                    last_connected_seconds: 1,
+                    last_disconnected_seconds: 2,
+                    last_disconnect_reason: 0,
+                },
+            )),
         );
         cache.invalidate_inventory();
         assert_eq!(cache.get(usb), None);
@@ -558,12 +567,12 @@ mod tests {
     #[test]
     fn an_incompatible_schema_invalidates_previously_cached_settings() {
         let mut cache = ManagementCache::default();
-        let mut schema = hidshift::ManagementSchema {
-            version: hidshift::SETTINGS_SCHEMA_VERSION,
-            setting_count: hidshift::SETTING_COUNT as u8,
+        let mut schema = hidshift::management::ManagementSchema {
+            version: hidshift::settings::SETTINGS_SCHEMA_VERSION,
+            setting_count: hidshift::settings::SETTING_COUNT as u8,
             history_capacity: 16,
             usb_capacity: 4,
-            hash: hidshift::SETTINGS_SCHEMA_HASH,
+            hash: hidshift::settings::SETTINGS_SCHEMA_HASH,
             firmware_major: 1,
             firmware_minor: 0,
             firmware_patch: 0,

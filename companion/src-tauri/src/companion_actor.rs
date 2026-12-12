@@ -2,9 +2,12 @@ use std::collections::VecDeque;
 
 use futures_util::StreamExt;
 use hidshift::{
-    HostId, ManagementClientSession, ManagementCommand, ManagementOutputTarget,
-    ManagementOutputTargetStatus, ManagementResponse, ManagementResponsePayload, ManagementResult,
-    ManagementStatus,
+    ids::HostId,
+    management::{
+        ManagementClientSession, ManagementCommand, ManagementOutputTarget,
+        ManagementOutputTargetStatus, ManagementResponse, ManagementResponsePayload,
+        ManagementResult, ManagementStatus,
+    },
 };
 use hidshift_client::{
     ActiveTargetChange, ClientSessionTracker, ManagementCache, ManagementClient, host_index,
@@ -80,8 +83,8 @@ struct QueuedRequest {
 
 #[derive(Default)]
 struct HostNames {
-    values: [Option<String>; hidshift::HOST_SLOT_COUNT],
-    loaded: [bool; hidshift::HOST_SLOT_COUNT],
+    values: [Option<String>; hidshift::ids::HOST_SLOT_COUNT],
+    loaded: [bool; hidshift::ids::HOST_SLOT_COUNT],
 }
 
 /// Fails every queued request; callers hold their replies until answered.
@@ -686,7 +689,7 @@ impl CompanionActor {
 
 fn snapshot_response(
     payload: ManagementResponsePayload,
-) -> [u8; hidshift::MANAGEMENT_RESPONSE_LEN] {
+) -> [u8; hidshift::management::MANAGEMENT_RESPONSE_LEN] {
     ManagementResponse {
         request_id: 0,
         result: ManagementResult::Ok,

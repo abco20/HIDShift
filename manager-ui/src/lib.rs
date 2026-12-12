@@ -1,8 +1,13 @@
 //! Platform-neutral view-model helpers shared by Web and desktop frontends.
 
 use hidshift::{
-    HostId, HostPlatform, KeyUsage, KeyboardShortcut, ManagementCommand, ManagementOutputTarget,
-    ManagementOutputTargetStatus, ManagementStatus, ModifierState,
+    ids::HostId,
+    input::{KeyUsage, ModifierState},
+    key_mapping::HostPlatform,
+    management::{
+        ManagementCommand, ManagementOutputTarget, ManagementOutputTargetStatus, ManagementStatus,
+    },
+    settings::KeyboardShortcut,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,7 +109,7 @@ impl DestinationView {
 pub fn ready_destinations(
     status: ManagementStatus,
     output: ManagementOutputTargetStatus,
-    names: &[String; hidshift::HOST_SLOT_COUNT],
+    names: &[String; hidshift::ids::HOST_SLOT_COUNT],
     local: Option<&LocalComputer>,
 ) -> Vec<DestinationView> {
     let active = output.active;
@@ -113,7 +118,8 @@ pub fn ready_destinations(
     let local_ble = local.and_then(|value| value.identity.ble_host);
     let local_wired = local.is_some_and(|value| value.identity.wired)
         && output.wired_ready
-        && output.effective_presentation == hidshift::ManagementUsbPresentationKind::Fallback;
+        && output.effective_presentation
+            == hidshift::management::ManagementUsbPresentationKind::Fallback;
     let local_ble_ready = local_ble.is_some_and(|host| ble_ready(status, output, host));
     let mut destinations = Vec::new();
 
@@ -156,7 +162,7 @@ pub fn ready_destinations(
     for (index, name) in names
         .iter()
         .enumerate()
-        .take(status.host_count.min(hidshift::HOST_SLOT_MAX) as usize)
+        .take(status.host_count.min(hidshift::ids::HOST_SLOT_MAX) as usize)
     {
         let host = HostId((index + 1) as u8);
         if Some(host) == local_ble || !ble_ready(status, output, host) {
@@ -182,7 +188,7 @@ pub fn ready_destinations(
 pub fn ready_routes(
     status: ManagementStatus,
     output: ManagementOutputTargetStatus,
-    names: &[String; hidshift::HOST_SLOT_COUNT],
+    names: &[String; hidshift::ids::HOST_SLOT_COUNT],
     local: Option<&LocalComputer>,
 ) -> Vec<ReadyRouteView> {
     let selected_ble = selected_ble_host(output);
@@ -230,7 +236,7 @@ fn ble_ready(status: ManagementStatus, output: ManagementOutputTargetStatus, hos
     let Some(index) = host.0.checked_sub(1).map(usize::from) else {
         return false;
     };
-    index < status.host_count.min(hidshift::HOST_SLOT_MAX) as usize
+    index < status.host_count.min(hidshift::ids::HOST_SLOT_MAX) as usize
         && output.ready_ble_mask & (1 << index) != 0
 }
 
@@ -447,7 +453,10 @@ mod tests {
             })
         ));
     }
-    use hidshift::{ManagementHostStatus, ManagementUsbPresentationKind, OutputTargetAvailability};
+    use hidshift::{
+        management::{ManagementHostStatus, ManagementUsbPresentationKind},
+        output_target::OutputTargetAvailability,
+    };
 
     fn ready_output() -> ManagementOutputTargetStatus {
         ManagementOutputTargetStatus {
@@ -462,7 +471,7 @@ mod tests {
         }
     }
 
-    fn test_names() -> [String; hidshift::HOST_SLOT_COUNT] {
+    fn test_names() -> [String; hidshift::ids::HOST_SLOT_COUNT] {
         core::array::from_fn(|i| {
             match i {
                 0 => "Desk",

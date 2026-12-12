@@ -473,7 +473,7 @@ fn manual_host_commands_reject_invalid_and_unbonded_slots() {
 #[test]
 fn ble_self_disconnect_replies_after_release_and_waits_for_linked_wired() {
     let host_id = HostId(1);
-    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let mut owner = crate::runtime::owner::DefaultRuntimeOwner::new(0);
     let wired_ready = || {
         RuntimeInput::DeviceUsbState(crate::interchip::UsbState {
             attached: true,
@@ -913,7 +913,7 @@ fn settings_batches_match_individual_reads_in_at_most_two_pages() {
         (SettingTarget::Destination(OutputTarget::Wired), 2),
         (SettingTarget::Destination(OutputTarget::Ble(HostId(2))), 2),
     ] {
-        let mut descriptors = crate::SETTING_DESCRIPTORS
+        let mut descriptors = crate::settings::SETTING_DESCRIPTORS
             .iter()
             .filter(|descriptor| descriptor.applies_to(target));
         let mut next_index = Some(0);
@@ -948,7 +948,7 @@ fn settings_batches_match_individual_reads_in_at_most_two_pages() {
     for (target, start_index) in [
         (SettingTarget::Global, 8),
         (
-            SettingTarget::Input(crate::InputProfileId::new(8).unwrap()),
+            SettingTarget::Input(crate::input_profile::InputProfileId::new(8).unwrap()),
             0,
         ),
         (SettingTarget::Destination(OutputTarget::Ble(HostId(1))), 0),
@@ -2701,7 +2701,7 @@ fn host_led_change_fans_out_to_all_registered_usb_interfaces() {
     runtime
         .handle_event::<16, 16>(
             BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(1)),
+                target: crate::output_target::OutputTarget::Ble(HostId(1)),
             },
             &mut commands,
         )
@@ -2763,7 +2763,7 @@ fn target_switch_persists_snapshot_with_incremented_generation() {
     runtime
         .handle_event::<8, 8>(
             BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(2)),
+                target: crate::output_target::OutputTarget::Ble(HostId(2)),
             },
             &mut commands,
         )
@@ -2825,7 +2825,7 @@ fn usb_interface_event_registers_its_led_layout_and_removal_clears_it() {
 
 #[test]
 fn invalid_usb_led_layout_keeps_the_previous_interface_and_outbox() {
-    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let mut owner = crate::runtime::owner::DefaultRuntimeOwner::new(0);
     let interface_id = InterfaceId(1);
     let led_output = KeyboardLedOutputReport::boot_keyboard();
     let input = |led_output| {
@@ -2844,9 +2844,9 @@ fn invalid_usb_led_layout_keeps_the_previous_interface_and_outbox() {
     };
     assert_eq!(
         owner.process_input(input(invalid)),
-        Err(crate::RuntimeOwnerError::Runtime(RuntimeError::UsbLed(
-            KeyboardLedOutputError::InvalidLayout,
-        ))),
+        Err(crate::runtime::owner::RuntimeOwnerError::Runtime(
+            RuntimeError::UsbLed(KeyboardLedOutputError::InvalidLayout,)
+        )),
     );
     assert_eq!(owner, previous);
 }
@@ -3020,7 +3020,7 @@ fn runtime_input_handles_plain_bridge_control_event() {
     runtime
         .handle_input::<8, 8, 2>(
             RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(2)),
+                target: crate::output_target::OutputTarget::Ble(HostId(2)),
             }),
             &mut commands,
         )
@@ -3068,7 +3068,7 @@ fn boot_settings_override_a_previously_selected_ble_target() {
     }
     storage.last_active_host = Some(HostId(1));
     storage.presentation.output_target =
-        crate::StoredOutputTarget::Ble(crate::HostSlot::try_from(1).unwrap());
+        crate::output_target::StoredOutputTarget::Ble(crate::ids::HostSlot::try_from(1).unwrap());
     let mut runtime = BridgeRuntime::<2, 1>::new(0);
     let mut commands = heapless::Vec::<RuntimeCommand, 8>::new();
 
@@ -3485,7 +3485,7 @@ fn numbered_usb_keyboard_input(bytes: [u8; 2]) -> RealtimeInput {
     RealtimeInput::RawEndpoint {
         device_id,
         interface_id,
-        report_id: Some(crate::ReportId(bytes[0])),
+        report_id: Some(crate::ids::ReportId(bytes[0])),
         report: RawEndpointReport::new(0x81, 1, &bytes).unwrap(),
         standard: Some(standard),
     }
@@ -3493,7 +3493,7 @@ fn numbered_usb_keyboard_input(bytes: [u8; 2]) -> RealtimeInput {
 
 #[test]
 fn numbered_usb_keyboard_reports_release_independently_and_on_disconnect() {
-    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let mut owner = crate::runtime::owner::DefaultRuntimeOwner::new(0);
     for event in [
         BridgeEvent::WiredAvailabilityChanged {
             availability: OutputTargetAvailability::Ready,
@@ -3845,7 +3845,7 @@ fn keyboard_mapping_combines_physical_layout_with_active_destination() {
             enabled: true,
         },
         BridgeEvent::SelectOutputTarget {
-            target: crate::OutputTarget::Ble(HostId(1)),
+            target: crate::output_target::OutputTarget::Ble(HostId(1)),
         },
     ] {
         runtime
@@ -3905,7 +3905,7 @@ fn destination_setting_is_persisted_and_releases_current_input() {
             enabled: true,
         },
         BridgeEvent::SelectOutputTarget {
-            target: crate::OutputTarget::Ble(HostId(1)),
+            target: crate::output_target::OutputTarget::Ble(HostId(1)),
         },
     ] {
         runtime
@@ -4020,7 +4020,7 @@ fn destination_remap_releases_multiple_keyboards_in_one_report() {
             enabled: true,
         },
         BridgeEvent::SelectOutputTarget {
-            target: crate::OutputTarget::Ble(HostId(1)),
+            target: crate::output_target::OutputTarget::Ble(HostId(1)),
         },
     ] {
         runtime.handle_event::<8, 8>(event, &mut setup).unwrap();
@@ -4117,7 +4117,7 @@ fn destination_platform_metadata_does_not_interrupt_current_input() {
             enabled: true,
         },
         BridgeEvent::SelectOutputTarget {
-            target: crate::OutputTarget::Ble(HostId(1)),
+            target: crate::output_target::OutputTarget::Ble(HostId(1)),
         },
     ] {
         runtime
@@ -4208,7 +4208,7 @@ fn exercise_usb_f14_shortcut(
     let profile = attach_input_profile(&mut runtime, device_id, interface_id, 9, 0x02);
     attach_input_profile(&mut runtime, device_id, InterfaceId(3), 9, 0x08);
     let other_profile = attach_input_profile(&mut runtime, DeviceId(3), InterfaceId(4), 10, 0x02);
-    let mut owner = crate::DefaultRuntimeOwner::from_runtime(runtime);
+    let mut owner = crate::runtime::owner::DefaultRuntimeOwner::from_runtime(runtime);
     let wired_ready = || {
         RuntimeInput::DeviceUsbState(crate::interchip::UsbState {
             attached: true,
@@ -4277,7 +4277,7 @@ fn exercise_usb_f14_shortcut(
         RealtimeInput::RawEndpoint {
             device_id,
             interface_id,
-            report_id: Some(crate::ReportId(1)),
+            report_id: Some(crate::ids::ReportId(1)),
             report: crate::interchip::RawEndpointReport::new(0x81, 1, &bytes).unwrap(),
             standard: Some(standard),
         }
@@ -4410,7 +4410,7 @@ fn keyboard_shortcut_releases_old_target_and_never_forwards_trigger_chord() {
     runtime
         .handle_event::<16, 16>(
             BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(1)),
+                target: crate::output_target::OutputTarget::Ble(HostId(1)),
             },
             &mut commands,
         )
@@ -4493,7 +4493,7 @@ fn input_setting_change_releases_held_state_and_resets_the_device() {
             enabled: true,
         },
         BridgeEvent::SelectOutputTarget {
-            target: crate::OutputTarget::Ble(HostId(1)),
+            target: crate::output_target::OutputTarget::Ble(HostId(1)),
         },
     ] {
         runtime
@@ -4601,7 +4601,7 @@ fn runtime_owns_pairing_timeout_from_button_intent() {
     runtime
         .handle_input::<8, 8, 2>(
             RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(2)),
+                target: crate::output_target::OutputTarget::Ble(HostId(2)),
             }),
             &mut commands,
         )
@@ -4646,7 +4646,7 @@ fn runtime_owns_pairing_timeout_from_button_intent() {
 
 #[test]
 fn replacing_pairing_session_uses_the_new_hosts_deadline() {
-    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let mut owner = crate::runtime::owner::DefaultRuntimeOwner::new(0);
     let request = |host, now_ms| RuntimeInput::ManagementRequest {
         destination: ManagementDestination::DebugSerial,
         request: ManagementRequest {
@@ -4792,7 +4792,7 @@ fn default_runtime_capacities_cover_worst_case_target_switch_commands() {
     runtime
         .handle_default_input(
             RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(1)),
+                target: crate::output_target::OutputTarget::Ble(HostId(1)),
             }),
             &mut commands,
         )
@@ -4848,7 +4848,7 @@ fn default_runtime_capacities_cover_worst_case_target_switch_commands() {
     runtime
         .handle_default_input(
             RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(2)),
+                target: crate::output_target::OutputTarget::Ble(HostId(2)),
             }),
             &mut commands,
         )
@@ -4915,7 +4915,7 @@ fn default_runtime_capacities_cover_worst_case_target_switch_commands() {
     runtime
         .handle_default_input(
             RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(1)),
+                target: crate::output_target::OutputTarget::Ble(HostId(1)),
             }),
             &mut commands,
         )
@@ -5109,7 +5109,7 @@ fn ready_runtime() -> BridgeRuntime<2, 1> {
     runtime
         .handle_event::<8, 8>(
             BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(1)),
+                target: crate::output_target::OutputTarget::Ble(HostId(1)),
             },
             &mut commands,
         )
@@ -5164,7 +5164,7 @@ fn keyboard_input(key: KeyUsage) -> crate::input::StandardInputFrame {
 }
 
 fn wired_management_reply(
-    owner: &mut crate::DefaultRuntimeOwner,
+    owner: &mut crate::runtime::owner::DefaultRuntimeOwner,
     command: ManagementCommand,
 ) -> ManagementResponse {
     owner
@@ -5184,7 +5184,7 @@ fn wired_management_reply(
 
 #[test]
 fn eighth_host_round_trips_through_management_and_storage() {
-    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let mut owner = crate::runtime::owner::DefaultRuntimeOwner::new(0);
     let host_id = HostId(8);
     owner
         .process_input(RuntimeInput::BridgeEvent(
@@ -5199,7 +5199,7 @@ fn eighth_host_round_trips_through_management_and_storage() {
     let mut saved = owner.runtime().storage_state().unwrap();
     saved.global_settings.boot_target = 8;
     let saved = decode_storage_image(&encode_storage_image(&saved).unwrap()).unwrap();
-    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let mut owner = crate::runtime::owner::DefaultRuntimeOwner::new(0);
     owner
         .process_input(RuntimeInput::RestoreStorage(&saved))
         .unwrap();
@@ -5209,7 +5209,7 @@ fn eighth_host_round_trips_through_management_and_storage() {
     assert_eq!(status.active_host, Some(host_id));
     let upper = wired_management_reply(&mut owner, ManagementCommand::GetUpperBondState);
     let ManagementResponsePayload::UpperBondState(page) =
-        crate::ManagementResponse::decode(&upper.encode())
+        crate::management::ManagementResponse::decode(&upper.encode())
             .unwrap()
             .payload
     else {
@@ -5236,7 +5236,7 @@ fn eighth_host_round_trips_through_management_and_storage() {
 #[test]
 fn automatic_slot_writes_reject_a_replaced_bond_even_after_storage_restore() {
     let host_id = HostId(2);
-    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let mut owner = crate::runtime::owner::DefaultRuntimeOwner::new(0);
     let pair = || {
         RuntimeInput::BridgeEvent(BridgeEvent::HostSecurityChanged {
             host_id,
@@ -5245,7 +5245,7 @@ fn automatic_slot_writes_reject_a_replaced_bond_even_after_storage_restore() {
             bond: None,
         })
     };
-    let generation = |owner: &mut crate::DefaultRuntimeOwner| {
+    let generation = |owner: &mut crate::runtime::owner::DefaultRuntimeOwner| {
         let response = wired_management_reply(owner, ManagementCommand::GetBondState);
         let ManagementResponsePayload::BondState(state) = response.payload else {
             panic!("expected bond state");
@@ -5260,7 +5260,7 @@ fn automatic_slot_writes_reject_a_replaced_bond_even_after_storage_restore() {
 
     let saved = owner.runtime().storage_state().unwrap();
     let saved = decode_storage_image(&encode_storage_image(&saved).unwrap()).unwrap();
-    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let mut owner = crate::runtime::owner::DefaultRuntimeOwner::new(0);
     owner
         .process_input(RuntimeInput::RestoreStorage(&saved))
         .unwrap();
@@ -5274,7 +5274,7 @@ fn automatic_slot_writes_reject_a_replaced_bond_even_after_storage_restore() {
         .unwrap();
     assert_eq!(generation(&mut owner), None);
     let saved = owner.runtime().storage_state().unwrap();
-    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let mut owner = crate::runtime::owner::DefaultRuntimeOwner::new(0);
     owner
         .process_input(RuntimeInput::RestoreStorage(&saved))
         .unwrap();
@@ -5287,7 +5287,7 @@ fn automatic_slot_writes_reject_a_replaced_bond_even_after_storage_restore() {
             ble_host: Some(host_id),
             expected_generation: Some(first),
         },
-        ManagementCommand::SetBondHostName(crate::ManagementBondHostName::new(
+        ManagementCommand::SetBondHostName(crate::management::ManagementBondHostName::new(
             first,
             ManagementHostName::from_ascii("Stale").unwrap(),
         )),
@@ -5324,7 +5324,7 @@ fn automatic_slot_writes_reject_a_replaced_bond_even_after_storage_restore() {
 fn client_session_identifies_the_same_firmware_over_wired_and_bluetooth() {
     let device_id = [1, 2, 3, 4, 5, 6];
     let host = HostId(2);
-    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let mut owner = crate::runtime::owner::DefaultRuntimeOwner::new(0);
     owner.set_device_id(device_id);
     owner
         .process_input(RuntimeInput::BridgeEvent(
@@ -5365,12 +5365,12 @@ fn client_session_identifies_the_same_firmware_over_wired_and_bluetooth() {
     assert_eq!(wired.bond_generation, None);
     assert_eq!(ble.device_id, device_id);
     assert_eq!(ble.host_id, Some(host));
-    assert_eq!(ble.bond_generation, crate::BondGeneration::new(1));
+    assert_eq!(ble.bond_generation, crate::ids::BondGeneration::new(1));
 }
 
 #[test]
 fn automatic_host_names_are_refreshable_and_preserve_a_manual_rename() {
-    let mut owner = crate::DefaultRuntimeOwner::new(0);
+    let mut owner = crate::runtime::owner::DefaultRuntimeOwner::new(0);
     let host_id = HostId(1);
     owner
         .process_input(RuntimeInput::BridgeEvent(
@@ -5382,7 +5382,7 @@ fn automatic_host_names_are_refreshable_and_preserve_a_manual_rename() {
             },
         ))
         .unwrap();
-    let read_name = |owner: &mut crate::DefaultRuntimeOwner| {
+    let read_name = |owner: &mut crate::runtime::owner::DefaultRuntimeOwner| {
         let ManagementResponsePayload::HostInfo(info) =
             wired_management_reply(owner, ManagementCommand::GetHostInfo(host_id)).payload
         else {
@@ -5391,8 +5391,8 @@ fn automatic_host_names_are_refreshable_and_preserve_a_manual_rename() {
         info
     };
     let automatic = |name| {
-        ManagementCommand::SetBondHostName(crate::ManagementBondHostName::new(
-            crate::BondGeneration::new(1).unwrap(),
+        ManagementCommand::SetBondHostName(crate::management::ManagementBondHostName::new(
+            crate::ids::BondGeneration::new(1).unwrap(),
             ManagementHostName::from_ascii(name).unwrap(),
         ))
     };

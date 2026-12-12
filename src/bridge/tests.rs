@@ -382,7 +382,7 @@ fn wired_keyboard_led_is_cached_and_applied_only_for_wired_selection() {
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(9),
                 device_id: DeviceId(4),
-                led_output: Some(crate::KeyboardLedOutputReport::boot_keyboard()),
+                led_output: Some(crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard()),
             },
             &mut actions,
         )
@@ -419,7 +419,7 @@ fn wired_keyboard_led_is_cached_and_applied_only_for_wired_selection() {
     assert!(actions.contains(&BridgeAction::UsbSetKeyboardLeds {
         interface_id: InterfaceId(9),
         device_id: DeviceId(4),
-        led_output: crate::KeyboardLedOutputReport::boot_keyboard(),
+        led_output: crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard(),
         leds: KeyboardLedState::CAPS_LOCK,
     }));
 }
@@ -864,7 +864,7 @@ fn assert_usb_removal_releases_reports(target: OutputTarget) {
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DEVICE,
-                led_output: Some(crate::KeyboardLedOutputReport::boot_keyboard()),
+                led_output: Some(crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard()),
             },
             &mut actions,
         )
@@ -941,7 +941,7 @@ fn usb_removal_recomputes_remaining_keyboard_state_instead_of_releasing_everythi
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DeviceId(1),
-                led_output: Some(crate::KeyboardLedOutputReport::boot_keyboard()),
+                led_output: Some(crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard()),
             },
             &mut actions,
         )
@@ -951,7 +951,7 @@ fn usb_removal_recomputes_remaining_keyboard_state_instead_of_releasing_everythi
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(2),
                 device_id: DeviceId(2),
-                led_output: Some(crate::KeyboardLedOutputReport::boot_keyboard()),
+                led_output: Some(crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard()),
             },
             &mut actions,
         )
@@ -1020,7 +1020,7 @@ fn active_host_keyboard_led_write_is_applied_to_usb_hid_interface() {
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DEVICE,
-                led_output: Some(crate::KeyboardLedOutputReport::boot_keyboard()),
+                led_output: Some(crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard()),
             },
             &mut actions,
         )
@@ -1042,7 +1042,7 @@ fn active_host_keyboard_led_write_is_applied_to_usb_hid_interface() {
         &[BridgeAction::UsbSetKeyboardLeds {
             interface_id: InterfaceId(1),
             device_id: DEVICE,
-            led_output: crate::KeyboardLedOutputReport::boot_keyboard(),
+            led_output: crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard(),
             leds: KeyboardLedState::CAPS_LOCK,
         }]
     );
@@ -1057,7 +1057,7 @@ fn active_host_keyboard_led_write_is_fanned_out_to_all_connected_keyboards() {
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DEVICE,
-                led_output: Some(crate::KeyboardLedOutputReport::boot_keyboard()),
+                led_output: Some(crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard()),
             },
             &mut actions,
         )
@@ -1067,7 +1067,7 @@ fn active_host_keyboard_led_write_is_fanned_out_to_all_connected_keyboards() {
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(2),
                 device_id: DeviceId(2),
-                led_output: Some(crate::KeyboardLedOutputReport::boot_keyboard()),
+                led_output: Some(crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard()),
             },
             &mut actions,
         )
@@ -1090,13 +1090,13 @@ fn active_host_keyboard_led_write_is_fanned_out_to_all_connected_keyboards() {
             BridgeAction::UsbSetKeyboardLeds {
                 interface_id: InterfaceId(1),
                 device_id: DEVICE,
-                led_output: crate::KeyboardLedOutputReport::boot_keyboard(),
+                led_output: crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard(),
                 leds: KeyboardLedState::CAPS_LOCK,
             },
             BridgeAction::UsbSetKeyboardLeds {
                 interface_id: InterfaceId(2),
                 device_id: DeviceId(2),
-                led_output: crate::KeyboardLedOutputReport::boot_keyboard(),
+                led_output: crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard(),
                 leds: KeyboardLedState::CAPS_LOCK,
             },
         ]
@@ -1112,7 +1112,7 @@ fn inactive_host_keyboard_led_write_is_stored_but_not_applied_until_target_switc
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DEVICE,
-                led_output: Some(crate::KeyboardLedOutputReport::boot_keyboard()),
+                led_output: Some(crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard()),
             },
             &mut actions,
         )
@@ -1147,7 +1147,7 @@ fn inactive_host_keyboard_led_write_is_stored_but_not_applied_until_target_switc
             .contains(&BridgeAction::UsbSetKeyboardLeds {
                 interface_id: InterfaceId(1),
                 device_id: DEVICE,
-                led_output: crate::KeyboardLedOutputReport::boot_keyboard(),
+                led_output: crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard(),
                 leds: KeyboardLedState::NUM_LOCK | KeyboardLedState::CAPS_LOCK,
             })
     );
@@ -1162,7 +1162,7 @@ fn target_switch_applies_all_off_when_host_has_no_stored_led_state() {
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DEVICE,
-                led_output: Some(crate::KeyboardLedOutputReport::boot_keyboard()),
+                led_output: Some(crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard()),
             },
             &mut actions,
         )
@@ -1185,7 +1185,7 @@ fn target_switch_applies_all_off_when_host_has_no_stored_led_state() {
             .contains(&BridgeAction::UsbSetKeyboardLeds {
                 interface_id: InterfaceId(1),
                 device_id: DEVICE,
-                led_output: crate::KeyboardLedOutputReport::boot_keyboard(),
+                led_output: crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard(),
                 leds: KeyboardLedState::empty(),
             })
     );
@@ -1200,7 +1200,7 @@ fn removing_one_keyboard_keeps_led_fanout_for_remaining_keyboards() {
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DEVICE,
-                led_output: Some(crate::KeyboardLedOutputReport::boot_keyboard()),
+                led_output: Some(crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard()),
             },
             &mut actions,
         )
@@ -1210,7 +1210,7 @@ fn removing_one_keyboard_keeps_led_fanout_for_remaining_keyboards() {
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(2),
                 device_id: DeviceId(2),
-                led_output: Some(crate::KeyboardLedOutputReport::boot_keyboard()),
+                led_output: Some(crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard()),
             },
             &mut actions,
         )
@@ -1242,7 +1242,7 @@ fn removing_one_keyboard_keeps_led_fanout_for_remaining_keyboards() {
         &[BridgeAction::UsbSetKeyboardLeds {
             interface_id: InterfaceId(1),
             device_id: DEVICE,
-            led_output: crate::KeyboardLedOutputReport::boot_keyboard(),
+            led_output: crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard(),
             leds: KeyboardLedState::NUM_LOCK,
         }]
     );
@@ -1257,7 +1257,7 @@ fn ble_keyboard_led_output_write_drives_usb_led_action() {
             BridgeEvent::UsbHidInterfaceConnected {
                 interface_id: InterfaceId(1),
                 device_id: DEVICE,
-                led_output: Some(crate::KeyboardLedOutputReport::boot_keyboard()),
+                led_output: Some(crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard()),
             },
             &mut actions,
         )
@@ -1272,7 +1272,7 @@ fn ble_keyboard_led_output_write_drives_usb_led_action() {
         &[BridgeAction::UsbSetKeyboardLeds {
             interface_id: InterfaceId(1),
             device_id: DEVICE,
-            led_output: crate::KeyboardLedOutputReport::boot_keyboard(),
+            led_output: crate::usb_hid::output::KeyboardLedOutputReport::boot_keyboard(),
             leds: KeyboardLedState::CAPS_LOCK,
         }]
     );
@@ -1539,7 +1539,7 @@ fn storage_state_snapshot_contains_bond_cccd_and_last_active_host() {
     assert_eq!(
         snapshot.hosts(),
         &[StoredHostProfile {
-            bond_generation: crate::BondGeneration::new(1),
+            bond_generation: crate::ids::BondGeneration::new(1),
             automatic_name: false,
             host_id: HOST_A,
             bonded: true,

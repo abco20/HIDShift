@@ -216,7 +216,10 @@ impl<
 
     #[cold]
     #[inline(never)]
-    fn dispatch_shortcut(&mut self, target: crate::OutputTarget) -> Result<(), RuntimeOwnerError> {
+    fn dispatch_shortcut(
+        &mut self,
+        target: crate::output_target::OutputTarget,
+    ) -> Result<(), RuntimeOwnerError> {
         self.control_commands.clear();
         self.runtime
             .handle_shortcut_target_switch::<COMMANDS, ACTIONS>(
@@ -289,7 +292,11 @@ mod tests {
                 1536,
             ),
             ("RuntimeInputMessage", size_of::<RuntimeInputMessage>(), 320),
-            ("ControlMessage", size_of::<crate::ControlMessage>(), 280),
+            (
+                "ControlMessage",
+                size_of::<crate::runtime::message::ControlMessage>(),
+                280,
+            ),
             ("RealtimeInput", size_of::<RealtimeInput>(), 128),
             ("RuntimeCommand", size_of::<RuntimeCommand>(), 320),
             ("StorageTaskCommand", size_of::<StorageTaskCommand>(), 8),
@@ -309,12 +316,12 @@ mod tests {
     }
 
     use super::*;
-    use crate::UsbHostTaskCommand;
     use crate::ble::BleHidAttribute;
     use crate::bridge::{BridgeError, BridgeEvent, BridgeStatus};
     use crate::ids::{DeviceId, HostId, InterfaceId};
     use crate::input::KeyboardLedState;
     use crate::reports::ReportKind;
+    use crate::runtime::UsbHostTaskCommand;
     use crate::storage::StorageState;
     use crate::usb_hid::output::KeyboardLedOutputReport;
 
@@ -347,7 +354,7 @@ mod tests {
 
         let queues = owner
             .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(1)),
+                target: crate::output_target::OutputTarget::Ble(HostId(1)),
             }))
             .unwrap();
         assert_eq!(queues.storage.len(), 1);
@@ -494,7 +501,7 @@ mod tests {
 
         let err = owner
             .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(1)),
+                target: crate::output_target::OutputTarget::Ble(HostId(1)),
             }))
             .unwrap_err();
 
@@ -512,7 +519,7 @@ mod tests {
         assert!(matches!(
             action_limited.process_input(RuntimeInput::BridgeEvent(
                 BridgeEvent::SelectOutputTarget {
-                    target: crate::OutputTarget::Ble(HostId(1))
+                    target: crate::output_target::OutputTarget::Ble(HostId(1))
                 }
             )),
             Err(RuntimeOwnerError::Runtime(RuntimeError::Bridge(
@@ -526,7 +533,7 @@ mod tests {
         assert_eq!(
             command_limited.process_input(RuntimeInput::BridgeEvent(
                 BridgeEvent::SelectOutputTarget {
-                    target: crate::OutputTarget::Ble(HostId(1))
+                    target: crate::output_target::OutputTarget::Ble(HostId(1))
                 }
             )),
             Err(RuntimeOwnerError::Runtime(RuntimeError::CommandCapacity))
@@ -551,7 +558,7 @@ mod tests {
         let mut usb_limited = RuntimeOwner::<2, 1, 16, 16, 2, 16, 0, 16, 16>::new(0);
         usb_limited
             .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(1)),
+                target: crate::output_target::OutputTarget::Ble(HostId(1)),
             }))
             .unwrap();
         let before = usb_limited.clone();
@@ -572,7 +579,7 @@ mod tests {
         let mut setup = RuntimeOwner::<2, 1, 16, 16, 2, 16, 16, 16, 16>::new(0);
         for event in [
             BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(1)),
+                target: crate::output_target::OutputTarget::Ble(HostId(1)),
             },
             BridgeEvent::HostConnected { host_id: HostId(1) },
             BridgeEvent::HostSecurityChanged {
@@ -654,9 +661,9 @@ mod tests {
             let mut storage = StorageState::new(22);
             storage.last_active_host = Some(HostId(2));
             storage
-                .push_host(crate::StoredHostProfile {
+                .push_host(crate::storage::StoredHostProfile {
                     host_id: HostId(2),
-                    ..crate::StoredHostProfile::empty()
+                    ..crate::storage::StoredHostProfile::empty()
                 })
                 .unwrap();
             storage
@@ -683,7 +690,7 @@ mod tests {
         let mut owner = TestOwner::new(0);
         owner
             .process_input(RuntimeInput::BridgeEvent(BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(1)),
+                target: crate::output_target::OutputTarget::Ble(HostId(1)),
             }))
             .unwrap();
         owner

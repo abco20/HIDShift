@@ -16,7 +16,7 @@ const EXTENDED_FUNCTION_KEY_CHOICES: &[(u8, &str)] = &[
 ];
 
 fn shortcut_label(packed: u16, locale: Locale) -> String {
-    let Some(shortcut) = hidshift::KeyboardShortcut::from_packed(packed) else {
+    let Some(shortcut) = hidshift::settings::KeyboardShortcut::from_packed(packed) else {
         return text(locale, "未設定", "Unassigned").into();
     };
     if !shortcut.is_enabled() {
@@ -24,16 +24,24 @@ fn shortcut_label(packed: u16, locale: Locale) -> String {
     }
     let mut parts = Vec::new();
     let bits = shortcut.modifiers;
-    if bits.intersects(hidshift::ModifierState::LEFT_CTRL | hidshift::ModifierState::RIGHT_CTRL) {
+    if bits.intersects(
+        hidshift::input::ModifierState::LEFT_CTRL | hidshift::input::ModifierState::RIGHT_CTRL,
+    ) {
         parts.push("Ctrl".to_string());
     }
-    if bits.intersects(hidshift::ModifierState::LEFT_SHIFT | hidshift::ModifierState::RIGHT_SHIFT) {
+    if bits.intersects(
+        hidshift::input::ModifierState::LEFT_SHIFT | hidshift::input::ModifierState::RIGHT_SHIFT,
+    ) {
         parts.push("Shift".to_string());
     }
-    if bits.intersects(hidshift::ModifierState::LEFT_ALT | hidshift::ModifierState::RIGHT_ALT) {
+    if bits.intersects(
+        hidshift::input::ModifierState::LEFT_ALT | hidshift::input::ModifierState::RIGHT_ALT,
+    ) {
         parts.push("Alt".to_string());
     }
-    if bits.intersects(hidshift::ModifierState::LEFT_GUI | hidshift::ModifierState::RIGHT_GUI) {
+    if bits.intersects(
+        hidshift::input::ModifierState::LEFT_GUI | hidshift::input::ModifierState::RIGHT_GUI,
+    ) {
         parts.push("Meta".to_string());
     }
     parts.push(hidshift_manager_ui::keyboard_usage_label(shortcut.key));
@@ -137,7 +145,7 @@ mod tests {
 
     #[test]
     fn usage_choices_have_friendly_labels_and_unique_values() {
-        for descriptor in hidshift::SETTING_DESCRIPTORS
+        for descriptor in hidshift::settings::SETTING_DESCRIPTORS
             .iter()
             .filter(|item| item.kind == SettingValueKind::HidUsage)
         {
@@ -157,7 +165,7 @@ mod tests {
 
     #[test]
     fn keyboard_usage_choices_include_extended_function_keys() {
-        let descriptor = hidshift::SETTING_DESCRIPTORS
+        let descriptor = hidshift::settings::SETTING_DESCRIPTORS
             .iter()
             .find(|item| item.id == SettingId::RemapFromUsage)
             .unwrap();
@@ -170,7 +178,7 @@ mod tests {
 
     #[test]
     fn keyboard_usage_choices_include_caps_lock_and_modifiers_in_both_locales() {
-        let descriptor = hidshift::setting_descriptor(SettingId::RemapFromUsage);
+        let descriptor = hidshift::settings::setting_descriptor(SettingId::RemapFromUsage);
         let japanese = usage_choices(descriptor, Locale::Ja);
         let english = usage_choices(descriptor, Locale::En);
 
@@ -372,7 +380,7 @@ pub(super) fn setting_copy(
 
 pub(super) fn choice_label(
     id: SettingId,
-    choice: hidshift::SettingChoice,
+    choice: hidshift::settings::SettingChoice,
     locale: Locale,
 ) -> &'static str {
     if locale == Locale::Ja {

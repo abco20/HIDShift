@@ -1,6 +1,7 @@
 use hidshift::{
-    HOST_SLOT_MIN, HostId, InputProfileId, ManagementOutputTargetStatus, ManagementStatus,
-    ManagementUsbDevice,
+    ids::{HOST_SLOT_MIN, HostId},
+    input_profile::InputProfileId,
+    management::{ManagementOutputTargetStatus, ManagementStatus, ManagementUsbDevice},
 };
 
 pub fn host_index(host: HostId) -> Option<usize> {

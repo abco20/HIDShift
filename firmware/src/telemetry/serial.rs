@@ -189,7 +189,7 @@ pub async fn mirror_e2e_task(
                         sender
                             .send(ControlMessage::MirrorCandidateRegistered {
                                 candidate: MirrorCandidateId(0),
-                                stable_id: hidshift::MirrorStableId::synthetic(
+                                stable_id: hidshift::output_target::MirrorStableId::synthetic(
                                     metadata.profile_hash,
                                 ),
                                 profile_hash: Some(metadata.profile_hash),
@@ -219,7 +219,7 @@ pub async fn mirror_e2e_task(
                 sender
                     .send(ControlMessage::MirrorCandidateRegistered {
                         candidate: MirrorCandidateId(0),
-                        stable_id: hidshift::MirrorStableId::synthetic(0),
+                        stable_id: hidshift::output_target::MirrorStableId::synthetic(0),
                         profile_hash: None,
                         synthetic: true,
                         source_device: None,

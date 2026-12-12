@@ -3,6 +3,7 @@
 //! This protocol deliberately enters at the normalized input-frame boundary. It
 //! does not pretend to test USB enumeration or HID descriptor parsing.
 
+use crate::checksum::crc16_ccitt_false;
 use crate::ids::{DeviceId, InterfaceId};
 use crate::input::{
     ConsumerFrame, ConsumerUsage, InputFrame, KeyUsage, KeyboardFrame, ModifierState, MouseButtons,
@@ -19,7 +20,7 @@ pub const E2E_PROBE_BLE_ADDRESS_RAW: [u8; 6] = [0x01, 0xe2, 0xe2, 0xe2, 0xe2, 0x
 pub fn pairing_peer_allowed(
     host: crate::ids::HostId,
     linux_only: bool,
-    peer: crate::BlePeerIdentity,
+    peer: crate::ble::connection::BlePeerIdentity,
     linux_address: Option<[u8; 6]>,
 ) -> bool {
     use crate::storage::StoredAddressKind;
@@ -536,10 +537,6 @@ const fn hex_digit(value: u8) -> u8 {
     }
 }
 
-pub fn crc16_ccitt_false(bytes: &[u8]) -> u16 {
-    crate::checksum::crc16_ccitt_false(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -742,7 +739,7 @@ mod tests {
     fn pairing_admits_only_e2e_receivers_with_the_expected_address_kind() {
         use crate::ids::HostId;
         use crate::storage::StoredAddressKind::{Public, Random};
-        let peer = |peer_address, peer_address_kind| crate::BlePeerIdentity {
+        let peer = |peer_address, peer_address_kind| crate::ble::connection::BlePeerIdentity {
             peer_address,
             peer_address_kind,
             peer_irk: None,

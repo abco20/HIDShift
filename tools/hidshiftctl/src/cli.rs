@@ -2,7 +2,10 @@ use std::error::Error;
 
 use clap::{ArgGroup, Parser, Subcommand};
 use hidshift::{
-    HostId, ManagementCommand, ManagementOutputTarget, MirrorCandidateId, setting_by_key,
+    ids::HostId,
+    management::{ManagementCommand, ManagementOutputTarget},
+    output_target::MirrorCandidateId,
+    settings::setting_by_key,
 };
 
 use crate::settings::{parse_cli_setting_value, unknown_setting_message};
@@ -103,7 +106,7 @@ enum CommandArgs {
     #[command(hide = true)]
     /// 入力の送信先を切り替え
     Select {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     #[command(hide = true)]
@@ -121,7 +124,7 @@ enum CommandArgs {
     #[command(hide = true)]
     /// 新しいPCやスマートフォンのペアリングを開始
     Pair {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     #[command(hide = true)]
@@ -130,37 +133,37 @@ enum CommandArgs {
     #[command(hide = true)]
     /// スロットに登録された機器を削除
     Forget {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     #[command(hide = true)]
     /// 接続を切断し、再接続を一時停止
     Disconnect {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     #[command(hide = true)]
     /// 再接続の一時停止を解除して接続を開始
     Connect {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     #[command(hide = true)]
     /// スロットの機器名と状態を表示
     Info {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     #[command(hide = true)]
     /// スロットの最終接続情報を表示
     Timing {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     #[command(hide = true)]
     /// スロットの表示名を変更（空文字列で自動名に戻す）
     Name {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         slot: u8,
         name: String,
     },
@@ -178,34 +181,34 @@ enum DestinationArgs {
     List,
     /// 入力の送信先を選択
     Select {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         id: u8,
     },
     /// 新しい接続先のペアリングを開始
     Add {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         id: u8,
     },
     /// ペアリングを中止
     Cancel,
     /// 登録を解除
     Forget {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         id: u8,
     },
     /// 接続を切断し、再接続を一時停止
     Disconnect {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         id: u8,
     },
     /// 再接続の一時停止を解除して接続を開始
     Connect {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         id: u8,
     },
     /// 表示名を変更
     Rename {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         id: u8,
         name: String,
     },
@@ -239,7 +242,7 @@ enum WiredArgs {
     Status,
     /// BLEスロットを有線USBと紐づける。スロット省略時は現在の紐づけを表示
     Link {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         slot: Option<u8>,
     },
     /// 有線USBとBLEスロットの紐づけを解除
@@ -258,7 +261,7 @@ enum TargetArgs {
     Usb,
     /// BLE Host slotを選択
     Ble {
-        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::HOST_SLOT_MAX as i64))]
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=hidshift::ids::HOST_SLOT_MAX as i64))]
         slot: u8,
     },
     /// 選択中・稼働中の出力先とReady状態を表示
@@ -339,7 +342,7 @@ where
             DestinationArgs::Rename { id, name } => {
                 CliCommand::Request(ManagementCommand::SetHostName {
                     host_id: HostId(id),
-                    name: hidshift::ManagementHostName::from_ascii(&name)
+                    name: hidshift::management::ManagementHostName::from_ascii(&name)
                         .map_err(|_| "name must be at most 12 printable ASCII characters")?,
                 })
             }
@@ -387,7 +390,7 @@ where
                 ManagementOutputTarget::Wired,
             )),
             TargetArgs::Ble { slot } => CliCommand::Request(ManagementCommand::SelectOutputTarget(
-                ManagementOutputTarget::Ble(hidshift::HostId(slot)),
+                ManagementOutputTarget::Ble(hidshift::ids::HostId(slot)),
             )),
             TargetArgs::Status => CliCommand::Request(ManagementCommand::GetOutputTargetStatus),
         },
@@ -400,11 +403,11 @@ where
             MirrorArgs::Status => CliCommand::Request(ManagementCommand::GetOutputTargetStatus),
         },
         CommandArgs::Pair { slot } => {
-            CliCommand::Request(ManagementCommand::StartPairing(hidshift::HostId(slot)))
+            CliCommand::Request(ManagementCommand::StartPairing(hidshift::ids::HostId(slot)))
         }
         CommandArgs::PairCancel => CliCommand::Request(ManagementCommand::CancelPairing),
         CommandArgs::Forget { slot } => {
-            CliCommand::Request(ManagementCommand::ForgetHost(hidshift::HostId(slot)))
+            CliCommand::Request(ManagementCommand::ForgetHost(hidshift::ids::HostId(slot)))
         }
         CommandArgs::Disconnect { slot } => {
             CliCommand::Request(ManagementCommand::DisconnectHost(HostId(slot)))
@@ -413,14 +416,14 @@ where
             CliCommand::Request(ManagementCommand::ConnectHost(HostId(slot)))
         }
         CommandArgs::Info { slot } => {
-            CliCommand::Request(ManagementCommand::GetHostInfo(hidshift::HostId(slot)))
+            CliCommand::Request(ManagementCommand::GetHostInfo(hidshift::ids::HostId(slot)))
         }
-        CommandArgs::Timing { slot } => {
-            CliCommand::Request(ManagementCommand::GetHostTiming(hidshift::HostId(slot)))
-        }
+        CommandArgs::Timing { slot } => CliCommand::Request(ManagementCommand::GetHostTiming(
+            hidshift::ids::HostId(slot),
+        )),
         CommandArgs::Name { slot, name } => CliCommand::Request(ManagementCommand::SetHostName {
-            host_id: hidshift::HostId(slot),
-            name: hidshift::ManagementHostName::from_ascii(&name)
+            host_id: hidshift::ids::HostId(slot),
+            name: hidshift::management::ManagementHostName::from_ascii(&name)
                 .map_err(|_| "名前は半角12文字以内で入力してください")?,
         }),
         CommandArgs::Settings { command } => match command {
@@ -488,8 +491,8 @@ mod tests {
             Arguments {
                 transport: Transport::Ble(None),
                 command: CliCommand::Request(ManagementCommand::SetHostName {
-                    host_id: hidshift::HostId(2),
-                    name: hidshift::ManagementHostName::from_ascii("Work PC").unwrap(),
+                    host_id: hidshift::ids::HostId(2),
+                    name: hidshift::management::ManagementHostName::from_ascii("Work PC").unwrap(),
                 }),
                 json: false,
             }
@@ -577,7 +580,7 @@ mod tests {
                 .unwrap()
                 .command,
             CliCommand::Request(ManagementCommand::SelectOutputTarget(
-                ManagementOutputTarget::Ble(hidshift::HostId(4))
+                ManagementOutputTarget::Ble(hidshift::ids::HostId(4))
             ))
         );
         assert_eq!(

@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 anyhow = "1.0.100"
 clap = { version = "4.5.54", features = ["derive"] }
-hidshift = { path = "../.." }
+hidshift = { path = "../..", features = ["hardware-e2e"] }
 hidshift-client = { path = "../../tools/hidshift-client", features = ["debug-serial"] }
 libc = "0.2.180"
 serde = { version = "1.0.228", features = ["derive"] }

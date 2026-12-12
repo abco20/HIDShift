@@ -1,5 +1,6 @@
 use hidshift::{
-    HOST_SLOT_MIN, HostId, ManagementCommand, ManagementOutputTargetStatus, ManagementStatus,
+    ids::{HOST_SLOT_MIN, HostId},
+    management::{ManagementCommand, ManagementOutputTargetStatus, ManagementStatus},
 };
 use hidshift_client::host_index;
 use hidshift_manager_ui::{DestinationId, DestinationRoute, LocalComputer, ready_destinations};
@@ -12,7 +13,7 @@ pub struct TraySnapshot<'a> {
     pub connection_revision: u64,
     pub status: Option<ManagementStatus>,
     pub output: Option<ManagementOutputTargetStatus>,
-    pub host_names: &'a [Option<String>; hidshift::HOST_SLOT_COUNT],
+    pub host_names: &'a [Option<String>; hidshift::ids::HOST_SLOT_COUNT],
     pub computer: &'a LocalComputer,
 }
 
@@ -55,7 +56,7 @@ pub fn update(app: &tauri::AppHandle, state: TraySnapshot<'_>) {
 pub(crate) fn ready_destination_items(
     status: ManagementStatus,
     output: ManagementOutputTargetStatus,
-    host_names: &[Option<String>; hidshift::HOST_SLOT_COUNT],
+    host_names: &[Option<String>; hidshift::ids::HOST_SLOT_COUNT],
     computer: &LocalComputer,
 ) -> impl Iterator<Item = (String, String, bool)> {
     let names = core::array::from_fn(|index| host_names[index].clone().unwrap_or_default());
@@ -104,7 +105,7 @@ pub(crate) fn ready_destination_items(
 
 pub(crate) fn host_connection_items(
     status: ManagementStatus,
-    names: &[Option<String>; hidshift::HOST_SLOT_COUNT],
+    names: &[Option<String>; hidshift::ids::HOST_SLOT_COUNT],
     connection_revision: u64,
 ) -> Vec<(String, String)> {
     status

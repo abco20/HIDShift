@@ -574,7 +574,7 @@ mod tests {
         bridge
             .handle_event(
                 BridgeEvent::SelectOutputTarget {
-                    target: crate::OutputTarget::Ble(HOST),
+                    target: crate::output_target::OutputTarget::Ble(HOST),
                 },
                 &mut actions,
             )

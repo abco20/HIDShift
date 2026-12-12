@@ -8,10 +8,10 @@ use std::error::Error;
 use std::fs;
 use std::time::{Duration, Instant};
 
-use hidshift::ManagementOutputTargetStatus;
 use hidshift::e2e::{E2eCommand, E2ePacket};
 use hidshift::fallback::{FALLBACK_USB_PRODUCT_ID, FALLBACK_USB_VENDOR_ID};
 use hidshift::ids::HostId;
+use hidshift::management::ManagementOutputTargetStatus;
 use hidshift::management::{ManagementCommand, ManagementOutputTarget};
 use hidshift_client::ManagementClient;
 use serialport::SerialPort;

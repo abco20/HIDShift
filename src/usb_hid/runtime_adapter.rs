@@ -85,7 +85,7 @@ mod tests {
                 enabled: true,
             },
             crate::bridge::BridgeEvent::SelectOutputTarget {
-                target: crate::OutputTarget::Ble(HostId(1)),
+                target: crate::output_target::OutputTarget::Ble(HostId(1)),
             },
         ] {
             runtime

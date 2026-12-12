@@ -1,8 +1,12 @@
 use std::path::PathBuf;
 
 use hidshift::{
-    HostPlatform, ManagementOutputTarget, ManagementOutputTargetStatus, ManagementStatus,
-    ManagementUsbPresentationKind, OutputTargetAvailability,
+    key_mapping::HostPlatform,
+    management::{
+        ManagementOutputTarget, ManagementOutputTargetStatus, ManagementStatus,
+        ManagementUsbPresentationKind,
+    },
+    output_target::OutputTargetAvailability,
 };
 use hidshift_manager_ui::{
     DestinationRoute, LocalComputer, LocalComputerIdentity, LocalComputerMetadata,
@@ -49,11 +53,11 @@ pub struct CompanionSnapshot {
     pub revision: u64,
     pub management_revision: u64,
     pub connection_revision: u64,
-    pub status: Option<[u8; hidshift::MANAGEMENT_RESPONSE_LEN]>,
-    pub upper_bonds: Option<[u8; hidshift::MANAGEMENT_RESPONSE_LEN]>,
-    pub bond_state: Option<[u8; hidshift::MANAGEMENT_RESPONSE_LEN]>,
-    pub output_status: Option<[u8; hidshift::MANAGEMENT_RESPONSE_LEN]>,
-    pub host_names: [Option<String>; hidshift::HOST_SLOT_COUNT],
+    pub status: Option<[u8; hidshift::management::MANAGEMENT_RESPONSE_LEN]>,
+    pub upper_bonds: Option<[u8; hidshift::management::MANAGEMENT_RESPONSE_LEN]>,
+    pub bond_state: Option<[u8; hidshift::management::MANAGEMENT_RESPONSE_LEN]>,
+    pub output_status: Option<[u8; hidshift::management::MANAGEMENT_RESPONSE_LEN]>,
+    pub host_names: [Option<String>; hidshift::ids::HOST_SLOT_COUNT],
     pub connection_kind: NativeConnectionKind,
     pub connection_label: String,
     pub computer: LocalComputerSnapshot,
@@ -173,17 +177,17 @@ pub const fn host_platform_for_target_os(target_os: &str) -> HostPlatform {
     }
 }
 
-pub fn firmware_host_name(name: &str) -> Option<hidshift::ManagementHostName> {
+pub fn firmware_host_name(name: &str) -> Option<hidshift::management::ManagementHostName> {
     let mut normalized = String::new();
     let mut replacing = false;
     for character in name.trim().chars() {
         if character.is_ascii_graphic() || character == ' ' {
-            if normalized.len() >= hidshift::MANAGEMENT_HOST_NAME_LEN {
+            if normalized.len() >= hidshift::management::MANAGEMENT_HOST_NAME_LEN {
                 break;
             }
             normalized.push(character);
             replacing = false;
-        } else if !replacing && normalized.len() < hidshift::MANAGEMENT_HOST_NAME_LEN {
+        } else if !replacing && normalized.len() < hidshift::management::MANAGEMENT_HOST_NAME_LEN {
             normalized.push('-');
             replacing = true;
         }
@@ -192,7 +196,7 @@ pub fn firmware_host_name(name: &str) -> Option<hidshift::ManagementHostName> {
     if normalized.is_empty() {
         None
     } else {
-        hidshift::ManagementHostName::from_ascii(normalized).ok()
+        hidshift::management::ManagementHostName::from_ascii(normalized).ok()
     }
 }
 
@@ -236,7 +240,7 @@ fn preference_path(app: &tauri::AppHandle) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hidshift::HostId;
+    use hidshift::ids::HostId;
 
     fn output_status(
         selected: ManagementOutputTarget,

@@ -1,4 +1,4 @@
-use hidshift::{SETTING_DESCRIPTORS, SettingDescriptor, SettingId, SettingTarget};
+use hidshift::settings::{SETTING_DESCRIPTORS, SettingDescriptor, SettingId, SettingTarget};
 
 use SettingId::*;
 

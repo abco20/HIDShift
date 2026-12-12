@@ -2,10 +2,14 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use hidshift::{
-    BondGeneration, HostId, ManagementBondHostName, ManagementBondState, ManagementClientSession,
-    ManagementCommand, ManagementHostName, ManagementResponse,
-    ManagementResponsePayload as Payload, ManagementResult, ManagementStatus, OutputTarget,
-    SettingId, SettingTarget,
+    ids::{BondGeneration, HostId},
+    management::{
+        ManagementBondHostName, ManagementBondState, ManagementClientSession, ManagementCommand,
+        ManagementHostName, ManagementResponse, ManagementResponsePayload as Payload,
+        ManagementResult, ManagementStatus,
+    },
+    output_target::OutputTarget,
+    settings::{SettingId, SettingTarget},
 };
 use tokio::time::Instant;
 
@@ -251,7 +255,7 @@ impl ComputerSync {
             (GetSchema, Payload::Schema(schema)) => {
                 self.extended = schema.has_upper_bond_page();
                 self.supported = schema.capabilities
-                    & hidshift::MANAGEMENT_CAPABILITY_GUARDED_COMPUTER_SYNC
+                    & hidshift::management::MANAGEMENT_CAPABILITY_GUARDED_COMPUTER_SYNC
                     != 0;
                 self.settings_schema_matches = schema.matches_settings_schema();
                 if self.supported {
@@ -491,7 +495,7 @@ mod tests {
         complete_ok(
             sync,
             ManagementCommand::GetSchema,
-            Payload::Schema(hidshift::ManagementSchema {
+            Payload::Schema(hidshift::management::ManagementSchema {
                 version: hidshift::settings::SETTINGS_SCHEMA_VERSION,
                 setting_count: hidshift::settings::SETTING_COUNT as u8,
                 history_capacity: 0,
@@ -504,7 +508,7 @@ mod tests {
                 firmware_major: 0,
                 firmware_minor: 0,
                 firmware_patch: 0,
-                capabilities: hidshift::MANAGEMENT_CAPABILITY_GUARDED_COMPUTER_SYNC,
+                capabilities: hidshift::management::MANAGEMENT_CAPABILITY_GUARDED_COMPUTER_SYNC,
             }),
             context,
             now,
@@ -606,11 +610,11 @@ mod tests {
         complete_ok(
             &mut sync,
             ManagementCommand::GetHostInfo(SLOT),
-            Payload::HostInfo(hidshift::ManagementHostInfo {
+            Payload::HostInfo(hidshift::management::ManagementHostInfo {
                 host_id: SLOT,
                 name: ManagementHostName::from_ascii("Manual").unwrap(),
                 name_source: 2,
-                status: hidshift::ManagementHostStatus::empty(),
+                status: hidshift::management::ManagementHostStatus::empty(),
             }),
             context,
             now,
@@ -619,7 +623,7 @@ mod tests {
         complete_ok(
             &mut sync,
             platform_read(target),
-            Payload::Setting(hidshift::ManagementSetting {
+            Payload::Setting(hidshift::management::ManagementSetting {
                 id: SettingId::DestinationPlatform,
                 target: SettingTarget::Destination(target),
                 value: context.platform,

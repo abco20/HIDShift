@@ -1,10 +1,13 @@
 use std::rc::Rc;
 
 use hidshift::{
-    HostId, ManagementCommand, ManagementDiagnostics, ManagementHistoryEvent, ManagementHostTiming,
-    ManagementMirrorCandidate, ManagementOutputTargetStatus, ManagementResponse,
-    ManagementResponsePayload, ManagementResult, ManagementSchema, ManagementStatus, SettingId,
-    SettingTarget,
+    ids::HostId,
+    management::{
+        ManagementCommand, ManagementDiagnostics, ManagementHistoryEvent, ManagementHostTiming,
+        ManagementMirrorCandidate, ManagementOutputTargetStatus, ManagementResponse,
+        ManagementResponsePayload, ManagementResult, ManagementSchema, ManagementStatus,
+    },
+    settings::{SettingId, SettingTarget},
 };
 use hidshift_client::{ManagementCache, ManagementEventTracker, UsbInputIdentity};
 use leptos::prelude::*;
@@ -66,9 +69,9 @@ pub(crate) struct AppState {
     pub status: RwSignal<Option<ManagementStatus>>,
     pub summary_failed: RwSignal<bool>,
     schema_failed: RwSignal<bool>,
-    pub names: RwSignal<[String; hidshift::HOST_SLOT_COUNT]>,
-    hosts_loaded: RwSignal<[bool; hidshift::HOST_SLOT_COUNT]>,
-    pub timings: RwSignal<[Option<ManagementHostTiming>; hidshift::HOST_SLOT_COUNT]>,
+    pub names: RwSignal<[String; hidshift::ids::HOST_SLOT_COUNT]>,
+    hosts_loaded: RwSignal<[bool; hidshift::ids::HOST_SLOT_COUNT]>,
+    pub timings: RwSignal<[Option<ManagementHostTiming>; hidshift::ids::HOST_SLOT_COUNT]>,
     pub usb_devices: RwSignal<Vec<UsbDeviceView>>,
     pub diagnostics: RwSignal<Option<ManagementDiagnostics>>,
     pub history: RwSignal<Vec<ManagementHistoryEvent>>,
@@ -112,8 +115,8 @@ impl AppState {
             summary_failed: RwSignal::new(false),
             schema_failed: RwSignal::new(false),
             names: RwSignal::new(core::array::from_fn(|_| String::new())),
-            hosts_loaded: RwSignal::new([false; hidshift::HOST_SLOT_COUNT]),
-            timings: RwSignal::new([None; hidshift::HOST_SLOT_COUNT]),
+            hosts_loaded: RwSignal::new([false; hidshift::ids::HOST_SLOT_COUNT]),
+            timings: RwSignal::new([None; hidshift::ids::HOST_SLOT_COUNT]),
             usb_devices: RwSignal::new(Vec::new()),
             diagnostics: RwSignal::new(None),
             history: RwSignal::new(Vec::new()),
@@ -184,7 +187,7 @@ impl AppState {
                 match command {
                     ManagementCommand::ForgetHost(host) => {
                         state.clear_target(SettingTarget::Destination(
-                            hidshift::OutputTarget::Ble(host),
+                            hidshift::output_target::OutputTarget::Ble(host),
                         ));
                     }
                     ManagementCommand::SetMirrorTarget(_)
@@ -224,8 +227,9 @@ impl AppState {
         self.output_status.set(None);
         self.cache.set(ManagementCache::default());
         self.names.set(Default::default());
-        self.hosts_loaded.set([false; hidshift::HOST_SLOT_COUNT]);
-        self.timings.set([None; hidshift::HOST_SLOT_COUNT]);
+        self.hosts_loaded
+            .set([false; hidshift::ids::HOST_SLOT_COUNT]);
+        self.timings.set([None; hidshift::ids::HOST_SLOT_COUNT]);
         self.usb_devices.set(Vec::new());
         self.mirror_candidates.set(Vec::new());
         self.diagnostics.set(None);

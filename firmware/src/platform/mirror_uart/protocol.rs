@@ -23,10 +23,10 @@ use hidshift::interchip::{
     ReliableSender, StandardOutputReport, UsbState,
 };
 use hidshift::management::ManagementResult;
+use hidshift::management::{ManagementDestination, ManagementRequest};
 use hidshift::output_target::OutputTargetAvailability;
 use hidshift::runtime::DeviceTaskCommand;
 use hidshift::runtime::message::ControlMessage;
-use hidshift::{ManagementDestination, ManagementRequest};
 
 pub(super) struct HostLink {
     pub(super) sender: ReliableSender,
