@@ -1,5 +1,5 @@
-use super::connection::BleConnectionTaskSlot;
 use super::gatt::Server;
+use super::session::BleConnectionTaskSlot;
 use super::{BLE_CONNECTIONS_MAX, MANAGEMENT_NOTIFY_TIMEOUT_MS};
 use crate::channels::BleControlReceiver;
 use crate::{notification_queue, telemetry};
@@ -78,7 +78,7 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
             }
             // SMP snapshots the bondable flag when it starts. Closing the
             // pairing window must also end an unfinished pairing exchange.
-            if connection_slots[slot_index].pairing_candidate
+            if connection_slots[slot_index].gatt.pairing_candidate
                 || matches!(command, BleTaskCommand::ClearBond { .. })
             {
                 connection_slots[slot_index].request_disconnect(BleDisconnectSource::LocalRequest);
@@ -173,7 +173,7 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
             }
             let connection_slot = &mut connection_slots[slot_index];
             let Some(source) = failure else {
-                connection_slot.hid_readback.store(report);
+                connection_slot.gatt.hid_readback.store(report);
                 connection_slot.notify_health.record_success();
                 return;
             };
@@ -190,6 +190,7 @@ pub(super) async fn dispatch_ble_command_to_connected_slot<C>(
         }
         BleTaskCommand::ManagementResponse { response, .. } => {
             let bytes = connection_slots[slot_index]
+                .gatt
                 .management_response
                 .store(response);
             match with_timeout(
